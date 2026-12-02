@@ -1,10 +1,4 @@
-use bevy::{
-    app::AppExit,
-    asset::RenderAssetUsages,
-    image::{CompressedImageFormats, ImageSampler, ImageType},
-    math::CompassOctant,
-    prelude::*,
-};
+use bevy::{app::AppExit, math::CompassOctant, prelude::*};
 use bevy_egui::{
     EguiContexts, EguiTextureHandle, EguiUserTextures,
     egui::{
@@ -15,15 +9,16 @@ use bevy_egui::{
 use egui_phosphor::fill as icons;
 
 use crate::backdrop_blur::BlurBackdropTarget;
+use crate::svg::rasterize_svg_to_image;
 use crate::ui::{
-    ExpandMode, ShredderAccent, ShredderButton, active_palette, metrics,
-    theme::vertical_gradient_shape,
+    ExpandMode, ShredderAccent, ShredderButton, ShredderThemeState, active_palette,
+    apply_theme_mode, metrics, theme::vertical_gradient_shape,
 };
 use crate::view_cube::render_view_cube_panel;
 use crate::viewport::{ViewportCameraState, ViewportInputGate};
 
-const LOGO_PNG: &[u8] = include_bytes!("../assets/branding/shredder_logo.png");
-const LOGO_TEXT_PNG: &[u8] = include_bytes!("../assets/branding/shredder_logo_text.png");
+const LOGO_SVG: &str = include_str!("../guide_res/ShredderLogo.svg");
+const LOGO_TEXT_SVG: &str = include_str!("../guide_res/ShredderLogoText.svg");
 
 pub struct ShredderAppUiPlugin;
 
@@ -55,29 +50,11 @@ fn setup_brand_textures(
     mut images: ResMut<Assets<Image>>,
     mut egui_user_textures: ResMut<EguiUserTextures>,
 ) {
-    let logo_img = Image::from_buffer(
-        LOGO_PNG,
-        ImageType::Extension("png"),
-        CompressedImageFormats::NONE,
-        true,
-        ImageSampler::linear(),
-        RenderAssetUsages::RENDER_WORLD,
-    )
-    .expect("embedded shredder_logo.png must decode");
-    let logo_aspect = logo_img.width() as f32 / logo_img.height().max(1) as f32;
+    let (logo_img, logo_aspect) = rasterize_svg_to_image(LOGO_SVG, 192);
     let logo_handle = images.add(logo_img);
     let logo_id = egui_user_textures.add_image(EguiTextureHandle::Strong(logo_handle.clone()));
 
-    let text_img = Image::from_buffer(
-        LOGO_TEXT_PNG,
-        ImageType::Extension("png"),
-        CompressedImageFormats::NONE,
-        true,
-        ImageSampler::linear(),
-        RenderAssetUsages::RENDER_WORLD,
-    )
-    .expect("embedded shredder_logo_text.png must decode");
-    let text_aspect = text_img.width() as f32 / text_img.height().max(1) as f32;
+    let (text_img, text_aspect) = rasterize_svg_to_image(LOGO_TEXT_SVG, 128);
     let text_handle = images.add(text_img);
     let text_id = egui_user_textures.add_image(EguiTextureHandle::Strong(text_handle.clone()));
 
@@ -136,6 +113,7 @@ pub fn viewport_ui_system(
     mut contexts: EguiContexts,
     mut window: Single<&mut Window>,
     mut chrome: ResMut<WindowChromeState>,
+    mut theme: ResMut<ShredderThemeState>,
     brand: Option<Res<BrandTextures>>,
     blur_target: Option<Res<BlurBackdropTarget>>,
     mut cam_state: ResMut<ViewportCameraState>,
@@ -143,6 +121,7 @@ pub fn viewport_ui_system(
     mut app_exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
+    apply_theme_mode(ctx, theme.light_mode);
     let pal = active_palette(ctx);
     let vp = ctx.viewport_rect();
     let vp_w = vp.width().max(320.0);
@@ -167,8 +146,8 @@ pub fn viewport_ui_system(
             let rounding = CornerRadius {
                 nw: 0,
                 ne: 0,
-                sw: 20,
-                se: 20,
+                sw: 60,
+                se: 60,
             };
             ui.painter().add(vertical_gradient_shape(
                 ctx,
@@ -179,7 +158,10 @@ pub fn viewport_ui_system(
             ));
 
             let btn_h = (top_h * 0.66).clamp(30.0, 38.0);
-            let drag_w = (vp_w - 280.0).max(40.0);
+            let btn_spacing = (btn_h * 1.24).max(36.0);
+            let right_pad = margin + 4.0;
+            let controls_reserve = btn_h * 4.0 + btn_spacing * 3.0 + right_pad + 36.0;
+            let drag_w = (vp_w - controls_reserve).max(40.0);
             let drag_rect = Rect::from_min_size(
                 Pos2::new(top_rect.left() + 6.0, top_rect.top() + 6.0),
                 vec2(drag_w, top_h - 6.0),
@@ -203,25 +185,34 @@ pub fn viewport_ui_system(
                 |ui| {
                     ui.add_space(margin + 6.0);
                     if let Some(ref b) = brand {
-                        let logo_h = (top_h * 0.48).clamp(20.0, 28.0);
+                        let logo_h = (top_h * 0.50).clamp(20.0, 29.0);
                         let logo_w = logo_h * b.logo_aspect;
-                        ui.image((b.logo_id, vec2(logo_w, logo_h)));
-
-                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Image::new((b.logo_id, vec2(logo_w, logo_h)))
+                                .tint(pal.text_primary),
+                        );
 
                         let text_h = (top_h * 0.30).clamp(13.0, 18.0);
                         let text_w = text_h * b.text_aspect;
-                        ui.image((b.text_id, vec2(text_w, text_h)));
+                        let left_space = vp_w - controls_reserve - (margin + 6.0) - logo_w - 14.0;
+                        if vp_w >= 640.0 && left_space >= text_w + 16.0 {
+                            ui.add_space(10.0);
+                            ui.add(
+                                egui::Image::new((b.text_id, vec2(text_w, text_h)))
+                                    .tint(pal.text_primary),
+                            );
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(margin + 4.0);
-                        ui.spacing_mut().item_spacing.x = 34.0;
+                        ui.add_space(right_pad);
+                        ui.spacing_mut().item_spacing.x = btn_spacing;
 
-                        if ShredderButton::new("×", "Close")
+                        if ShredderButton::new(icons::X_CIRCLE, "Close")
                             .accent(ShredderAccent::Red)
                             .height(btn_h)
                             .expand_mode(ExpandMode::FromCenter)
+                            .clamp_right(true)
                             .show(ui)
                             .clicked()
                         {
@@ -249,6 +240,21 @@ pub fn viewport_ui_system(
                         {
                             window.set_minimized(true);
                         }
+
+                        let (theme_icon, theme_label) = if theme.light_mode {
+                            (icons::MOON, "Dark")
+                        } else {
+                            (icons::SUN, "Light")
+                        };
+                        if ShredderButton::new(theme_icon, theme_label)
+                            .accent(ShredderAccent::Blue)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .show(ui)
+                            .clicked()
+                        {
+                            theme.light_mode = !theme.light_mode;
+                        }
                     });
                 },
             );
@@ -273,11 +279,11 @@ pub fn viewport_ui_system(
         );
         left_edge = left_rect.right();
         ui_rects.push(left_rect);
-        draw_frosted_bar(ctx, "shredder_left_bar", left_rect, CornerRadius::from(metrics::CARD_RADIUS), blur_tex);
+        draw_frosted_bar(ctx, "shredder_left_bar", left_rect, CornerRadius::from(60), blur_tex);
     }
 
     // View Cube on top (top-right area of viewport below top bar)
-    let vc_w = (vp_w * 0.155).clamp(146.0, 196.0);
+    let vc_w = (vp_w * 0.16).clamp(176.0, 214.0);
     let vc_rect = render_view_cube_panel(
         ctx,
         pos2(vp.right() - margin, top_h + margin),
@@ -304,7 +310,7 @@ pub fn viewport_ui_system(
                 ctx,
                 "shredder_right_bar",
                 right_rect,
-                CornerRadius::from(metrics::CARD_RADIUS),
+                CornerRadius::from(60),
                 blur_tex,
             );
         }

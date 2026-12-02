@@ -33,6 +33,7 @@ pub struct ShredderButton<'a> {
     always_expanded: bool,
     selected: bool,
     enabled: bool,
+    clamp_right: bool,
     tooltip: Option<&'a str>,
 }
 
@@ -47,6 +48,7 @@ impl<'a> ShredderButton<'a> {
             always_expanded: false,
             selected: false,
             enabled: true,
+            clamp_right: false,
             tooltip: None,
         }
     }
@@ -86,6 +88,12 @@ impl<'a> ShredderButton<'a> {
         self
     }
 
+    /// Prevents hover expansion from overflowing past the right edge of the viewport.
+    pub fn clamp_right(mut self, clamp: bool) -> Self {
+        self.clamp_right = clamp;
+        self
+    }
+
     pub fn show(self, ui: &mut egui::Ui) -> Response {
         let pal = active_palette(ui.ctx());
         let id = ui.next_auto_id().with(("shredder_btn", self.label));
@@ -110,8 +118,18 @@ impl<'a> ShredderButton<'a> {
         };
 
         let (_space_id, alloc_rect) = ui.allocate_space(vec2(alloc_w, h));
-        let center = alloc_rect.center();
-        let prev_visual_rect = Rect::from_center_size(center, vec2(visual_w_prev, h));
+        let idle_center = alloc_rect.center();
+        let max_right = ui.ctx().viewport_rect().right() - 8.0;
+
+        let clamped_rect = |w: f32| -> Rect {
+            let mut cx = idle_center.x;
+            if self.clamp_right && cx + w * 0.5 > max_right {
+                cx = max_right - w * 0.5;
+            }
+            Rect::from_center_size(Pos2::new(cx, idle_center.y), vec2(w, h))
+        };
+
+        let prev_visual_rect = clamped_rect(visual_w_prev);
         let hit_rect = if self.expand_mode == ExpandMode::Inline {
             alloc_rect
         } else {
@@ -145,7 +163,8 @@ impl<'a> ShredderButton<'a> {
 
         let eased_t = ease_out_cubic(t);
         let cur_w = lerp_f32(h, expanded_w, eased_t);
-        let visual_rect = Rect::from_center_size(center, vec2(cur_w, h));
+        let visual_rect = clamped_rect(cur_w);
+        let center = visual_rect.center();
 
         if self.enabled && (response.hovered() || pointer_in_visual) {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -459,6 +478,57 @@ mod tests {
             "expected expanded width {}, got {}",
             h * 2.25,
             expanded_w
+        );
+    }
+
+    #[test]
+    fn clamp_right_keeps_close_button_inside_viewport_when_hovered() {
+        let ctx = egui::Context::default();
+        setup_shredder_ui(&ctx);
+
+        let h = 36.0_f32;
+        let screen_w = 400.0_f32;
+        let mut center = Pos2::ZERO;
+
+        let make_input = |time: f64, pointer: Option<Pos2>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(screen_w, 120.0))),
+            time: Some(time),
+            events: pointer
+                .map(|p| vec![egui::Event::PointerMoved(p)])
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+
+        let mut out_idle = ctx.run_ui(make_input(0.0, None), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(12.0);
+                let r = ShredderButton::new(egui_phosphor::fill::X_CIRCLE, "Close")
+                    .height(h)
+                    .clamp_right(true)
+                    .show(ui);
+                center = r.rect.center();
+            });
+        });
+        out_idle.textures_delta.clear();
+
+        let mut hovered_right = 0.0_f32;
+        for step in [0.05, 0.25, 0.35] {
+            let mut out = ctx.run_ui(make_input(step, Some(center)), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(12.0);
+                    let r = ShredderButton::new(egui_phosphor::fill::X_CIRCLE, "Close")
+                        .height(h)
+                        .clamp_right(true)
+                        .show(ui);
+                    hovered_right = r.rect.right();
+                });
+            });
+            out.textures_delta.clear();
+        }
+
+        assert!(
+            hovered_right <= screen_w - 7.5,
+            "hovered Close button overflowed screen right={screen_w}: right={hovered_right}"
         );
     }
 }

@@ -23,6 +23,6 @@ pub use switch::ShredderSwitch;
 pub use tabs::{ShredderTab, ShredderTabBar};
 pub use text_field::{ShredderNumberField, ShredderTextField};
 pub use theme::{
-    ShredderAccent, ShredderPalette, active_palette, icon_font, lerp_color, metrics, palette,
-    setup_shredder_ui, text_font, with_palette,
+    ShredderAccent, ShredderPalette, ShredderThemeState, active_palette, apply_theme_mode,
+    icon_font, lerp_color, metrics, palette, setup_shredder_ui, text_font, with_palette,
 };

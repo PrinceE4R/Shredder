@@ -5167,6 +5167,7 @@ dependencies = [
  "bevy",
  "bevy_egui",
  "egui-phosphor",
+ "tiny-skia",
 ]
 
 [[package]]

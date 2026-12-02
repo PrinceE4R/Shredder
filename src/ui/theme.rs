@@ -1,10 +1,17 @@
 use std::sync::Arc;
 
+use bevy::prelude::Resource;
 use bevy_egui::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Rect, Shape,
     Stroke, StrokeKind,
     epaint::{Mesh, RectShape, TessellationOptions, Tessellator},
 };
+
+/// Global Dark/Light UI & viewport mode (`light_mode = false` keeps Dark as default).
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShredderThemeState {
+    pub light_mode: bool,
+}
 
 /// Core Shredder UI palette constants derived from `UI_DESIGN_SPEC.txt`.
 pub mod palette {
@@ -57,12 +64,13 @@ pub struct ShredderPalette {
     pub accent_red: Color32,
     pub accent_white: Color32,
     pub fg_on_white: Color32,
+    pub accent_fg: Color32,
     pub modal_backdrop: Color32,
     pub divider: Color32,
 }
 
 impl ShredderPalette {
-    /// Standard Shredder dark UI palette matching `UI-Demo2.png`.
+    /// Standard Shredder dark UI palette matching `UI_DESIGN_SPEC.txt`.
     pub const fn dark_default() -> Self {
         Self {
             canvas_bg: palette::CANVAS_BG,
@@ -83,8 +91,36 @@ impl ShredderPalette {
             accent_red: palette::ACCENT_RED,
             accent_white: palette::ACCENT_WHITE,
             fg_on_white: palette::FG_ON_WHITE,
+            accent_fg: Color32::WHITE,
             modal_backdrop: palette::MODAL_BACKDROP,
             divider: palette::DIVIDER,
+        }
+    }
+
+    /// Clean cool studio CAD light UI palette preserving Shredder borderless & frosted geometry.
+    pub const fn light_default() -> Self {
+        Self {
+            canvas_bg: Color32::from_rgb(0xE8, 0xEC, 0xF0),
+            card_top: Color32::from_rgb(0xFB, 0xFC, 0xFD),
+            card_bottom: Color32::from_rgb(0xEE, 0xF1, 0xF5),
+            surface: Color32::from_rgb(0xDF, 0xE3, 0xE8),
+            surface_hover: Color32::from_rgb(0xCF, 0xD5, 0xDC),
+            surface_pressed: Color32::from_rgb(0xC2, 0xC9, 0xD2),
+            surface_disabled: Color32::from_rgb(0xE7, 0xEA, 0xEE),
+            text_primary: Color32::from_rgb(0x16, 0x18, 0x1C),
+            text_muted: Color32::from_rgb(0x5B, 0x62, 0x6D),
+            text_subtle: Color32::from_rgb(0x84, 0x8B, 0x96),
+            disabled_fg: Color32::from_rgb(0x9A, 0xA1, 0xAB),
+            accent_primary: palette::ACCENT_BLUE,
+            accent_primary_hover: palette::ACCENT_BLUE_HOVER,
+            accent_secondary: palette::ACCENT_MAGENTA,
+            accent_green: palette::ACCENT_GREEN,
+            accent_red: palette::ACCENT_RED,
+            accent_white: Color32::from_rgb(0x1C, 0x20, 0x26),
+            fg_on_white: Color32::WHITE,
+            accent_fg: Color32::WHITE,
+            modal_backdrop: Color32::from_rgba_premultiplied(230, 234, 240, 185),
+            divider: Color32::from_rgb(0xDC, 0xE0, 0xE6),
         }
     }
 
@@ -133,6 +169,7 @@ impl ShredderPalette {
             accent_red: palette::ACCENT_RED,
             accent_white: text_primary,
             fg_on_white: canvas_bg,
+            accent_fg: Color32::WHITE,
             modal_backdrop: Color32::from_rgba_unmultiplied(
                 canvas_bg.r(),
                 canvas_bg.g(),
@@ -158,6 +195,21 @@ fn active_palette_id() -> Id {
 pub fn active_palette(ctx: &egui::Context) -> ShredderPalette {
     ctx.data(|d| d.get_temp::<ShredderPalette>(active_palette_id()))
         .unwrap_or_else(ShredderPalette::dark_default)
+}
+
+/// Sets the active palette globally on the `egui::Context` and syncs `egui::Theme`.
+pub fn apply_theme_mode(ctx: &egui::Context, light_mode: bool) {
+    let pal = if light_mode {
+        ShredderPalette::light_default()
+    } else {
+        ShredderPalette::dark_default()
+    };
+    ctx.data_mut(|d| d.insert_temp(active_palette_id(), pal));
+    ctx.set_theme(if light_mode {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    });
 }
 
 /// Temporarily overrides the active [`ShredderPalette`] for all widgets rendered inside `f`.
@@ -248,7 +300,8 @@ impl ShredderAccent {
     pub fn foreground_in(self, pal: &ShredderPalette) -> Color32 {
         match self {
             Self::White => pal.fg_on_white,
-            _ => pal.text_primary,
+            Self::Neutral => pal.text_primary,
+            Self::Blue | Self::Magenta | Self::Green | Self::Red => pal.accent_fg,
         }
     }
 }
@@ -282,43 +335,52 @@ pub fn setup_shredder_ui(ctx: &egui::Context) {
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Fill);
     ctx.set_fonts(fonts);
 
+    configure_theme_visuals(ctx, egui::Theme::Dark, &ShredderPalette::dark_default());
+    configure_theme_visuals(ctx, egui::Theme::Light, &ShredderPalette::light_default());
     ctx.set_theme(egui::Theme::Dark);
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
-        let mut visuals = egui::Visuals::dark();
+}
 
-        visuals.panel_fill = palette::CANVAS_BG;
-        visuals.window_fill = palette::CARD_TOP;
-        visuals.extreme_bg_color = palette::SURFACE;
-        visuals.faint_bg_color = palette::CARD_BOTTOM;
-        visuals.code_bg_color = palette::SURFACE;
+fn configure_theme_visuals(ctx: &egui::Context, theme: egui::Theme, pal: &ShredderPalette) {
+    ctx.style_mut_of(theme, |style| {
+        let mut visuals = if theme == egui::Theme::Light {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
+
+        visuals.panel_fill = pal.canvas_bg;
+        visuals.window_fill = pal.card_top;
+        visuals.extreme_bg_color = pal.surface;
+        visuals.faint_bg_color = pal.card_bottom;
+        visuals.code_bg_color = pal.surface;
 
         visuals.window_corner_radius = CornerRadius::from(metrics::CARD_RADIUS);
         visuals.window_stroke = Stroke::NONE;
         visuals.menu_corner_radius = CornerRadius::from(metrics::MENU_RADIUS);
 
-        visuals.selection.bg_fill = palette::ACCENT_BLUE;
-        visuals.selection.stroke = Stroke::new(metrics::BORDER_WIDTH, palette::TEXT_PRIMARY);
-        visuals.text_cursor.stroke = Stroke::new(metrics::BORDER_WIDTH, palette::TEXT_PRIMARY);
-        visuals.override_text_color = Some(palette::TEXT_PRIMARY);
+        visuals.selection.bg_fill = pal.accent_primary;
+        visuals.selection.stroke = Stroke::new(metrics::BORDER_WIDTH, pal.text_primary);
+        visuals.text_cursor.stroke = Stroke::new(metrics::BORDER_WIDTH, pal.text_primary);
+        visuals.override_text_color = Some(pal.text_primary);
 
-        visuals.widgets.noninteractive.bg_fill = palette::SURFACE;
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
+        visuals.widgets.noninteractive.bg_fill = pal.surface;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text_primary);
         visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
 
-        visuals.widgets.inactive.bg_fill = palette::SURFACE;
-        visuals.widgets.inactive.weak_bg_fill = palette::SURFACE;
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
+        visuals.widgets.inactive.bg_fill = pal.surface;
+        visuals.widgets.inactive.weak_bg_fill = pal.surface;
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text_primary);
         visuals.widgets.inactive.bg_stroke = Stroke::NONE;
 
-        visuals.widgets.hovered.bg_fill = palette::SURFACE_HOVER;
-        visuals.widgets.hovered.weak_bg_fill = palette::SURFACE_HOVER;
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
+        visuals.widgets.hovered.bg_fill = pal.surface_hover;
+        visuals.widgets.hovered.weak_bg_fill = pal.surface_hover;
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.text_primary);
         visuals.widgets.hovered.bg_stroke = Stroke::NONE;
         visuals.widgets.hovered.expansion = 0.0;
 
-        visuals.widgets.active.bg_fill = palette::ACCENT_BLUE;
-        visuals.widgets.active.weak_bg_fill = palette::ACCENT_BLUE;
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
+        visuals.widgets.active.bg_fill = pal.accent_primary;
+        visuals.widgets.active.weak_bg_fill = pal.accent_primary;
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, pal.accent_fg);
         visuals.widgets.active.bg_stroke = Stroke::NONE;
         visuals.widgets.active.expansion = 0.0;
 
@@ -425,7 +487,19 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// Builds a feathered vertical linear gradient rounded-rectangle [`Shape`].
+#[derive(Clone, PartialEq, Eq)]
+struct GradientCacheKey {
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    dpi: u32,
+    corner: CornerRadius,
+    top: Color32,
+    bottom: Color32,
+}
+
+/// Builds a feathered vertical linear gradient rounded-rectangle [`Shape`], cached per frame geometry.
 pub fn vertical_gradient_shape(
     ctx: &egui::Context,
     rect: Rect,
@@ -438,12 +512,28 @@ pub fn vertical_gradient_shape(
     }
 
     let corner_radius = corner_radius.into();
-    let mut tessellator = Tessellator::new(
-        ctx.pixels_per_point(),
-        TessellationOptions::default(),
-        [1, 1],
-        Vec::new(),
-    );
+    let dpi = ctx.pixels_per_point();
+    let key = GradientCacheKey {
+        min_x: rect.min.x.to_bits(),
+        min_y: rect.min.y.to_bits(),
+        max_x: rect.max.x.to_bits(),
+        max_y: rect.max.y.to_bits(),
+        dpi: dpi.to_bits(),
+        corner: corner_radius,
+        top: top_color,
+        bottom: bottom_color,
+    };
+
+    let cache_id = Id::new("shredder_grad_mesh_cache");
+    if let Some(cached) = ctx.data(|d| {
+        d.get_temp::<Vec<(GradientCacheKey, Arc<Mesh>)>>(cache_id)
+            .and_then(|v| v.into_iter().find(|(k, _)| *k == key).map(|(_, m)| m))
+    }) {
+        return Shape::mesh(cached);
+    }
+
+    let mut tessellator =
+        Tessellator::new(dpi, TessellationOptions::default(), [1, 1], Vec::new());
 
     let mut mesh = Mesh::default();
     tessellator.tessellate_rect(
@@ -459,7 +549,19 @@ pub fn vertical_gradient_shape(
         v.color = Color32::from_rgba_unmultiplied(grad.r(), grad.g(), grad.b(), alpha);
     }
 
-    Shape::mesh(Arc::new(mesh))
+    let arc = Arc::new(mesh);
+    ctx.data_mut(|d| {
+        let mut cache = d
+            .get_temp::<Vec<(GradientCacheKey, Arc<Mesh>)>>(cache_id)
+            .unwrap_or_default();
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((key, arc.clone()));
+        d.insert_temp(cache_id, cache);
+    });
+
+    Shape::mesh(arc)
 }
 
 /// Paints an anti-aliased rounded rectangle with a vertical linear gradient (`top_color` -> `bottom_color`).
@@ -527,5 +629,14 @@ mod tests {
         assert!(blue_theme.surface.b() > blue_theme.surface.r());
         assert!(blue_theme.text_primary.b() > blue_theme.text_primary.r());
         assert_ne!(blue_theme.text_primary, Color32::WHITE);
+    }
+
+    #[test]
+    fn light_palette_keeps_white_fg_on_accent_buttons() {
+        let light = ShredderPalette::light_default();
+        assert!(light.canvas_bg.r() > 200);
+        assert!(light.text_primary.r() < 40);
+        assert_eq!(ShredderAccent::Blue.foreground_in(&light), Color32::WHITE);
+        assert_eq!(ShredderAccent::Red.foreground_in(&light), Color32::WHITE);
     }
 }

@@ -1,18 +1,26 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use bevy::{
-    camera::ScalingMode,
+    camera::{ScalingMode, visibility::NoFrustumCulling},
     input::mouse::{MouseMotion, MouseWheel},
     pbr::{MaterialPipeline, MaterialPipelineKey},
     prelude::*,
-    render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError},
+    render::render_resource::{
+        AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+    },
     shader::ShaderRef,
+    window::RequestRedraw,
 };
 use bevy_egui::{EguiContexts, EguiStartupSet};
+
+use crate::ui::ShredderThemeState;
 
 const THIN_GRID_WGSL: &str = include_str!("../assets/shaders/thin_grid.wgsl");
 const THIN_GRID_SHADER_HANDLE: Handle<Shader> =
     bevy::asset::uuid_handle!("9f2e1d5c-3b4a-4e8f-9a1b-7c8d9e0f1a2b");
+
+pub const MIN_ZOOM_DISTANCE: f32 = 1e-4;
+pub const MAX_ZOOM_DISTANCE: f32 = 1e6;
 
 pub struct ShredderViewportPlugin;
 
@@ -35,6 +43,7 @@ impl Plugin for ShredderViewportPlugin {
                 (
                     handle_viewport_navigation,
                     animate_viewport_camera,
+                    sync_infinite_grid_and_theme,
                     draw_z_axis_gizmo,
                 )
                     .chain(),
@@ -42,8 +51,31 @@ impl Plugin for ShredderViewportPlugin {
     }
 }
 
+#[derive(Clone, Copy, Debug, ShaderType)]
+pub struct GridUniform {
+    /// `(focus_x, focus_y, fade_radius, view_scale)`
+    pub grid_params: Vec4,
+    /// `(light_mode, minor_alpha, major_alpha, axis_alpha)`
+    pub color_params: Vec4,
+}
+
+impl Default for GridUniform {
+    fn default() -> Self {
+        Self {
+            grid_params: Vec4::new(0.0, 0.0, 33.6, 5.8),
+            color_params: Vec4::new(0.0, 0.048, 0.11, 0.65),
+        }
+    }
+}
+
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
-pub struct ThinGridMaterial {}
+pub struct ThinGridMaterial {
+    #[uniform(0)]
+    pub uniform: GridUniform,
+}
+
+#[derive(Component)]
+struct InfiniteGridPlane;
 
 impl Material for ThinGridMaterial {
     fn fragment_shader() -> ShaderRef {
@@ -153,7 +185,7 @@ impl Default for ViewportCameraState {
             target_distance: 5.8,
             orientation: initial,
             target_orientation: initial,
-            orthographic: false,
+            orthographic: true,
         }
     }
 }
@@ -196,8 +228,8 @@ impl ViewportCameraState {
     }
 
     pub fn zoom_delta(&mut self, lines: f32) {
-        let factor = (1.0 - lines * 0.11).clamp(0.65, 1.45);
-        self.target_distance = (self.target_distance * factor).clamp(1.3, 60.0);
+        let factor = 0.89_f32.powf(lines.clamp(-24.0, 24.0));
+        self.target_distance = (self.target_distance * factor).clamp(MIN_ZOOM_DISTANCE, MAX_ZOOM_DISTANCE);
     }
 
     pub fn frame_cube(&mut self) {
@@ -290,25 +322,48 @@ fn setup_viewport_scene(
         Transform::IDENTITY,
     ));
 
-    // Very thin anti-aliased XY ground grid + X/Y axes (Z-up: rotate XZ plane into XY plane)
+    // Infinite dynamically-resizing XY ground grid + X/Y axes (Z-up: rotate XZ plane into XY plane)
     commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(88.0, 88.0))),
+        InfiniteGridPlane,
+        NoFrustumCulling,
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(1.0, 1.0))),
         MeshMaterial3d(grid_materials.add(ThinGridMaterial::default())),
-        Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)),
+        Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)).with_scale(Vec3::new(88.0, 1.0, 88.0)),
     ));
 
-    // Main 3D camera (also carries PrimaryEguiContext automatically)
+    // Main 3D camera (also carries PrimaryEguiContext automatically), defaulting to Orthogonal
     let state = ViewportCameraState::default();
     let cam_pos = state.pivot + (state.orientation * Vec3::Z) * state.distance;
     commands.spawn((
         MainViewportCamera,
         Camera3d::default(),
+        Projection::Orthographic(ortho_for_distance(state.distance)),
         Camera {
             clear_color: ClearColorConfig::Custom(Color::BLACK),
             ..default()
         },
         Transform::from_translation(cam_pos).with_rotation(state.orientation),
     ));
+}
+
+fn ortho_for_distance(distance: f32) -> OrthographicProjection {
+    let span = (distance * 25.0).max(50.0);
+    OrthographicProjection {
+        scaling_mode: ScalingMode::FixedVertical {
+            viewport_height: (distance * 0.85).max(1e-4),
+        },
+        near: -span,
+        far: span,
+        ..OrthographicProjection::default_3d()
+    }
+}
+
+fn perspective_for_distance(distance: f32) -> PerspectiveProjection {
+    PerspectiveProjection {
+        near: (distance * 0.01).clamp(1e-5, 2.0),
+        far: (distance * 150.0).max(200.0),
+        ..default()
+    }
 }
 
 fn handle_viewport_navigation(
@@ -394,10 +449,17 @@ fn handle_viewport_navigation(
 
 fn animate_viewport_camera(
     time: Res<Time>,
+    mut startup_frames: Local<u8>,
     mut cam_state: ResMut<ViewportCameraState>,
     mut cam_query: Query<(&mut Transform, &mut Projection), With<MainViewportCamera>>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let dt = time.delta_secs().min(0.05);
+    if *startup_frames < 12 {
+        *startup_frames += 1;
+        redraw.write(RequestRedraw);
+    }
+
+    let dt = time.delta_secs().clamp(1e-4, 0.05);
     let t = 1.0 - (-14.0 * dt).exp();
 
     cam_state.orientation = cam_state
@@ -406,6 +468,22 @@ fn animate_viewport_camera(
         .normalize();
     cam_state.pivot = cam_state.pivot.lerp(cam_state.target_pivot, t);
     cam_state.distance += (cam_state.target_distance - cam_state.distance) * t;
+
+    let orient_diff = 1.0 - cam_state.orientation.dot(cam_state.target_orientation).abs();
+    let pivot_diff = cam_state.pivot.distance_squared(cam_state.target_pivot);
+    let dist_diff = (cam_state.distance - cam_state.target_distance).abs()
+        / cam_state.distance.max(1e-6);
+    let animating = orient_diff > 1e-6
+        || pivot_diff > 1e-8 * cam_state.distance.max(1.0)
+        || dist_diff > 2e-4;
+
+    if animating {
+        redraw.write(RequestRedraw);
+    } else {
+        cam_state.orientation = cam_state.target_orientation;
+        cam_state.pivot = cam_state.target_pivot;
+        cam_state.distance = cam_state.target_distance;
+    }
 
     let Ok((mut transform, mut proj)) = cam_query.single_mut() else {
         return;
@@ -416,36 +494,99 @@ fn animate_viewport_camera(
     transform.rotation = cam_state.orientation;
 
     let want_ortho = cam_state.orthographic;
-    match (&*proj, want_ortho) {
-        (Projection::Perspective(_), true) => {
-            *proj = Projection::Orthographic(OrthographicProjection {
-                scaling_mode: ScalingMode::FixedVertical {
-                    viewport_height: cam_state.distance * 0.85,
-                },
-                near: -500.0,
-                far: 500.0,
-                ..OrthographicProjection::default_3d()
-            });
-        }
-        (Projection::Orthographic(_), false) => {
-            *proj = Projection::Perspective(PerspectiveProjection::default());
-        }
-        (Projection::Orthographic(ortho), true) => {
-            let mut next = ortho.clone();
-            next.scaling_mode = ScalingMode::FixedVertical {
-                viewport_height: cam_state.distance * 0.85,
-            };
-            *proj = Projection::Orthographic(next);
-        }
-        _ => {}
+    if want_ortho {
+        *proj = Projection::Orthographic(ortho_for_distance(cam_state.distance));
+    } else {
+        *proj = Projection::Perspective(perspective_for_distance(cam_state.distance));
     }
 }
 
-fn draw_z_axis_gizmo(mut gizmos: Gizmos) {
-    let blue_strong = Color::srgba(0.14, 0.48, 0.90, 0.65);
-    let blue_fade = Color::srgba(0.14, 0.48, 0.90, 0.0);
-    gizmos.line_gradient(Vec3::ZERO, Vec3::new(0.0, 0.0, 18.0), blue_strong, blue_fade);
-    gizmos.line_gradient(Vec3::ZERO, Vec3::new(0.0, 0.0, -18.0), blue_strong, blue_fade);
+fn sync_infinite_grid_and_theme(
+    cam_state: Res<ViewportCameraState>,
+    theme: Res<ShredderThemeState>,
+    mut clear_color: ResMut<ClearColor>,
+    mut cameras: Query<&mut Camera, With<MainViewportCamera>>,
+    mut grid_query: Query<(&mut Transform, &MeshMaterial3d<ThinGridMaterial>), With<InfiniteGridPlane>>,
+    mut grid_materials: ResMut<Assets<ThinGridMaterial>>,
+) {
+    if theme.is_changed() {
+        let bg = if theme.light_mode {
+            Color::srgb(0xE8 as f32 / 255.0, 0xEC as f32 / 255.0, 0xF0 as f32 / 255.0)
+        } else {
+            Color::BLACK
+        };
+        clear_color.0 = bg;
+        if let Ok(mut cam) = cameras.single_mut() {
+            cam.clear_color = ClearColorConfig::Custom(bg);
+        }
+    }
+
+    let view_scale = (cam_state.distance + cam_state.pivot.z.abs() * 0.25).max(MIN_ZOOM_DISTANCE);
+    let fade_radius = (view_scale * 5.8).max(0.002);
+    let plane_size = fade_radius * 2.5;
+    let focus_x = cam_state.pivot.x;
+    let focus_y = cam_state.pivot.y;
+    let next_grid_params = Vec4::new(focus_x, focus_y, fade_radius, view_scale);
+    let next_color_params = if theme.light_mode {
+        Vec4::new(1.0, 0.075, 0.16, 0.78)
+    } else {
+        Vec4::new(0.0, 0.048, 0.11, 0.65)
+    };
+
+    for (mut tf, mat_handle) in &mut grid_query {
+        let next_pos = Vec3::new(focus_x, focus_y, 0.0);
+        let next_scale = Vec3::new(plane_size, 1.0, plane_size);
+        if tf.translation != next_pos {
+            tf.translation = next_pos;
+        }
+        if tf.scale != next_scale {
+            tf.scale = next_scale;
+        }
+        if let Some(cur) = grid_materials.get(&mat_handle.0)
+            && cur.uniform.grid_params == next_grid_params
+            && cur.uniform.color_params == next_color_params
+        {
+            continue;
+        }
+        if let Some(mut mat) = grid_materials.get_mut(&mat_handle.0) {
+            mat.uniform.grid_params = next_grid_params;
+            mat.uniform.color_params = next_color_params;
+        }
+    }
+}
+
+fn draw_z_axis_gizmo(
+    mut gizmos: Gizmos,
+    cam_state: Res<ViewportCameraState>,
+    theme: Res<ShredderThemeState>,
+) {
+    let view_scale = (cam_state.distance + cam_state.pivot.z.abs() * 0.25).max(MIN_ZOOM_DISTANCE);
+    let z_half = (view_scale * 4.5).max(0.002);
+    let z_center = cam_state.pivot.z;
+
+    let (blue_strong, blue_fade) = if theme.light_mode {
+        (
+            Color::srgba(0.10, 0.42, 0.85, 0.78),
+            Color::srgba(0.10, 0.42, 0.85, 0.0),
+        )
+    } else {
+        (
+            Color::srgba(0.14, 0.48, 0.90, 0.65),
+            Color::srgba(0.14, 0.48, 0.90, 0.0),
+        )
+    };
+    gizmos.line_gradient(
+        Vec3::new(0.0, 0.0, z_center),
+        Vec3::new(0.0, 0.0, z_center + z_half),
+        blue_strong,
+        blue_fade,
+    );
+    gizmos.line_gradient(
+        Vec3::new(0.0, 0.0, z_center),
+        Vec3::new(0.0, 0.0, z_center - z_half),
+        blue_strong,
+        blue_fade,
+    );
 }
 
 #[cfg(test)]
@@ -479,5 +620,22 @@ mod tests {
         assert!(cam.target_orientation.dot(initial).abs() < 0.95);
         cam.rotate_roll_90(false);
         assert!(cam.target_orientation.dot(initial).abs() > 0.9999);
+    }
+
+    #[test]
+    fn default_camera_is_orthogonal_with_wide_infinite_zoom() {
+        let mut cam = ViewportCameraState::default();
+        assert!(cam.orthographic);
+        for _ in 0..80 {
+            cam.zoom_delta(1.5);
+        }
+        assert!(cam.target_distance < 0.01);
+        assert!(cam.target_distance >= MIN_ZOOM_DISTANCE);
+
+        for _ in 0..160 {
+            cam.zoom_delta(-1.5);
+        }
+        assert!(cam.target_distance > 10_000.0);
+        assert!(cam.target_distance <= MAX_ZOOM_DISTANCE);
     }
 }

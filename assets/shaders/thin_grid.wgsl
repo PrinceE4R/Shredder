@@ -1,45 +1,78 @@
+struct GridUniform {
+    // xy = vignette focus on XY floor plane, z = vignette fade radius, w = camera view scale
+    grid_params: vec4<f32>,
+    // x = 1.0 in light mode / 0.0 in dark mode, y = minor alpha, z = major alpha, w = axis alpha
+    color_params: vec4<f32>,
+};
+
+@group(3) @binding(0) var<uniform> grid: GridUniform;
+
+fn grid_line_factor(p: vec2<f32>, fw: vec2<f32>, step_size: f32) -> f32 {
+    let q = p / step_size;
+    let q_fw = max(fw / step_size, vec2<f32>(1e-6));
+    let uv = abs(fract(q - 0.5) - 0.5) / q_fw;
+    let line = 1.0 - clamp(min(uv.x, uv.y), 0.0, 1.0);
+    let nyquist = 1.0 - smoothstep(0.28, 0.58, max(q_fw.x, q_fw.y));
+    return line * nyquist;
+}
+
 @fragment
 fn fragment(@location(0) world_position: vec4<f32>) -> @location(0) vec4<f32> {
     let p = world_position.xy;
-    let dist = length(p);
+    let focus = grid.grid_params.xy;
+    let fade_radius = max(grid.grid_params.z, 0.0002);
+    let view_scale = max(grid.grid_params.w, 1e-5);
+    let dist = length(p - focus);
 
-    // Gentle distance fade so the grid never overwhelms the viewport
-    let fade = 1.0 - smoothstep(10.0, 34.0, dist);
+    // Preserve the signature radial vignette fadeout at every zoom scale
+    let fade = 1.0 - smoothstep(fade_radius * 0.30, fade_radius, dist);
     if fade <= 0.002 {
         discard;
     }
 
-    let fw = max(fwidth(p), vec2<f32>(0.0001));
+    let fw = max(fwidth(p), vec2<f32>(1e-7));
 
-    // Hairline 1m minor grid
-    let minor_uv = abs(fract(p - 0.5) - 0.5) / fw;
-    let minor_line = 1.0 - clamp(min(minor_uv.x, minor_uv.y), 0.0, 1.0);
+    // Continuous logarithmic base-10 LOD grid for smooth infinite zooming
+    let log_s = log2(max(view_scale * 0.18, 1e-5)) / log2(10.0);
+    let level = floor(log_s);
+    let frac_l = log_s - level;
 
-    // Subtle 5m major grid
-    let major_p = p / 5.0;
-    let major_fw = fw / 5.0;
-    let major_uv = abs(fract(major_p - 0.5) - 0.5) / major_fw;
-    let major_line = 1.0 - clamp(min(major_uv.x, major_uv.y), 0.0, 1.0);
+    let step0 = pow(10.0, level);
+    let step1 = step0 * 10.0;
+    let step2 = step0 * 100.0;
 
-    // X (red) and Y (green) world axes on the XY floor plane (Z-up)
+    let l0 = grid_line_factor(p, fw, step0);
+    let l1 = grid_line_factor(p, fw, step1);
+    let l2 = grid_line_factor(p, fw, step2);
+
+    let minor_a = grid.color_params.y;
+    let major_a = grid.color_params.z;
+
+    let a0 = l0 * mix(minor_a, 0.0, smoothstep(0.15, 0.95, frac_l));
+    let a1 = l1 * mix(major_a, minor_a, frac_l);
+    let a2 = l2 * mix(0.0, major_a, smoothstep(0.05, 0.85, frac_l));
+
+    let light_mode = grid.color_params.x;
+    var color = mix(vec3<f32>(0.36, 0.36, 0.38), vec3<f32>(0.16, 0.18, 0.22), light_mode);
+    var alpha = max(a0, max(a1, a2)) * fade;
+
+    // Hairline X (red) and Y (green) world axes on the XY floor plane (Z-up)
     let x_axis = 1.0 - clamp(abs(p.y) / (fw.y * 1.15), 0.0, 1.0);
     let y_axis = 1.0 - clamp(abs(p.x) / (fw.x * 1.15), 0.0, 1.0);
+    let axis_fade = 1.0 - smoothstep(fade_radius * 0.42, fade_radius * 1.15, dist);
+    let axis_base_a = grid.color_params.w;
 
-    var color = vec3<f32>(0.36, 0.36, 0.38);
-    var alpha = max(minor_line * 0.045, major_line * 0.10) * fade;
-
-    let axis_fade = 1.0 - smoothstep(14.0, 42.0, dist);
     if x_axis > 0.01 {
-        let a = x_axis * 0.65 * axis_fade;
+        let a = x_axis * axis_base_a * axis_fade;
         if a > alpha {
-            color = vec3<f32>(0.80, 0.16, 0.18);
+            color = mix(vec3<f32>(0.80, 0.16, 0.18), vec3<f32>(0.82, 0.12, 0.14), light_mode);
             alpha = a;
         }
     }
     if y_axis > 0.01 {
-        let a = y_axis * 0.65 * axis_fade;
+        let a = y_axis * axis_base_a * axis_fade;
         if a > alpha {
-            color = vec3<f32>(0.12, 0.68, 0.34);
+            color = mix(vec3<f32>(0.12, 0.68, 0.34), vec3<f32>(0.08, 0.54, 0.24), light_mode);
             alpha = a;
         }
     }

@@ -118,21 +118,20 @@ pub fn render_view_cube_panel(
                             cam_state.rotate_roll_90(false);
                         }
 
-                        let badge_w = (inner_w - btn_s * 2.0 - 12.0).max(52.0);
-                        let view_txt = active_preset.map_or("3D", ViewPreset::short_label);
+                        let badge_w = (inner_w - btn_s * 2.0 - 12.0).max(86.0);
                         let mode_txt = if cam_state.orthographic {
-                            format!("{view_txt} · O")
+                            "Orthogonal"
                         } else {
-                            view_txt.to_owned()
+                            "Perspective"
                         };
                         if compact_pill_button(
                             ui,
                             "vc_proj_toggle",
-                            &mode_txt,
+                            mode_txt,
                             vec2(badge_w, btn_s),
                             cam_state.orthographic,
                         )
-                        .on_hover_text("Toggle Perspective / Orthographic (5)")
+                        .on_hover_text("Toggle Perspective / Orthogonal (5)")
                         .clicked()
                         {
                             cam_state.orthographic = !cam_state.orthographic;
@@ -348,7 +347,7 @@ fn draw_interactive_3d_cube(
         let is_active = active_preset == Some(face.preset);
 
         let shade = (0.35 + 0.65 * face.facing).clamp(0.0, 1.0);
-        let base_col = lerp_color(pal.surface_disabled, pal.surface_hover, shade);
+        let base_col = lerp_color(pal.surface_pressed, pal.surface_hover, shade);
         let fill = if is_hovered {
             pal.accent_primary_hover
         } else if is_active {
@@ -365,10 +364,15 @@ fn draw_interactive_3d_cube(
 
         if face.facing > 0.24 {
             let label_alpha = ((face.facing - 0.24) / 0.35).clamp(0.0, 1.0);
+            let label_base = if is_hovered || is_active {
+                pal.accent_fg
+            } else {
+                pal.text_primary
+            };
             let fg = Color32::from_rgba_unmultiplied(
-                pal.text_primary.r(),
-                pal.text_primary.g(),
-                pal.text_primary.b(),
+                label_base.r(),
+                label_base.g(),
+                label_base.b(),
                 (label_alpha * 255.0).round() as u8,
             );
             let font_sz = (half_extent * 0.36).clamp(8.5, 11.5);
@@ -420,17 +424,18 @@ fn compact_icon_button(
         .ctx()
         .animate_bool_with_time(id, active || resp.hovered(), metrics::ANIM_DURATION);
     let bg = lerp_color(pal.surface, pal.accent_primary, t);
+    let fg = lerp_color(pal.text_primary, pal.accent_fg, t);
     ui.painter().rect_filled(rect, metrics::pill_radius(size), bg);
     let g = ui
         .painter()
-        .layout_no_wrap(icon.to_owned(), icon_font(size * 0.54), pal.text_primary);
+        .layout_no_wrap(icon.to_owned(), icon_font(size * 0.54), fg);
     ui.painter().galley(
         Pos2::new(
             rect.center().x - g.size().x * 0.5,
             rect.center().y - g.size().y * 0.5,
         ),
         g,
-        pal.text_primary,
+        fg,
     );
     resp
 }
@@ -452,18 +457,20 @@ fn compact_pill_button(
         .ctx()
         .animate_bool_with_time(id, active || resp.hovered(), metrics::ANIM_DURATION);
     let bg = lerp_color(pal.surface, pal.accent_primary, t);
+    let fg = lerp_color(pal.text_primary, pal.accent_fg, t);
+    let font_sz = if size.x < 92.0 { 10.2 } else { 11.0 };
     ui.painter()
         .rect_filled(rect, metrics::pill_radius(size.y), bg);
     let g = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), text_font(11.0), pal.text_primary);
+        .layout_no_wrap(label.to_owned(), text_font(font_sz), fg);
     ui.painter().galley(
         Pos2::new(
             rect.center().x - g.size().x * 0.5,
             rect.center().y - g.size().y * 0.5,
         ),
         g,
-        pal.text_primary,
+        fg,
     );
     resp
 }
@@ -485,26 +492,27 @@ fn compact_icon_pill_button(
         .ctx()
         .animate_bool_with_time(id, resp.hovered(), metrics::ANIM_DURATION);
     let bg = lerp_color(pal.surface, pal.accent_primary, t);
+    let fg = lerp_color(pal.text_primary, pal.accent_fg, t);
     ui.painter()
         .rect_filled(rect, metrics::pill_radius(size.y), bg);
     let ig = ui
         .painter()
-        .layout_no_wrap(icon.to_owned(), icon_font(12.5), pal.text_primary);
+        .layout_no_wrap(icon.to_owned(), icon_font(12.5), fg);
     let tg = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), text_font(11.0), pal.text_primary);
+        .layout_no_wrap(label.to_owned(), text_font(11.0), fg);
     let ig_w = ig.size().x;
     let total_w = ig_w + 6.0 + tg.size().x;
     let sx = rect.center().x - total_w * 0.5;
     ui.painter().galley(
         Pos2::new(sx, rect.center().y - ig.size().y * 0.5),
         ig,
-        pal.text_primary,
+        fg,
     );
     ui.painter().galley(
         Pos2::new(sx + ig_w + 6.0, rect.center().y - tg.size().y * 0.5),
         tg,
-        pal.text_primary,
+        fg,
     );
     resp
 }
@@ -539,7 +547,7 @@ mod tests {
                 let r = render_view_cube_panel(
                     ui.ctx(),
                     Pos2::new(w - 16.0, 68.0),
-                    172.0,
+                    188.0,
                     None,
                     &mut cam,
                     &mut gate,
