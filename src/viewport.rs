@@ -34,6 +34,7 @@ impl Plugin for ShredderViewportPlugin {
         app.add_plugins(MaterialPlugin::<ThinGridMaterial>::default())
             .init_resource::<ViewportCameraState>()
             .init_resource::<ViewportInputGate>()
+            .init_resource::<ViewportDragSession>()
             .add_systems(
                 PreStartup,
                 setup_viewport_scene.before(EguiStartupSet::InitContexts),
@@ -163,6 +164,19 @@ pub struct ViewportInputGate {
     pub is_dragging_view_cube: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewportDragKind {
+    Orbit,
+    Pan,
+    Zoom,
+}
+
+#[derive(Resource, Default)]
+struct ViewportDragSession {
+    kind: Option<ViewportDragKind>,
+    via_alt_lmb: bool,
+}
+
 /// Z-up Blender-style camera rig driving the 3D viewport camera smoothly.
 #[derive(Resource)]
 pub struct ViewportCameraState {
@@ -173,6 +187,7 @@ pub struct ViewportCameraState {
     pub orientation: Quat,
     pub target_orientation: Quat,
     pub orthographic: bool,
+    pub orbit_yaw_sign: f32,
 }
 
 impl Default for ViewportCameraState {
@@ -186,6 +201,7 @@ impl Default for ViewportCameraState {
             orientation: initial,
             target_orientation: initial,
             orthographic: true,
+            orbit_yaw_sign: 1.0,
         }
     }
 }
@@ -207,22 +223,35 @@ impl ViewportCameraState {
         self.target_orientation = (self.target_orientation * Quat::from_rotation_y(PI)).normalize();
     }
 
-    pub fn orbit_delta(&mut self, delta: Vec2) {
-        let sens = 0.0065;
-        let up_z = (self.target_orientation * Vec3::Y).z;
-        let yaw_sign = if up_z >= -0.001 { 1.0 } else { -1.0 };
+    /// Latches horizontal turntable orbit direction at the start of a drag stroke so crossing
+    /// near Top/Bottom poles never reverses left/right control mid-drag.
+    pub fn begin_orbit_stroke(&mut self) {
+        self.orbit_yaw_sign = if (self.orientation * Vec3::Y).z < -0.05 {
+            -1.0
+        } else {
+            1.0
+        };
+    }
 
-        let yaw = Quat::from_axis_angle(Vec3::Z, -delta.x * sens * yaw_sign);
+    pub fn orbit_delta(&mut self, delta: Vec2) {
+        let sens = 0.0075;
+        let yaw = Quat::from_axis_angle(Vec3::Z, -delta.x * sens * self.orbit_yaw_sign);
         let pitch = Quat::from_axis_angle(Vec3::X, -delta.y * sens);
         self.target_orientation = (yaw * self.target_orientation * pitch).normalize();
         self.orientation = self.target_orientation;
     }
 
-    pub fn pan_delta(&mut self, delta: Vec2) {
-        let pan_sens = self.distance * 0.00135;
+    /// Pans 1:1 in logical screen pixels matched to active Orthographic/Perspective frustum height.
+    pub fn pan_delta(&mut self, delta: Vec2, viewport_h_px: f32) {
+        let world_view_h = if self.orthographic {
+            self.distance * 0.85
+        } else {
+            self.distance * (2.0 * std::f32::consts::FRAC_PI_8.tan())
+        };
+        let world_per_px = world_view_h / viewport_h_px.max(120.0);
         let right = self.orientation * Vec3::X;
         let up = self.orientation * Vec3::Y;
-        let shift = (-right * delta.x + up * delta.y) * pan_sens;
+        let shift = (-right * delta.x + up * delta.y) * world_per_px;
         self.target_pivot += shift;
         self.pivot = self.target_pivot;
     }
@@ -367,18 +396,35 @@ fn perspective_for_distance(distance: f32) -> PerspectiveProjection {
 }
 
 fn handle_viewport_navigation(
+    window: Single<&Window>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
+    mut cursor_msgs: MessageReader<CursorMoved>,
     mut motion_msgs: MessageReader<MouseMotion>,
     mut wheel_msgs: MessageReader<MouseWheel>,
     mut cam_state: ResMut<ViewportCameraState>,
+    mut drag_session: ResMut<ViewportDragSession>,
     gate: Res<ViewportInputGate>,
     mut contexts: EguiContexts,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let mut motion = Vec2::ZERO;
-    for msg in motion_msgs.read() {
-        motion += msg.delta;
+    let mut cursor_delta = Vec2::ZERO;
+    for msg in cursor_msgs.read() {
+        if let Some(d) = msg.delta {
+            cursor_delta += d;
+        }
     }
+
+    let mut raw_motion = Vec2::ZERO;
+    for msg in motion_msgs.read() {
+        raw_motion += msg.delta;
+    }
+    let scale_factor = window.scale_factor().max(1.0);
+    let delta = if cursor_delta.length_squared() > 0.0 {
+        cursor_delta
+    } else {
+        raw_motion / scale_factor
+    };
 
     let mut scroll_y = 0.0_f32;
     for msg in wheel_msgs.read() {
@@ -421,28 +467,66 @@ fn handle_viewport_navigation(
         }
     }
 
-    if gate.pointer_over_ui || gate.is_dragging_view_cube {
-        return;
-    }
-
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
 
-    let orbit_drag = mouse_buttons.pressed(MouseButton::Middle)
-        || (alt && mouse_buttons.pressed(MouseButton::Left));
+    let active_held = if drag_session.via_alt_lmb {
+        mouse_buttons.pressed(MouseButton::Left)
+    } else {
+        mouse_buttons.pressed(MouseButton::Middle)
+    };
+    if !active_held || gate.is_dragging_view_cube {
+        drag_session.kind = None;
+        drag_session.via_alt_lmb = false;
+    }
 
-    if orbit_drag && motion.length_squared() > 0.0 {
-        if shift {
-            cam_state.pan_delta(motion);
-        } else if ctrl {
-            cam_state.zoom_delta(-motion.y * 0.06);
-        } else {
-            cam_state.orbit_delta(motion);
+    if !gate.pointer_over_ui && !gate.is_dragging_view_cube {
+        let started_mmb = mouse_buttons.just_pressed(MouseButton::Middle);
+        let started_alt_lmb = alt && mouse_buttons.just_pressed(MouseButton::Left);
+        if started_mmb || started_alt_lmb {
+            drag_session.via_alt_lmb = started_alt_lmb && !started_mmb;
+            let kind = if shift {
+                ViewportDragKind::Pan
+            } else if ctrl {
+                ViewportDragKind::Zoom
+            } else {
+                cam_state.begin_orbit_stroke();
+                ViewportDragKind::Orbit
+            };
+            drag_session.kind = Some(kind);
         }
     }
 
-    if scroll_y.abs() > 0.001 {
+    if drag_session.kind.is_some() {
+        let next_kind = if shift {
+            ViewportDragKind::Pan
+        } else if ctrl {
+            ViewportDragKind::Zoom
+        } else {
+            if drag_session.kind != Some(ViewportDragKind::Orbit) {
+                cam_state.begin_orbit_stroke();
+            }
+            ViewportDragKind::Orbit
+        };
+        drag_session.kind = Some(next_kind);
+
+        if delta.length_squared() > 0.0 {
+            match next_kind {
+                ViewportDragKind::Pan => cam_state.pan_delta(delta, window.height()),
+                ViewportDragKind::Zoom => cam_state.zoom_delta(-delta.y * 0.06),
+                ViewportDragKind::Orbit => cam_state.orbit_delta(delta),
+            }
+        }
+        // Keep redrawing smoothly every frame throughout an active 3D drag under reactive WinitSettings.
+        redraw.write(RequestRedraw);
+    }
+
+    if gate.is_dragging_view_cube {
+        redraw.write(RequestRedraw);
+    }
+
+    if !gate.pointer_over_ui && !gate.is_dragging_view_cube && scroll_y.abs() > 0.001 {
         cam_state.zoom_delta(scroll_y);
     }
 }
@@ -637,5 +721,25 @@ mod tests {
         }
         assert!(cam.target_distance > 10_000.0);
         assert!(cam.target_distance <= MAX_ZOOM_DISTANCE);
+    }
+
+    #[test]
+    fn pan_matches_screen_height_and_orbit_latches_yaw_sign() {
+        let mut cam = ViewportCameraState::default();
+        cam.distance = 10.0;
+        let start_pivot = cam.pivot;
+        // Moving right by 1 viewport height in ortho (`viewport_height = distance * 0.85`)
+        cam.pan_delta(Vec2::new(850.0, 0.0), 850.0);
+        let moved = (cam.pivot - start_pivot).length();
+        assert!((moved - 8.5).abs() < 1e-4, "expected 8.5m shift, got {moved}");
+
+        // Crossing Top pole within a single drag keeps yaw sign fixed
+        cam.snap_to(ViewPreset::Top);
+        cam.orientation = cam.target_orientation;
+        cam.begin_orbit_stroke();
+        let locked_sign = cam.orbit_yaw_sign;
+        cam.orbit_delta(Vec2::new(15.0, -40.0));
+        cam.orbit_delta(Vec2::new(15.0, 80.0));
+        assert!((cam.orbit_yaw_sign - locked_sign).abs() < f32::EPSILON);
     }
 }

@@ -261,56 +261,84 @@ pub fn viewport_ui_system(
         });
 
     // -------------------------------------------------------------------------
-    // 2. RESPONSIVE FLOATING FROSTED BARS (75% opacity + 50 blur, borderless)
+    // 2. DOCKED SIDE BARS, CIRCULAR VIEW CUBE & FLOATING BOTTOM BAR (75% / 50 blur)
     // -------------------------------------------------------------------------
     let show_side_bars = vp_w >= 540.0;
     let side_w = if show_side_bars {
-        (vp_w * 0.165).clamp(132.0, 250.0)
+        (vp_w * 0.175).clamp(144.0, 260.0)
     } else {
         0.0
     };
 
-    // Left bar
+    // Left bar: docked flush against the left edge (flat left corners, 60px right corners)
     let mut left_edge = vp.left() + margin;
     if show_side_bars {
         let left_rect = Rect::from_min_max(
-            pos2(vp.left() + margin, top_h + margin),
-            pos2(vp.left() + margin + side_w, vp.bottom() - margin),
+            pos2(vp.left(), top_h + margin),
+            pos2(vp.left() + side_w, vp.bottom() - margin),
         );
         left_edge = left_rect.right();
-        ui_rects.push(left_rect);
-        draw_frosted_bar(ctx, "shredder_left_bar", left_rect, CornerRadius::from(60), blur_tex);
+        let hit_left = Rect::from_min_max(
+            pos2(left_rect.left() + 6.0, left_rect.top()),
+            pos2(left_rect.right(), left_rect.bottom()),
+        );
+        ui_rects.push(hit_left);
+        draw_frosted_bar(
+            ctx,
+            "shredder_left_bar",
+            left_rect,
+            CornerRadius {
+                nw: 0,
+                ne: 60,
+                sw: 0,
+                se: 60,
+            },
+            blur_tex,
+        );
     }
 
-    // View Cube on top (top-right area of viewport below top bar)
-    let vc_w = (vp_w * 0.16).clamp(176.0, 214.0);
+    // Circular View Cube card above the right bar
+    let vc_d = (vp_w * 0.175).clamp(200.0, 240.0);
+    let vc_right = if show_side_bars && side_w > vc_d + margin {
+        vp.right() - (side_w - vc_d) * 0.5
+    } else {
+        vp.right() - margin
+    };
     let vc_rect = render_view_cube_panel(
         ctx,
-        pos2(vp.right() - margin, top_h + margin),
-        vc_w,
+        pos2(vc_right, top_h + margin),
+        vc_d,
         blur_tex,
         &mut cam_state,
         &mut gate,
     );
-    ui_rects.push(vc_rect);
 
-    // Right bar sits cleanly below the View Cube when vertical space allows
+    // Right bar: docked flush against the right edge below the View Cube circle (60px left corners)
     let mut right_edge = vp.right() - margin;
     if show_side_bars {
         let right_top = vc_rect.bottom() + margin;
         let right_bottom = vp.bottom() - margin;
         if right_bottom - right_top >= 110.0 {
             let right_rect = Rect::from_min_max(
-                pos2(vp.right() - margin - side_w, right_top),
-                pos2(vp.right() - margin, right_bottom),
+                pos2(vp.right() - side_w, right_top),
+                pos2(vp.right(), right_bottom),
             );
             right_edge = right_rect.left();
-            ui_rects.push(right_rect);
+            let hit_right = Rect::from_min_max(
+                pos2(right_rect.left(), right_rect.top()),
+                pos2(right_rect.right() - 6.0, right_rect.bottom()),
+            );
+            ui_rects.push(hit_right);
             draw_frosted_bar(
                 ctx,
                 "shredder_right_bar",
                 right_rect,
-                CornerRadius::from(60),
+                CornerRadius {
+                    nw: 60,
+                    ne: 0,
+                    sw: 60,
+                    se: 0,
+                },
                 blur_tex,
             );
         }
@@ -338,7 +366,10 @@ pub fn viewport_ui_system(
 
     // Update viewport navigation gate + border resize cursors
     let ptr = ctx.pointer_hover_pos();
+    let vc_r = vc_rect.width() * 0.5;
+    let over_vc_circle = ptr.is_some_and(|p| (p - vc_rect.center()).length_sq() <= vc_r * vc_r);
     gate.pointer_over_ui = ctx.is_pointer_over_egui()
+        || over_vc_circle
         || ptr.is_some_and(|p| ui_rects.iter().any(|r| r.contains(p)));
 
     if !chrome.maximized
@@ -385,7 +416,7 @@ fn draw_frosted_bar(
         .order(egui::Order::Background)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
-            let (allocated, _) = ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
+            let (allocated, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
             if let Some(tex) = blur_tex {
                 let vp = ctx.viewport_rect();
                 let vw = vp.width().max(1.0);
