@@ -17,8 +17,8 @@ use crate::ui::{
 use crate::view_cube::render_view_cube_panel;
 use crate::viewport::{ViewportCameraState, ViewportInputGate};
 
-const LOGO_SVG: &str = include_str!("../guide_res/ShredderLogo.svg");
-const LOGO_TEXT_SVG: &str = include_str!("../guide_res/ShredderLogoText.svg");
+const LOGO_SVG: &str = include_str!("../assets/logos/ShredderLogo.svg");
+const LOGO_TEXT_SVG: &str = include_str!("../assets/logos/ShredderLogoText.svg");
 
 pub struct ShredderAppUiPlugin;
 

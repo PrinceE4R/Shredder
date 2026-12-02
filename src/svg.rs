@@ -503,8 +503,8 @@ impl<'a> PathTokenizer<'a> {
 mod tests {
     use super::*;
 
-    const LOGO_SVG: &str = include_str!("../guide_res/ShredderLogo.svg");
-    const LOGO_TEXT_SVG: &str = include_str!("../guide_res/ShredderLogoText.svg");
+    const LOGO_SVG: &str = include_str!("../assets/logos/ShredderLogo.svg");
+    const LOGO_TEXT_SVG: &str = include_str!("../assets/logos/ShredderLogoText.svg");
 
     #[test]
     fn rasterizes_logo_and_text_svgs_directly() {
