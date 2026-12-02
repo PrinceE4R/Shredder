@@ -1,6 +1,9 @@
+use std::sync::{Arc, OnceLock};
+
 use bevy::prelude::*;
 use bevy_egui::egui::{
-    self, Color32, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, TextureId, epaint::RectShape,
+    self, Color32, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, TextureId,
+    epaint::{Mesh, RectShape},
     pos2, vec2,
 };
 use egui_phosphor::fill as icons;
@@ -10,68 +13,141 @@ use crate::ui::{
 };
 use crate::viewport::{ViewPreset, ViewportCameraState, ViewportInputGate};
 
-const CUBE_FACES: [(ViewPreset, Vec3, [Vec3; 4]); 6] = [
-    (
-        ViewPreset::Front,
-        Vec3::NEG_Y,
-        [
-            Vec3::new(-1.0, -1.0, 1.0),
-            Vec3::new(1.0, -1.0, 1.0),
-            Vec3::new(1.0, -1.0, -1.0),
-            Vec3::new(-1.0, -1.0, -1.0),
-        ],
-    ),
-    (
-        ViewPreset::Back,
-        Vec3::Y,
-        [
-            Vec3::new(1.0, 1.0, 1.0),
-            Vec3::new(-1.0, 1.0, 1.0),
-            Vec3::new(-1.0, 1.0, -1.0),
-            Vec3::new(1.0, 1.0, -1.0),
-        ],
-    ),
-    (
-        ViewPreset::Right,
-        Vec3::X,
-        [
-            Vec3::new(1.0, -1.0, 1.0),
-            Vec3::new(1.0, 1.0, 1.0),
-            Vec3::new(1.0, 1.0, -1.0),
-            Vec3::new(1.0, -1.0, -1.0),
-        ],
-    ),
-    (
-        ViewPreset::Left,
-        Vec3::NEG_X,
-        [
-            Vec3::new(-1.0, 1.0, 1.0),
-            Vec3::new(-1.0, -1.0, 1.0),
-            Vec3::new(-1.0, -1.0, -1.0),
-            Vec3::new(-1.0, 1.0, -1.0),
-        ],
-    ),
-    (
-        ViewPreset::Top,
-        Vec3::Z,
-        [
-            Vec3::new(-1.0, 1.0, 1.0),
-            Vec3::new(1.0, 1.0, 1.0),
-            Vec3::new(1.0, -1.0, 1.0),
-            Vec3::new(-1.0, -1.0, 1.0),
-        ],
-    ),
-    (
-        ViewPreset::Bottom,
-        Vec3::NEG_Z,
-        [
-            Vec3::new(-1.0, -1.0, -1.0),
-            Vec3::new(1.0, -1.0, -1.0),
-            Vec3::new(1.0, 1.0, -1.0),
-            Vec3::new(-1.0, 1.0, -1.0),
-        ],
-    ),
-];
+const CHAMFER_M: f32 = 0.72;
+const CHAMFER_T: f32 = 0.44;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FacetKind {
+    Main(ViewPreset),
+    Edge,
+    Corner,
+}
+
+#[derive(Clone, Debug)]
+struct ViewCubeFacet {
+    kind: FacetKind,
+    normal: Vec3,
+    view_dir: Vec3,
+    vertices: Vec<Vec3>,
+}
+
+fn chamfer_facets() -> &'static [ViewCubeFacet] {
+    static FACETS: OnceLock<Vec<ViewCubeFacet>> = OnceLock::new();
+    FACETS.get_or_init(build_chamfer_facets).as_slice()
+}
+
+fn sort_ccw_around_normal(normal: Vec3, verts: &mut Vec<Vec3>) {
+    let center: Vec3 = verts.iter().copied().sum::<Vec3>() / verts.len().max(1) as f32;
+    let ref_up = if normal.y.abs() < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let tangent = ref_up.cross(normal).normalize();
+    let bitangent = normal.cross(tangent).normalize();
+
+    verts.sort_by(|a, b| {
+        let da = *a - center;
+        let db = *b - center;
+        let ang_a = da.dot(bitangent).atan2(da.dot(tangent));
+        let ang_b = db.dot(bitangent).atan2(db.dot(tangent));
+        ang_a.total_cmp(&ang_b)
+    });
+}
+
+fn build_chamfer_facets() -> Vec<ViewCubeFacet> {
+    let mut facets = Vec::with_capacity(26);
+    let m = CHAMFER_M;
+    let t = CHAMFER_T;
+
+    // 1. 6 main octagonal faces
+    let mains = [
+        (ViewPreset::Front, Vec3::NEG_Y),
+        (ViewPreset::Back, Vec3::Y),
+        (ViewPreset::Right, Vec3::X),
+        (ViewPreset::Left, Vec3::NEG_X),
+        (ViewPreset::Top, Vec3::Z),
+        (ViewPreset::Bottom, Vec3::NEG_Z),
+    ];
+    for (preset, n) in mains {
+        let (u, v) = if n.x.abs() > 0.5 {
+            (Vec3::Y, Vec3::Z)
+        } else if n.y.abs() > 0.5 {
+            (Vec3::X, Vec3::Z)
+        } else {
+            (Vec3::X, Vec3::Y)
+        };
+        let mut verts = Vec::with_capacity(8);
+        for su in [-1.0_f32, 1.0] {
+            for sv in [-1.0_f32, 1.0] {
+                verts.push(n + u * (su * m) + v * (sv * t));
+                verts.push(n + u * (su * t) + v * (sv * m));
+            }
+        }
+        sort_ccw_around_normal(n, &mut verts);
+        facets.push(ViewCubeFacet {
+            kind: FacetKind::Main(preset),
+            normal: n,
+            view_dir: n,
+            vertices: verts,
+        });
+    }
+
+    // 2. 12 45-degree edge bevel rectangles
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            let k = 3 - i - j;
+            let a = axes[i];
+            let b = axes[j];
+            let c = axes[k];
+            for sa in [-1.0_f32, 1.0] {
+                for sb in [-1.0_f32, 1.0] {
+                    let dir = (a * sa + b * sb).normalize();
+                    let mut verts = vec![
+                        a * sa + b * (sb * m) + c * t,
+                        a * sa + b * (sb * m) - c * t,
+                        a * (sa * m) + b * sb - c * t,
+                        a * (sa * m) + b * sb + c * t,
+                    ];
+                    sort_ccw_around_normal(dir, &mut verts);
+                    facets.push(ViewCubeFacet {
+                        kind: FacetKind::Edge,
+                        normal: dir,
+                        view_dir: dir,
+                        vertices: verts,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. 8 45-degree corner bevel regular hexagons
+    for sx in [-1.0_f32, 1.0] {
+        for sy in [-1.0_f32, 1.0] {
+            for sz in [-1.0_f32, 1.0] {
+                let dir = Vec3::new(sx, sy, sz).normalize();
+                let mut verts = vec![
+                    Vec3::new(sx, sy * m, sz * t),
+                    Vec3::new(sx, sy * t, sz * m),
+                    Vec3::new(sx * m, sy, sz * t),
+                    Vec3::new(sx * t, sy, sz * m),
+                    Vec3::new(sx * m, sy * t, sz),
+                    Vec3::new(sx * t, sy * m, sz),
+                ];
+                sort_ccw_around_normal(dir, &mut verts);
+                facets.push(ViewCubeFacet {
+                    kind: FacetKind::Corner,
+                    normal: dir,
+                    view_dir: dir,
+                    vertices: verts,
+                });
+            }
+        }
+    }
+
+    facets
+}
 
 /// Renders the frosted borderless circular View Cube card with Clockwise/Anticlockwise rotate,
 /// Projection toggle (`Orthogonal` / `Perspective`), Top/Front/Side buttons, and Flip control
@@ -140,7 +216,7 @@ pub fn render_view_cube_panel(
             // 1. Top chord pill: Orthogonal / Perspective toggle
             let proj_rect = Rect::from_center_size(
                 pos2(c.x, c.y - 73.0 * s),
-                vec2(106.0 * s, 25.0 * s),
+                vec2(114.0 * s, 26.0 * s),
             );
             let mode_txt = if cam_state.orthographic {
                 "Orthogonal"
@@ -153,7 +229,7 @@ pub fn render_view_cube_panel(
                 "vc_proj_toggle",
                 mode_txt,
                 cam_state.orthographic,
-                11.5 * s,
+                11.8 * s,
             )
             .on_hover_text("Toggle Perspective / Orthogonal (5)")
             .clicked()
@@ -161,10 +237,10 @@ pub fn render_view_cube_panel(
                 cam_state.orthographic = !cam_state.orthographic;
             }
 
-            // 2. Middle wide chord: [Rotate CCW] [Interactive 3D Cube] [Rotate CW]
-            let btn_s = (30.0 * s).clamp(24.0, 34.0);
+            // 2. Middle wide chord: [Rotate CCW] [Interactive 3D Chamfered Cube] [Rotate CW]
+            let btn_s = (32.0 * s).clamp(26.0, 36.0);
             let ccw_rect =
-                Rect::from_center_size(pos2(c.x - 74.0 * s, c.y - 17.0 * s), vec2(btn_s, btn_s));
+                Rect::from_center_size(pos2(c.x - 76.0 * s, c.y - 16.0 * s), vec2(btn_s, btn_s));
             if compact_icon_button_at(
                 ui,
                 ccw_rect,
@@ -179,7 +255,7 @@ pub fn render_view_cube_panel(
             }
 
             let cw_rect =
-                Rect::from_center_size(pos2(c.x + 74.0 * s, c.y - 17.0 * s), vec2(btn_s, btn_s));
+                Rect::from_center_size(pos2(c.x + 76.0 * s, c.y - 16.0 * s), vec2(btn_s, btn_s));
             if compact_icon_button_at(ui, cw_rect, "vc_cw", icons::ARROW_CLOCKWISE, false)
                 .on_hover_text("Rotate 90° Clockwise")
                 .clicked()
@@ -188,8 +264,8 @@ pub fn render_view_cube_panel(
             }
 
             let cube_rect = Rect::from_center_size(
-                pos2(c.x, c.y - 17.0 * s),
-                vec2(104.0 * s, 94.0 * s),
+                pos2(c.x, c.y - 16.0 * s),
+                vec2(102.0 * s, 92.0 * s),
             );
             let cube_resp = ui.interact(
                 cube_rect,
@@ -202,13 +278,12 @@ pub fn render_view_cube_panel(
                 &cube_resp,
                 cam_state,
                 gate,
-                active_preset,
             );
 
             // 3. Lower-middle chord: Top / Front / Side quick snap pills
-            let pill_w = 50.0 * s;
-            let pill_h = 25.0 * s;
-            let gap = 6.0 * s;
+            let pill_w = 53.0 * s;
+            let pill_h = 26.0 * s;
+            let gap = 6.5 * s;
             let row3_y = c.y + 40.0 * s;
 
             let top_rect = Rect::from_center_size(pos2(c.x - (pill_w + gap), row3_y), vec2(pill_w, pill_h));
@@ -218,7 +293,7 @@ pub fn render_view_cube_panel(
                 "vc_top",
                 "Top",
                 active_preset == Some(ViewPreset::Top),
-                11.5 * s,
+                11.6 * s,
             )
             .clicked()
             {
@@ -232,7 +307,7 @@ pub fn render_view_cube_panel(
                 "vc_front",
                 "Front",
                 active_preset == Some(ViewPreset::Front),
-                11.5 * s,
+                11.6 * s,
             )
             .clicked()
             {
@@ -246,7 +321,7 @@ pub fn render_view_cube_panel(
                 "vc_side",
                 "Side",
                 active_preset == Some(ViewPreset::Right),
-                11.5 * s,
+                11.6 * s,
             )
             .clicked()
             {
@@ -259,8 +334,8 @@ pub fn render_view_cube_panel(
                 None => "Flip Side".to_owned(),
             };
             let flip_rect = Rect::from_center_size(
-                pos2(c.x, c.y + 69.0 * s),
-                vec2(110.0 * s, 24.5 * s),
+                pos2(c.x, c.y + 70.0 * s),
+                vec2(114.0 * s, 25.5 * s),
             );
             if compact_icon_pill_button_at(
                 ui,
@@ -268,7 +343,7 @@ pub fn render_view_cube_panel(
                 "vc_flip",
                 icons::SWAP,
                 &flip_label,
-                11.2 * s,
+                11.5 * s,
             )
             .on_hover_text("Flip Front/Back, Left/Right, Top/Bottom")
             .clicked()
@@ -276,32 +351,32 @@ pub fn render_view_cube_panel(
                 cam_state.flip_opposite();
             }
 
-            // 5. Bottom chord: compact X Y Z color legend
-            let legend_y = c.y + 92.0 * s;
-            let legend_step = 24.0 * s;
+            // 5. Bottom chord: compact X Y Z color legend using ShredderPalette accents
+            let legend_y = c.y + 93.0 * s;
+            let legend_step = 26.0 * s;
             axis_dot_at(
                 ui,
                 pos2(c.x - legend_step, legend_y),
-                Color32::from_rgb(0xCC, 0x2E, 0x2E),
+                pal.accent_red,
                 "X",
                 pal.text_muted,
-                10.5 * s,
+                11.0 * s,
             );
             axis_dot_at(
                 ui,
                 pos2(c.x, legend_y),
-                Color32::from_rgb(0x28, 0xB8, 0x62),
+                pal.accent_green,
                 "Y",
                 pal.text_muted,
-                10.5 * s,
+                11.0 * s,
             );
             axis_dot_at(
                 ui,
                 pos2(c.x + legend_step, legend_y),
-                Color32::from_rgb(0x20, 0x78, 0xD8),
+                pal.accent_primary_hover,
                 "Z",
                 pal.text_muted,
-                10.5 * s,
+                11.0 * s,
             );
         });
 
@@ -314,11 +389,10 @@ fn draw_interactive_3d_cube(
     resp: &egui::Response,
     cam_state: &mut ViewportCameraState,
     gate: &mut ViewportInputGate,
-    active_preset: Option<ViewPreset>,
 ) {
     let pal = active_palette(ui.ctx());
     let inv_rot = cam_state.orientation.inverse();
-    let half_extent = rect.height().min(rect.width()) * 0.30;
+    let half_extent = rect.height().min(rect.width()) * 0.315;
     let center = rect.center();
 
     let project = |p: Vec3| -> Pos2 {
@@ -331,35 +405,40 @@ fn draw_interactive_3d_cube(
         )
     };
 
-    struct ProjectedFace {
-        preset: ViewPreset,
-        quad: [Pos2; 4],
+    struct ProjectedFacet {
+        facet_id: usize,
+        kind: FacetKind,
+        view_dir: Vec3,
+        poly: Vec<Pos2>,
         center_2d: Pos2,
         depth_z: f32,
         facing: f32,
     }
 
-    let mut visible: Vec<ProjectedFace> = CUBE_FACES
+    let mut visible: Vec<ProjectedFacet> = chamfer_facets()
         .iter()
-        .filter_map(|&(preset, normal, corners)| {
-            let n_view = inv_rot * normal;
-            if n_view.z <= 0.02 {
+        .enumerate()
+        .filter_map(|(facet_id, facet)| {
+            let n_view = inv_rot * facet.normal;
+            if n_view.z <= 0.04 {
                 return None;
             }
-            let quad = [
-                project(corners[0]),
-                project(corners[1]),
-                project(corners[2]),
-                project(corners[3]),
-            ];
-            let avg_z = corners.iter().map(|&c| (inv_rot * c).z).sum::<f32>() * 0.25;
+            let poly: Vec<Pos2> = facet.vertices.iter().map(|&p| project(p)).collect();
+            let avg_z = facet
+                .vertices
+                .iter()
+                .map(|&v| (inv_rot * v).z)
+                .sum::<f32>()
+                / facet.vertices.len() as f32;
             let c2 = Pos2::new(
-                quad.iter().map(|p| p.x).sum::<f32>() * 0.25,
-                quad.iter().map(|p| p.y).sum::<f32>() * 0.25,
+                poly.iter().map(|p| p.x).sum::<f32>() / poly.len() as f32,
+                poly.iter().map(|p| p.y).sum::<f32>() / poly.len() as f32,
             );
-            Some(ProjectedFace {
-                preset,
-                quad,
+            Some(ProjectedFacet {
+                facet_id,
+                kind: facet.kind,
+                view_dir: facet.view_dir,
+                poly,
                 center_2d: c2,
                 depth_z: avg_z,
                 facing: n_view.z,
@@ -370,14 +449,14 @@ fn draw_interactive_3d_cube(
     visible.sort_by(|a, b| a.depth_z.total_cmp(&b.depth_z));
 
     let pointer_pos = ui.ctx().pointer_hover_pos();
-    let mut hovered_face: Option<ViewPreset> = None;
+    let mut hovered_idx: Option<usize> = None;
     if resp.hovered()
         && !resp.dragged()
         && let Some(ptr) = pointer_pos
     {
-        for face in visible.iter().rev() {
-            if point_in_quad(ptr, &face.quad) {
-                hovered_face = Some(face.preset);
+        for (idx, facet) in visible.iter().enumerate().rev() {
+            if point_in_convex_poly(ptr, &facet.poly) {
+                hovered_idx = Some(idx);
                 break;
             }
         }
@@ -395,7 +474,7 @@ fn draw_interactive_3d_cube(
         }
     } else {
         gate.is_dragging_view_cube = false;
-        if hovered_face.is_some() {
+        if hovered_idx.is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         } else if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
@@ -403,52 +482,84 @@ fn draw_interactive_3d_cube(
     }
 
     if resp.clicked()
-        && let Some(face) = hovered_face
+        && let Some(idx) = hovered_idx
     {
-        cam_state.snap_to(face);
+        let facet = &visible[idx];
+        match facet.kind {
+            FacetKind::Main(preset) => cam_state.snap_to(preset),
+            FacetKind::Edge | FacetKind::Corner => cam_state.snap_to_dir(facet.view_dir),
+        }
     }
 
+    // Milled seam grooves use card_bottom (#101010 in dark / #EEF1F5 in light) to preserve
+    // Shredder's borderless plate separation without harsh black wireframes.
+    let seam_stroke = Stroke::new(1.35, pal.card_bottom);
+    let base_id = ui.make_persistent_id("vc_cube_facets");
+
     let painter = ui.painter();
-    for face in &visible {
-        let is_hovered = hovered_face == Some(face.preset);
-        let is_active = active_preset == Some(face.preset);
+    for (idx, facet) in visible.iter().enumerate() {
+        let is_hovered = hovered_idx == Some(idx);
+        let is_active = cam_state.is_aligned_to_dir(facet.view_dir);
+        let hover_t = ui.ctx().animate_bool_with_time(
+            base_id.with(("hover", facet.facet_id)),
+            is_hovered,
+            metrics::ANIM_DURATION,
+        );
+        let active_t = ui.ctx().animate_bool_with_time(
+            base_id.with(("active", facet.facet_id)),
+            is_active,
+            metrics::ANIM_DURATION,
+        );
 
-        let shade = (0.35 + 0.65 * face.facing).clamp(0.0, 1.0);
-        let base_col = lerp_color(pal.surface_pressed, pal.surface_hover, shade);
-        let fill = if is_hovered {
-            pal.accent_primary_hover
-        } else if is_active {
-            pal.accent_primary
-        } else {
-            base_col
+        let shade = (0.15 + 0.65 * facet.facing).clamp(0.0, 1.0);
+        let base_fill = match facet.kind {
+            FacetKind::Main(_) => lerp_color(pal.surface, pal.surface_hover, shade),
+            FacetKind::Edge => lerp_color(pal.surface_pressed, pal.surface, shade),
+            FacetKind::Corner => lerp_color(pal.card_top, pal.surface_disabled, shade),
         };
+        let with_active = lerp_color(base_fill, pal.surface_hover, active_t);
+        let fill = lerp_color(with_active, pal.accent_primary, hover_t);
 
-        painter.add(Shape::convex_polygon(
-            face.quad.to_vec(),
-            fill,
-            Stroke::NONE,
-        ));
+        // Build direct triangle-fan Mesh instead of Shape::convex_polygon so epaint's path
+        // feathering never computes 1 / sin(angle) miter spikes on grazing-angle bevel slivers.
+        let n_verts = facet.poly.len();
+        if n_verts >= 3 {
+            let mut mesh = Mesh::default();
+            for &pt in &facet.poly {
+                mesh.colored_vertex(pt, fill);
+            }
+            for i in 1..(n_verts as u32 - 1) {
+                mesh.add_triangle(0, i, i + 1);
+            }
+            painter.add(Shape::mesh(Arc::new(mesh)));
+        }
+        for i in 0..n_verts {
+            let a = facet.poly[i];
+            let b = facet.poly[(i + 1) % n_verts];
+            if a.distance_sq(b) >= 0.25 {
+                painter.line_segment([a, b], seam_stroke);
+            }
+        }
 
-        if face.facing > 0.30 {
-            let label_alpha = ((face.facing - 0.30) / 0.32).clamp(0.0, 1.0);
-            let label_base = if is_hovered || is_active {
-                pal.accent_fg
-            } else {
-                pal.text_primary
-            };
+        if let FacetKind::Main(preset) = facet.kind
+            && facet.facing > 0.32
+        {
+            let label_alpha = ((facet.facing - 0.32) / 0.30).clamp(0.0, 1.0);
+            let idle_text = lerp_color(pal.text_muted, pal.text_primary, label_alpha.max(active_t));
+            let label_base = lerp_color(idle_text, pal.accent_fg, hover_t);
             let fg = Color32::from_rgba_unmultiplied(
                 label_base.r(),
                 label_base.g(),
                 label_base.b(),
                 (label_alpha * 255.0).round() as u8,
             );
-            let font_sz = (half_extent * 0.32).clamp(8.5, 11.0);
+            let font_sz = (half_extent * 0.29).clamp(7.8, 9.6);
             let galley =
-                painter.layout_no_wrap(face.preset.short_label().to_owned(), text_font(font_sz), fg);
+                painter.layout_no_wrap(preset.short_label().to_owned(), text_font(font_sz), fg);
             painter.galley(
                 Pos2::new(
-                    face.center_2d.x - galley.size().x * 0.5,
-                    face.center_2d.y - galley.size().y * 0.5,
+                    facet.center_2d.x - galley.size().x * 0.5,
+                    facet.center_2d.y - galley.size().y * 0.5,
                 ),
                 galley,
                 fg,
@@ -457,12 +568,15 @@ fn draw_interactive_3d_cube(
     }
 }
 
-fn point_in_quad(p: Pos2, quad: &[Pos2; 4]) -> bool {
+fn point_in_convex_poly(p: Pos2, poly: &[Pos2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
     let mut pos = 0;
     let mut neg = 0;
-    for i in 0..4 {
-        let a = quad[i];
-        let b = quad[(i + 1) % 4];
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
         let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
         if cross >= 0.0 {
             pos += 1;
@@ -471,7 +585,7 @@ fn point_in_quad(p: Pos2, quad: &[Pos2; 4]) -> bool {
             neg += 1;
         }
     }
-    pos == 4 || neg == 4
+    pos == poly.len() || neg == poly.len()
 }
 
 fn compact_icon_button_at(
@@ -522,16 +636,22 @@ fn compact_pill_button_at(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let t = ui
+    let active_t = ui
         .ctx()
-        .animate_bool_with_time(id, active || resp.hovered(), metrics::ANIM_DURATION);
-    let bg = lerp_color(pal.surface, pal.accent_primary, t);
-    let fg = lerp_color(pal.text_primary, pal.accent_fg, t);
+        .animate_bool_with_time(id.with("active"), active, metrics::ANIM_DURATION);
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), resp.hovered(), metrics::ANIM_DURATION);
+    let inactive_bg = lerp_color(pal.surface, pal.surface_hover, hover_t);
+    let active_bg = lerp_color(pal.accent_primary, pal.accent_primary_hover, hover_t);
+    let bg = lerp_color(inactive_bg, active_bg, active_t);
+    let idle_fg = lerp_color(pal.text_muted, pal.text_primary, hover_t);
+    let fg = lerp_color(idle_fg, pal.accent_fg, active_t);
     ui.painter()
         .rect_filled(rect, metrics::pill_radius(rect.height()), bg);
     let g = ui.painter().layout_no_wrap(
         label.to_owned(),
-        text_font(font_px.clamp(8.5, 11.5)),
+        text_font(font_px.clamp(9.0, 12.2)),
         fg,
     );
     ui.painter().galley(
@@ -566,7 +686,7 @@ fn compact_icon_pill_button_at(
     let fg = lerp_color(pal.text_primary, pal.accent_fg, t);
     ui.painter()
         .rect_filled(rect, metrics::pill_radius(rect.height()), bg);
-    let f = font_px.clamp(8.5, 11.5);
+    let f = font_px.clamp(9.0, 12.2);
     let ig = ui
         .painter()
         .layout_no_wrap(icon.to_owned(), icon_font(f + 1.2), fg);
@@ -624,7 +744,7 @@ mod tests {
         let mut gate = ViewportInputGate::default();
 
         for (w, h) in [(1920.0, 1080.0), (1440.0, 900.0), (800.0, 600.0)] {
-            let d = (w * 0.175_f32).clamp(200.0, 240.0);
+            let d = (w * 0.172_f32).clamp(196.0, 232.0);
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))),
                 ..Default::default()
@@ -643,6 +763,80 @@ mod tests {
                 assert!(r.right() <= w);
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn view_cube_emits_no_out_of_bounds_shapes_across_rotations() {
+        use bevy_egui::egui::epaint::{TessellationOptions, Tessellator};
+
+        let ctx = egui::Context::default();
+        setup_shredder_ui(&ctx);
+        let mut cam = ViewportCameraState::default();
+        let mut gate = ViewportInputGate::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+            ..Default::default()
+        };
+
+        let font_tex_size = [1024, 1024];
+        for step in 0..180 {
+            cam.orbit_delta(Vec2::new(7.3, 4.1 + (step % 13) as f32 * 0.45));
+            let mut card_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                card_rect = render_view_cube_panel(
+                    ui.ctx(),
+                    Pos2::new(1420.0, 72.0),
+                    232.0,
+                    None,
+                    &mut cam,
+                    &mut gate,
+                );
+            });
+
+            let mut tess = Tessellator::new(1.0, TessellationOptions::default(), font_tex_size, Vec::new());
+            let clipped_primitives = tess.tessellate_shapes(out.shapes);
+            for prim in &clipped_primitives {
+                if let bevy_egui::egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+                    for v in &mesh.vertices {
+                        assert!(
+                            card_rect.expand(4.0).contains(v.pos),
+                            "tessellated vertex {:?} escaped view cube circle {card_rect:?} at step {step}",
+                            v.pos
+                        );
+                    }
+                }
+            }
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn chamfer_cube_has_26_planar_facets_and_45_degree_edge_views() {
+        let facets = chamfer_facets();
+        assert_eq!(facets.len(), 26);
+
+        let mains = facets.iter().filter(|f| matches!(f.kind, FacetKind::Main(_))).count();
+        let edges = facets.iter().filter(|f| matches!(f.kind, FacetKind::Edge)).count();
+        let corners = facets.iter().filter(|f| matches!(f.kind, FacetKind::Corner)).count();
+        assert_eq!((mains, edges, corners), (6, 12, 8));
+
+        for f in facets {
+            let expected_verts = match f.kind {
+                FacetKind::Main(_) => 8,
+                FacetKind::Edge => 4,
+                FacetKind::Corner => 6,
+            };
+            assert_eq!(f.vertices.len(), expected_verts);
+            let plane_d = f.vertices[0].dot(f.normal);
+            for &v in &f.vertices {
+                assert!((v.dot(f.normal) - plane_d).abs() < 1e-4);
+            }
+            if matches!(f.kind, FacetKind::Edge) {
+                let q = crate::viewport::orientation_for_view_dir(f.view_dir);
+                let fwd = q * Vec3::NEG_Z;
+                assert!(fwd.dot(-f.view_dir.normalize()) > 0.999);
+            }
         }
     }
 }

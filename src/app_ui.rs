@@ -298,7 +298,7 @@ pub fn viewport_ui_system(
     }
 
     // Circular View Cube card above the right bar
-    let vc_d = (vp_w * 0.175).clamp(200.0, 240.0);
+    let vc_d = (vp_w * 0.172).clamp(196.0, 232.0);
     let vc_right = if show_side_bars && side_w > vc_d + margin {
         vp.right() - (side_w - vc_d) * 0.5
     } else {

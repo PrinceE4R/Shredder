@@ -211,6 +211,20 @@ impl ViewportCameraState {
         self.target_orientation = preset.orientation();
     }
 
+    /// Snaps the camera to look cleanly from outward direction `dir` (supports 45° edge/corner views).
+    pub fn snap_to_dir(&mut self, dir: Vec3) {
+        self.target_orientation = orientation_for_view_dir(dir);
+    }
+
+    pub fn is_aligned_to_dir(&self, dir: Vec3) -> bool {
+        let n = dir.normalize_or_zero();
+        if n == Vec3::ZERO {
+            return false;
+        }
+        let view_fwd = self.orientation * Vec3::NEG_Z;
+        view_fwd.dot(-n) > 0.992
+    }
+
     /// Rotates the current camera view clockwise or anticlockwise by 90 degrees around the view axis.
     pub fn rotate_roll_90(&mut self, clockwise: bool) {
         let angle = if clockwise { FRAC_PI_2 } else { -FRAC_PI_2 };
@@ -281,6 +295,20 @@ impl ViewportCameraState {
             view_fwd.dot(pf) > 0.985
         })
     }
+}
+
+/// Computes a level Z-up camera orientation looking from outward direction `dir` toward origin.
+pub fn orientation_for_view_dir(dir: Vec3) -> Quat {
+    let cam_z = dir.normalize_or_zero();
+    if cam_z == Vec3::ZERO || cam_z.z > 0.999 {
+        return ViewPreset::Top.orientation();
+    }
+    if cam_z.z < -0.999 {
+        return ViewPreset::Bottom.orientation();
+    }
+    let cam_x = Vec3::Z.cross(cam_z).normalize();
+    let cam_y = cam_z.cross(cam_x).normalize();
+    Quat::from_mat3(&Mat3::from_cols(cam_x, cam_y, cam_z)).normalize()
 }
 
 #[derive(Component)]
