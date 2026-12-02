@@ -1,0 +1,531 @@
+use std::sync::Arc;
+
+use bevy_egui::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Rect, Shape,
+    Stroke, StrokeKind,
+    epaint::{Mesh, RectShape, TessellationOptions, Tessellator},
+};
+
+/// Core Shredder UI palette constants derived from `UI_DESIGN_SPEC.txt`.
+pub mod palette {
+    use super::Color32;
+
+    pub const CANVAS_BG: Color32 = Color32::BLACK;
+    pub const CARD_TOP: Color32 = Color32::from_rgb(0x15, 0x15, 0x15);
+    pub const CARD_BOTTOM: Color32 = Color32::from_rgb(0x10, 0x10, 0x10);
+    pub const SURFACE: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
+    pub const SURFACE_HOVER: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
+    pub const SURFACE_PRESSED: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
+    pub const SURFACE_DISABLED: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
+
+    pub const TEXT_PRIMARY: Color32 = Color32::WHITE;
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
+    pub const TEXT_SUBTLE: Color32 = Color32::from_rgb(0x62, 0x62, 0x62);
+    pub const DISABLED_FG: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
+
+    pub const ACCENT_BLUE: Color32 = Color32::from_rgb(0x00, 0x54, 0xA5);
+    pub const ACCENT_BLUE_HOVER: Color32 = Color32::from_rgb(0x0B, 0x67, 0xC2);
+    pub const ACCENT_MAGENTA: Color32 = Color32::from_rgb(0xB0, 0x00, 0x95);
+    pub const ACCENT_GREEN: Color32 = Color32::from_rgb(0x14, 0xA9, 0x50);
+    pub const ACCENT_RED: Color32 = Color32::from_rgb(0xCC, 0x00, 0x00);
+    pub const ACCENT_WHITE: Color32 = Color32::WHITE;
+    pub const FG_ON_WHITE: Color32 = Color32::from_rgb(0x0E, 0x0E, 0x0E);
+
+    pub const MODAL_BACKDROP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 170);
+    pub const DIVIDER: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
+}
+
+/// Complete theme color set used by all Shredder widgets.
+/// Supports both the default neutral dark palette and tonal primary-accented palettes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShredderPalette {
+    pub canvas_bg: Color32,
+    pub card_top: Color32,
+    pub card_bottom: Color32,
+    pub surface: Color32,
+    pub surface_hover: Color32,
+    pub surface_pressed: Color32,
+    pub surface_disabled: Color32,
+    pub text_primary: Color32,
+    pub text_muted: Color32,
+    pub text_subtle: Color32,
+    pub disabled_fg: Color32,
+    pub accent_primary: Color32,
+    pub accent_primary_hover: Color32,
+    pub accent_secondary: Color32,
+    pub accent_green: Color32,
+    pub accent_red: Color32,
+    pub accent_white: Color32,
+    pub fg_on_white: Color32,
+    pub modal_backdrop: Color32,
+    pub divider: Color32,
+}
+
+impl ShredderPalette {
+    /// Standard Shredder dark UI palette matching `UI-Demo2.png`.
+    pub const fn dark_default() -> Self {
+        Self {
+            canvas_bg: palette::CANVAS_BG,
+            card_top: palette::CARD_TOP,
+            card_bottom: palette::CARD_BOTTOM,
+            surface: palette::SURFACE,
+            surface_hover: palette::SURFACE_HOVER,
+            surface_pressed: palette::SURFACE_PRESSED,
+            surface_disabled: palette::SURFACE_DISABLED,
+            text_primary: palette::TEXT_PRIMARY,
+            text_muted: palette::TEXT_MUTED,
+            text_subtle: palette::TEXT_SUBTLE,
+            disabled_fg: palette::DISABLED_FG,
+            accent_primary: palette::ACCENT_BLUE,
+            accent_primary_hover: palette::ACCENT_BLUE_HOVER,
+            accent_secondary: palette::ACCENT_MAGENTA,
+            accent_green: palette::ACCENT_GREEN,
+            accent_red: palette::ACCENT_RED,
+            accent_white: palette::ACCENT_WHITE,
+            fg_on_white: palette::FG_ON_WHITE,
+            modal_backdrop: palette::MODAL_BACKDROP,
+            divider: palette::DIVIDER,
+        }
+    }
+
+    /// Generates an accent-themed palette from a single primary color (`primary`),
+    /// replacing darks, greys, and white with tonal shades and tints of `primary`.
+    pub fn from_primary(primary: Color32) -> Self {
+        let (h, s, l) = rgb_to_hsl(primary);
+        let sat_dark = (s * 0.72).clamp(0.42, 0.85);
+        let sat_mid = (s * 0.82).clamp(0.50, 0.92);
+        let sat_vivid = s.max(0.75);
+        let primary_l = l.clamp(0.32, 0.48);
+
+        let canvas_bg = hsl_to_rgb(h, sat_dark, 0.055);
+        let card_top = hsl_to_rgb(h, sat_dark, 0.085);
+        let card_bottom = hsl_to_rgb(h, sat_dark, 0.065);
+        let surface = hsl_to_rgb(h, sat_mid, 0.135);
+        let surface_hover = hsl_to_rgb(h, sat_mid, 0.195);
+        let surface_pressed = hsl_to_rgb(h, sat_mid, 0.105);
+        let surface_disabled = hsl_to_rgb(h, sat_dark * 0.50, 0.095);
+
+        let text_primary = hsl_to_rgb(h, (s * 0.92).clamp(0.65, 1.0), 0.91);
+        let text_muted = hsl_to_rgb(h, sat_mid * 0.72, 0.62);
+        let text_subtle = hsl_to_rgb(h, sat_mid * 0.62, 0.47);
+        let disabled_fg = hsl_to_rgb(h, sat_dark * 0.50, 0.50);
+
+        let accent_primary = hsl_to_rgb(h, sat_vivid, primary_l);
+        let accent_primary_hover = hsl_to_rgb(h, sat_vivid, (primary_l + 0.08).min(0.58));
+        let accent_secondary = hsl_to_rgb(h, sat_vivid, (primary_l + 0.13).clamp(0.46, 0.62));
+
+        Self {
+            canvas_bg,
+            card_top,
+            card_bottom,
+            surface,
+            surface_hover,
+            surface_pressed,
+            surface_disabled,
+            text_primary,
+            text_muted,
+            text_subtle,
+            disabled_fg,
+            accent_primary,
+            accent_primary_hover,
+            accent_secondary,
+            accent_green: palette::ACCENT_GREEN,
+            accent_red: palette::ACCENT_RED,
+            accent_white: text_primary,
+            fg_on_white: canvas_bg,
+            modal_backdrop: Color32::from_rgba_unmultiplied(
+                canvas_bg.r(),
+                canvas_bg.g(),
+                canvas_bg.b(),
+                185,
+            ),
+            divider: surface,
+        }
+    }
+}
+
+impl Default for ShredderPalette {
+    fn default() -> Self {
+        Self::dark_default()
+    }
+}
+
+fn active_palette_id() -> Id {
+    Id::new("shredder_active_palette")
+}
+
+/// Returns the currently scoped [`ShredderPalette`] (defaults to [`ShredderPalette::dark_default`]).
+pub fn active_palette(ctx: &egui::Context) -> ShredderPalette {
+    ctx.data(|d| d.get_temp::<ShredderPalette>(active_palette_id()))
+        .unwrap_or_else(ShredderPalette::dark_default)
+}
+
+/// Temporarily overrides the active [`ShredderPalette`] for all widgets rendered inside `f`.
+pub fn with_palette<R>(
+    ctx: &egui::Context,
+    pal: ShredderPalette,
+    f: impl FnOnce() -> R,
+) -> R {
+    let prev = active_palette(ctx);
+    ctx.data_mut(|d| d.insert_temp(active_palette_id(), pal));
+    let ret = f();
+    ctx.data_mut(|d| d.insert_temp(active_palette_id(), prev));
+    ret
+}
+
+/// Consistent geometry constants across all Shredder UI elements.
+pub mod metrics {
+    use super::CornerRadius;
+
+    /// 2px border width for linear objects excluding icons.
+    pub const BORDER_WIDTH: f32 = 2.0;
+
+    pub const CARD_RADIUS: f32 = 22.0;
+    pub const MENU_RADIUS: f32 = 14.0;
+    pub const SQUIRCLE_RADIUS: f32 = 9.0;
+    pub const CHECKBOX_RADIUS: f32 = 6.0;
+    pub const ITEM_RADIUS: f32 = 8.0;
+
+    pub const BUTTON_HEIGHT: f32 = 44.0;
+    pub const BUTTON_EXPAND_RATIO: f32 = 2.25;
+
+    pub const SWITCH_SIZE: f32 = 30.0;
+    pub const SLIDER_HEIGHT: f32 = 24.0;
+    pub const SLIDER_PADDING: f32 = 5.0; // 10px total vertical/edge inset
+    pub const LOADER_HEIGHT: f32 = 14.0;
+    pub const FIELD_HEIGHT: f32 = 34.0;
+    pub const DROPDOWN_HEIGHT: f32 = 34.0;
+    pub const RADIO_HEIGHT: f32 = 28.0;
+    pub const CHECKBOX_BOX_SIZE: f32 = 20.0;
+
+    pub const ANIM_DURATION: f32 = 0.16;
+
+    /// Full pill corner radius (`BR = 100%`).
+    #[inline]
+    pub fn pill_radius(height: f32) -> CornerRadius {
+        CornerRadius::from(height * 0.5)
+    }
+
+    /// 60% border radius for horizontal loaders (`60%` of half-height).
+    #[inline]
+    pub fn loader_radius(height: f32) -> CornerRadius {
+        CornerRadius::from(height * 0.30)
+    }
+}
+
+/// Semantic accent color roles used across buttons, badges, and highlights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShredderAccent {
+    #[default]
+    Blue,
+    Magenta,
+    Green,
+    Red,
+    /// Bright high-contrast hover (white with dark foreground), ideal for Cancel buttons.
+    White,
+    Neutral,
+}
+
+impl ShredderAccent {
+    #[inline]
+    pub fn color(self) -> Color32 {
+        self.color_in(&ShredderPalette::dark_default())
+    }
+
+    #[inline]
+    pub fn color_in(self, pal: &ShredderPalette) -> Color32 {
+        match self {
+            Self::Blue => pal.accent_primary,
+            Self::Magenta => pal.accent_secondary,
+            Self::Green => pal.accent_green,
+            Self::Red => pal.accent_red,
+            Self::White => pal.accent_white,
+            Self::Neutral => pal.surface_hover,
+        }
+    }
+
+    #[inline]
+    pub fn foreground_in(self, pal: &ShredderPalette) -> Color32 {
+        match self {
+            Self::White => pal.fg_on_white,
+            _ => pal.text_primary,
+        }
+    }
+}
+
+/// Font helper for Poppins Bold UI copy.
+#[inline]
+pub fn text_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+/// Font helper targeting the Phosphor Filled icon font family.
+#[inline]
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("phosphor".into()))
+}
+
+/// Registers Poppins Bold + Phosphor Filled icons and applies global Shredder dark styling.
+pub fn setup_shredder_ui(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    fonts.font_data.insert(
+        "poppins_bold".to_owned(),
+        FontData::from_static(include_bytes!("../../assets/fonts/Poppins-Bold.ttf")).into(),
+    );
+
+    if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
+        proportional.insert(0, "poppins_bold".to_owned());
+    }
+
+    // Add Phosphor Filled after Poppins Bold so lowercase glyphs never resolve to blank ligature slots.
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Fill);
+    ctx.set_fonts(fonts);
+
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        let mut visuals = egui::Visuals::dark();
+
+        visuals.panel_fill = palette::CANVAS_BG;
+        visuals.window_fill = palette::CARD_TOP;
+        visuals.extreme_bg_color = palette::SURFACE;
+        visuals.faint_bg_color = palette::CARD_BOTTOM;
+        visuals.code_bg_color = palette::SURFACE;
+
+        visuals.window_corner_radius = CornerRadius::from(metrics::CARD_RADIUS);
+        visuals.window_stroke = Stroke::NONE;
+        visuals.menu_corner_radius = CornerRadius::from(metrics::MENU_RADIUS);
+
+        visuals.selection.bg_fill = palette::ACCENT_BLUE;
+        visuals.selection.stroke = Stroke::new(metrics::BORDER_WIDTH, palette::TEXT_PRIMARY);
+        visuals.text_cursor.stroke = Stroke::new(metrics::BORDER_WIDTH, palette::TEXT_PRIMARY);
+        visuals.override_text_color = Some(palette::TEXT_PRIMARY);
+
+        visuals.widgets.noninteractive.bg_fill = palette::SURFACE;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
+
+        visuals.widgets.inactive.bg_fill = palette::SURFACE;
+        visuals.widgets.inactive.weak_bg_fill = palette::SURFACE;
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
+        visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+
+        visuals.widgets.hovered.bg_fill = palette::SURFACE_HOVER;
+        visuals.widgets.hovered.weak_bg_fill = palette::SURFACE_HOVER;
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
+        visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+        visuals.widgets.hovered.expansion = 0.0;
+
+        visuals.widgets.active.bg_fill = palette::ACCENT_BLUE;
+        visuals.widgets.active.weak_bg_fill = palette::ACCENT_BLUE;
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette::TEXT_PRIMARY);
+        visuals.widgets.active.bg_stroke = Stroke::NONE;
+        visuals.widgets.active.expansion = 0.0;
+
+        style.visuals = visuals;
+        style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+        style.spacing.button_padding = egui::vec2(14.0, 8.0);
+        style.animation_time = metrics::ANIM_DURATION;
+    });
+}
+
+#[inline]
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+#[inline]
+pub fn ease_in_out_sine(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    0.5 * (1.0 - (std::f32::consts::PI * t).cos())
+}
+
+#[inline]
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let r = (a.r() as f32 * inv + b.r() as f32 * t).round() as u8;
+    let g = (a.g() as f32 * inv + b.g() as f32 * t).round() as u8;
+    let bl = (a.b() as f32 * inv + b.b() as f32 * t).round() as u8;
+    let al = (a.a() as f32 * inv + b.a() as f32 * t).round() as u8;
+    Color32::from_rgba_unmultiplied(r, g, bl, al)
+}
+
+fn rgb_to_hsl(c: Color32) -> (f32, f32, f32) {
+    let r = c.r() as f32 / 255.0;
+    let g = c.g() as f32 / 255.0;
+    let b = c.b() as f32 / 255.0;
+
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+
+    if d <= 1e-5 {
+        return (0.0, 0.0, l);
+    }
+
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+
+    let mut h = if (max - r).abs() <= 1e-5 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() <= 1e-5 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h /= 6.0;
+    (h, s, l)
+}
+
+fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
+    if t < 0.0 {
+        t += 1.0;
+    }
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color32 {
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    if s <= 1e-5 {
+        let v = (l * 255.0).round() as u8;
+        return Color32::from_rgb(v, v, v);
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let r = (hue_to_rgb(p, q, h + 1.0 / 3.0) * 255.0).round() as u8;
+    let g = (hue_to_rgb(p, q, h) * 255.0).round() as u8;
+    let b = (hue_to_rgb(p, q, h - 1.0 / 3.0) * 255.0).round() as u8;
+    Color32::from_rgb(r, g, b)
+}
+
+/// Builds a feathered vertical linear gradient rounded-rectangle [`Shape`].
+pub fn vertical_gradient_shape(
+    ctx: &egui::Context,
+    rect: Rect,
+    corner_radius: impl Into<CornerRadius>,
+    top_color: Color32,
+    bottom_color: Color32,
+) -> Shape {
+    if !rect.is_positive() {
+        return Shape::Noop;
+    }
+
+    let corner_radius = corner_radius.into();
+    let mut tessellator = Tessellator::new(
+        ctx.pixels_per_point(),
+        TessellationOptions::default(),
+        [1, 1],
+        Vec::new(),
+    );
+
+    let mut mesh = Mesh::default();
+    tessellator.tessellate_rect(
+        &RectShape::filled(rect, corner_radius, Color32::WHITE),
+        &mut mesh,
+    );
+
+    let height = rect.height().max(1.0);
+    for v in &mut mesh.vertices {
+        let t = ((v.pos.y - rect.top()) / height).clamp(0.0, 1.0);
+        let grad = lerp_color(top_color, bottom_color, t);
+        let alpha = ((grad.a() as f32 / 255.0) * v.color.a() as f32).round() as u8;
+        v.color = Color32::from_rgba_unmultiplied(grad.r(), grad.g(), grad.b(), alpha);
+    }
+
+    Shape::mesh(Arc::new(mesh))
+}
+
+/// Paints an anti-aliased rounded rectangle with a vertical linear gradient (`top_color` -> `bottom_color`).
+pub fn paint_vertical_gradient_rect(
+    ui: &egui::Ui,
+    rect: Rect,
+    corner_radius: impl Into<CornerRadius>,
+    top_color: Color32,
+    bottom_color: Color32,
+    stroke: Stroke,
+) {
+    let corner_radius = corner_radius.into();
+    let shape = vertical_gradient_shape(ui.ctx(), rect, corner_radius, top_color, bottom_color);
+    ui.painter().add(shape);
+
+    if !stroke.is_empty() && rect.is_positive() {
+        ui.painter()
+            .rect_stroke(rect, corner_radius, stroke, StrokeKind::Inside);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_egui::egui::pos2;
+
+    #[test]
+    fn metrics_ratios_match_spec() {
+        assert!((metrics::BUTTON_EXPAND_RATIO - 2.25).abs() < f32::EPSILON);
+        assert!((metrics::BORDER_WIDTH - 2.0).abs() < f32::EPSILON);
+        assert_eq!(metrics::pill_radius(44.0), CornerRadius::from(22.0));
+        assert_eq!(metrics::loader_radius(20.0), CornerRadius::from(6.0));
+    }
+
+    #[test]
+    fn gradient_shape_interpolates_top_to_bottom() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 100.0));
+        let shape = vertical_gradient_shape(
+            &ctx,
+            rect,
+            metrics::CARD_RADIUS,
+            palette::CARD_TOP,
+            palette::CARD_BOTTOM,
+        );
+        match shape {
+            Shape::Mesh(mesh) => {
+                assert!(!mesh.vertices.is_empty());
+                assert!(!mesh.indices.is_empty());
+                let opaque: Vec<_> = mesh.vertices.iter().filter(|v| v.color.a() == 255).collect();
+                assert!(!opaque.is_empty());
+                assert!(opaque.iter().all(|v| {
+                    v.color.r() >= palette::CARD_BOTTOM.r() && v.color.r() <= palette::CARD_TOP.r()
+                }));
+            }
+            _ => panic!("expected tessellated gradient mesh"),
+        }
+    }
+
+    #[test]
+    fn accent_palette_replaces_neutrals_with_primary_tones() {
+        let blue_theme = ShredderPalette::from_primary(palette::ACCENT_BLUE);
+        assert!(blue_theme.canvas_bg.b() > blue_theme.canvas_bg.r());
+        assert!(blue_theme.card_top.b() > blue_theme.card_top.r());
+        assert!(blue_theme.surface.b() > blue_theme.surface.r());
+        assert!(blue_theme.text_primary.b() > blue_theme.text_primary.r());
+        assert_ne!(blue_theme.text_primary, Color32::WHITE);
+    }
+}

@@ -1,0 +1,99 @@
+name: Release v26.1
+
+on:
+  push:
+    branches: [ main ]
+    tags:
+      - 'v26.1'
+      - 'v*'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version'
+        required: true
+        default: 'v26.1'
+
+env:
+  APP_NAME: shredder
+  VERSION: v26.1
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: shredder.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: shredder
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ pkg-config libx11-dev libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libxkbcommon-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/"
+          if (Test-Path "assets") { Copy-Item -Recurse "assets" "dist/assets" }
+          Compress-Archive -Path dist/* -DestinationPath "${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip"
+
+      - name: Package artifact (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
+          if [ -d "assets" ]; then cp -r assets dist/assets; fi
+          tar -czvf "${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.tar.gz" -C dist .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-${{ matrix.target }}
+          path: |
+            ${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip
+            ${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.tar.gz
+
+  release:
+    name: Create Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.version || github.ref_name || env.VERSION }}
+          name: Shredder ${{ github.event.inputs.version || github.ref_name || env.VERSION }}
+          files: artifacts/**/*

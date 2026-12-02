@@ -1,0 +1,135 @@
+================================================================================
+SHREDDER UI DESIGN SPECIFICATION & COMPONENT RULES
+================================================================================
+
+1. TYPOGRAPHY & ICONS
+--------------------------------------------------------------------------------
+- Primary Font        : Poppins Bold (assets/fonts/Poppins-Bold.ttf)
+- Icon Set            : Phosphor Icons (Filled variant via egui-phosphor)
+- Text Fallback Rule  : Poppins Bold must precede Phosphor in Proportional
+                        family order so lowercase letters never hit Phosphor's
+                        blank ligature slots.
+
+2. CORE VISUAL RULES
+--------------------------------------------------------------------------------
+- Container Borders   : NO borders on dialogue boxes, cards, dropdown popup
+                        menus, selection list boxes, or toast boxes.
+- Linear Objects      : 2 px stroke width strictly for linear elements
+                        (excluding icons):
+                        * Active/focused TextField & NumberField border
+                        * Unchecked Checkbox inner ring & unselected Radio ring
+                        * Linear dividers (shredder_divider)
+- Pill Corners        : BR = 100% (corner_radius = height * 0.5) on Buttons,
+                        Sliders, TextFields, NumberFields, Radio pills, Tabs,
+                        SegmentedControls, and Badges.
+- Animation Timing    : 160 ms (0.16 s) smooth cubic/linear state transitions.
+
+3. COLOR PALETTE (STANDARD DARK THEME)
+--------------------------------------------------------------------------------
+- Canvas Background   : #000000
+- Card / Dialog Grad  : #151515 (top) -> #101010 (bottom) vertical gradient
+- Control Surface     : #202020 (idle buttons, switches off, fields, menus,
+                        unselected radio pills, unchecked checkbox boxes, lists)
+- Surface Hover       : #2D2D2D
+- Surface Pressed     : #181818
+- Disabled Surface    : #1A1A1A
+- Disabled Foreground : #808080
+- Primary Foreground  : #FFFFFF (text, active thumbs, icons)
+- Muted Text          : #888888 (placeholders, field/section labels)
+- Subtle Text         : #626262 (helper captions)
+- Primary Accent      : #0054A5 (hover #0B67C2) — Switch ON, Slider track,
+                        Dropdown hover/active item, Horizontal Loader fill,
+                        Small Loader pulse phase, Active Tab/Segment
+- Secondary Accent    : #B00095 — Guard hover, TextField/NumberField active
+                        2 px border, Checked Checkbox, Selected Radio pill
+- Confirm Green       : #14A950 — Confirm button hover
+- Danger Red          : #CC0000 — Delete button hover
+- Cancel White Hover  : #FFFFFF background with #0E0E0E dark foreground
+                        (used on Cancel buttons so Cancel stays distinct from
+                        red Delete actions)
+
+4. ACCENT-THEMED VARIANT (ShredderPalette::from_primary)
+--------------------------------------------------------------------------------
+Replaces black, grey, and pure white neutrals with tonal shades and tints of a
+chosen Primary Accent color (HSL-derived from the primary hue H):
+- Canvas Background   : hsl(H, sat_dark,  5.5%)   [replaces #000000]
+- Card Top -> Bottom  : hsl(H, sat_dark, 8.5% -> 6.5%) [replaces #151515/#101010]
+- Control Surface     : hsl(H, sat_mid,  13.5%)   [replaces #202020]
+- Surface Hover       : hsl(H, sat_mid,  19.5%)   [replaces #2D2D2D]
+- Disabled Surface    : hsl(H, sat_dark*0.5, 9.5%) [replaces #1A1A1A]
+- Primary Foreground  : hsl(H, sat_hi,   91.0%)   [replaces #FFFFFF]
+- Muted / Subtle Text : hsl(H, sat_mid*0.72, 62%) / hsl(H, sat_mid*0.62, 47%)
+- Highlight Secondary : hsl(H, sat_vivid, L+13%)  [replaces #B00095 focus/selection]
+- White Hover Button  : Bright foreground tint bg with deep canvas_bg fg
+
+5. EXACT PIXEL SIZES, RATIOS & COMPONENT BEHAVIOR
+--------------------------------------------------------------------------------
+A. Morphing Action Button (ShredderButton)
+   - Default Height           : 44 px (min 28 px; 46 px / 48 px in dialogs)
+   - Normal (Idle) Width      : width == height (1:1 circle, BR = 100%)
+   - Normal Icon Size         : round(height * 0.43)  (~19 px at H=44)
+   - Hover Expanded Width     : 2.25 * height (e.g. 99 px at H=44); widens only
+                                if label_width + height * 0.72 exceeds 2.25*H
+   - Hover Label Position     : centered at top + 0.305 * height, font ~0.27 * H
+   - Hover Icon Size          : round(height * 0.64)  (~28 px at H=44)
+   - Hover Icon Placement     : lowered so 2/3 of icon mesh ink height is
+                                visible inside the pill and bottom 1/3 is
+                                clipped along the pill's bottom edge
+   - Layout Mode              : FromCenter by default (expands symmetrically so
+                                adjacent widgets never shift)
+
+B. Toggle Switch (ShredderSwitch)
+   - Outer Size               : 30 x 30 px squircle (default; min 22 px)
+   - Outer Corner Radius      : round(size * 0.30) = 9 px at 30 px
+   - Thumb Size               : width = size * 0.56 (~16.8 px),
+                                height = max(size * 0.22, 5.0) (~6.6 px), BR=100%
+   - Thumb Travel             : center.y + 0.20 * size (OFF, bottom)
+                                <-> center.y - 0.20 * size (ON, top)
+
+C. Slider (ShredderSlider)
+   - Track Height             : 24 px (BR = 100%, solid primary accent)
+   - Thumb Padding            : 5 px per side (10 px total vertical/edge inset)
+   - Thumb Dimensions         : height = track_h - 10 px (14 px),
+                                width  = thumb_h * 2.05 (~28.7 px), BR = 100%
+   - Hover/Drag Scale         : thumb scales smoothly 1.0x -> 1.08x
+   - Header Readouts          : optional left/right readouts ("TIMESTAMP ONLY
+                                WHEN REQUIRED"), 22 px header band when shown
+
+D. Loaders (ShredderHorizontalLoader & ShredderPulseLoader)
+   - Horizontal Height        : 14 px (slimmer than 24 px slider)
+   - Horizontal Corner Radius : 60% BR = 0.30 * height = 4.2 px at H=14
+   - Pulse Loader Diameter    : 42 px default (smooth 1.4 s cycle between
+                                primary accent and primary foreground)
+
+E. Text Fields & Number Fields (ShredderTextField & ShredderNumberField)
+   - Height                   : 34 px (BR = 100%)
+   - Horizontal Inner Pad     : 15 px left/right (16 px on NumberField)
+   - Active/Focus Stroke      : 2 px inside stroke in secondary accent (#B00095)
+   - NumberField Interaction  : horizontal drag scrub (Shift = 0.1x fine),
+                                click to type exact numeric value + unit
+
+F. Dropdown (ShredderDropdown)
+   - Trigger Size             : height 34 px, corner radius 9 px (squircle)
+   - Trigger Icon             : EQUALS when closed; CARET_UP (Below) or
+                                CARET_LEFT (Right placement) when open
+   - Popup Menu Container     : borderless, 14 px corner radius, 8 px inner
+                                padding, 8 px gap from trigger, 4 px row gap
+   - Popup Item Row           : height 34 px, 8 px corner radius, primary accent
+                                fill on hovered or selected item
+
+G. Checkbox & Radio (ShredderCheckbox & ShredderRadioGroup)
+   - Checkbox Box             : 20 x 20 px, corner radius 6 px
+     * Unchecked              : #202020 box with 2 px circular ring (r = 0.25*s)
+     * Checked                : #B00095 box with Phosphor CHECK_CIRCLE glyph
+   - Radio Option Pill        : height 28 px, BR = 100%
+     * Unselected             : #202020 pill + 2 px ring (d = 0.44 * H) + label
+     * Selected               : #B00095 pill + solid filled dot + label
+
+H. Containers, Dialogues & Complementary Controls
+   - Card / Dialog Radius     : 22 px, borderless, 22-28 px padding
+   - Optional Top-Right Pill  : 26 x 4 px capsule bar at (right - 26, top + 16)
+   - Selection List Box       : borderless #202020, 16 px radius, 30 px rows
+   - Segmented Control        : 32 px capsule track, 3 px inset sliding pill
+   - Tab Bar (ShredderTabBar) : 34 px wrapping capsule pills, 8 px gap
+   - Divider                  : 2 px linear horizontal rule
+================================================================================
