@@ -12,7 +12,9 @@ pub mod theme;
 
 pub use button::{ExpandMode, ShredderButton, ShredderPillButton};
 pub use card::{ShredderCard, ShredderDialog};
-pub use dropdown::{DropdownPlacement, ShredderDropdown};
+pub use dropdown::{
+    DropdownPlacement, ShredderDropdown, ShredderMenuEntry, show_menu_popup,
+};
 pub use feedback::{ShredderBadge, ShredderToastQueue, shredder_divider};
 pub use loader::{ShredderHorizontalLoader, ShredderPulseLoader};
 pub use selection::{

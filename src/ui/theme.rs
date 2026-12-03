@@ -39,7 +39,7 @@ pub mod palette {
     pub const FG_ON_WHITE: Color32 = Color32::from_rgb(0x0E, 0x0E, 0x0E);
 
     pub const MODAL_BACKDROP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 170);
-    pub const DIVIDER: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
+    pub const DIVIDER: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
 }
 
 /// Complete theme color set used by all Shredder widgets.
@@ -120,7 +120,7 @@ impl ShredderPalette {
             fg_on_white: Color32::WHITE,
             accent_fg: Color32::WHITE,
             modal_backdrop: Color32::from_rgba_premultiplied(230, 234, 240, 185),
-            divider: Color32::from_rgb(0xDC, 0xE0, 0xE6),
+            divider: Color32::from_rgb(0xCF, 0xD5, 0xDC),
         }
     }
 
@@ -176,7 +176,7 @@ impl ShredderPalette {
                 canvas_bg.b(),
                 185,
             ),
-            divider: surface,
+            divider: surface_hover,
         }
     }
 }
@@ -638,5 +638,15 @@ mod tests {
         assert!(light.text_primary.r() < 40);
         assert_eq!(ShredderAccent::Blue.foreground_in(&light), Color32::WHITE);
         assert_eq!(ShredderAccent::Red.foreground_in(&light), Color32::WHITE);
+    }
+
+    #[test]
+    fn dividers_contrast_with_surface_across_palettes() {
+        let dark = ShredderPalette::dark_default();
+        let light = ShredderPalette::light_default();
+        let themed = ShredderPalette::from_primary(palette::ACCENT_BLUE);
+        assert_ne!(dark.divider, dark.surface);
+        assert_ne!(light.divider, light.surface);
+        assert_ne!(themed.divider, themed.surface);
     }
 }

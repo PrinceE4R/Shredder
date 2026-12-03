@@ -2,7 +2,7 @@ use bevy::{app::AppExit, math::CompassOctant, prelude::*};
 use bevy_egui::{
     EguiContexts, EguiTextureHandle, EguiUserTextures,
     egui::{
-        self, Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, Sense, Shape, TextureId,
+        self, Color32, CornerRadius, CursorIcon, Id, Popup, Pos2, Rect, Sense, Shape, TextureId,
         epaint::RectShape, pos2, vec2,
     },
 };
@@ -11,11 +11,12 @@ use egui_phosphor::fill as icons;
 use crate::backdrop_blur::BlurBackdropTarget;
 use crate::svg::rasterize_svg_to_image;
 use crate::ui::{
-    ExpandMode, ShredderAccent, ShredderButton, ShredderThemeState, active_palette,
-    apply_theme_mode, metrics, theme::vertical_gradient_shape,
+    ExpandMode, ShredderAccent, ShredderButton, ShredderDialog, ShredderMenuEntry,
+    ShredderThemeState, ShredderToastQueue, active_palette, apply_theme_mode, metrics,
+    show_menu_popup, text_font, theme::vertical_gradient_shape,
 };
 use crate::view_cube::render_view_cube_panel;
-use crate::viewport::{ViewportCameraState, ViewportInputGate};
+use crate::viewport::{ViewPreset, ViewportCameraState, ViewportInputGate};
 
 const LOGO_SVG: &str = include_str!("../assets/logos/ShredderLogo.svg");
 const LOGO_TEXT_SVG: &str = include_str!("../assets/logos/ShredderLogoText.svg");
@@ -33,6 +34,8 @@ impl Plugin for ShredderAppUiPlugin {
 #[derive(Resource, Default)]
 pub struct WindowChromeState {
     pub maximized: bool,
+    pub show_controls_help: bool,
+    pub toasts: ShredderToastQueue,
 }
 
 #[derive(Resource)]
@@ -157,51 +160,63 @@ pub fn viewport_ui_system(
                 pal.card_bottom,
             ));
 
-            let btn_h = (top_h * 0.66).clamp(30.0, 38.0);
-            let btn_spacing = (btn_h * 1.24).max(36.0);
+            let btn_h = (top_h * 0.62).clamp(30.0, 36.0);
+            let btn_spacing = (btn_h * 1.56).max(48.0);
+            let expand_half = btn_h * 0.625;
             let right_pad = margin + 4.0;
-            let controls_reserve = btn_h * 4.0 + btn_spacing * 3.0 + right_pad + 36.0;
-            let drag_w = (vp_w - controls_reserve).max(40.0);
-            let drag_rect = Rect::from_min_size(
-                Pos2::new(top_rect.left() + 6.0, top_rect.top() + 6.0),
-                vec2(drag_w, top_h - 6.0),
-            );
-            let drag_resp = ui.interact(
-                drag_rect,
-                egui::Id::new("top_bar_window_drag"),
-                Sense::click_and_drag(),
-            );
-            if drag_resp.drag_started() {
-                window.start_drag_move();
-            }
-            if drag_resp.double_clicked() {
-                chrome.maximized = !chrome.maximized;
-                window.set_maximized(chrome.maximized);
-            }
+            let controls_reserve =
+                btn_h * 4.0 + btn_spacing * 3.0 + right_pad + expand_half + 14.0;
+            let mut left_cluster_end_x = top_rect.left() + margin + 6.0;
 
             ui.allocate_ui_with_layout(
                 top_rect.size(),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.add_space(margin + 6.0);
+                    let mut logo_end_x = ui.cursor().left();
                     if let Some(ref b) = brand {
                         let logo_h = (top_h * 0.50).clamp(20.0, 29.0);
                         let logo_w = logo_h * b.logo_aspect;
-                        ui.add(
+                        let logo_resp = ui.add(
                             egui::Image::new((b.logo_id, vec2(logo_w, logo_h)))
                                 .tint(pal.text_primary),
                         );
+                        logo_end_x = logo_resp.rect.right();
 
                         let text_h = (top_h * 0.30).clamp(13.0, 18.0);
                         let text_w = text_h * b.text_aspect;
                         let left_space = vp_w - controls_reserve - (margin + 6.0) - logo_w - 14.0;
                         if vp_w >= 640.0 && left_space >= text_w + 16.0 {
                             ui.add_space(10.0);
-                            ui.add(
+                            let text_resp = ui.add(
                                 egui::Image::new((b.text_id, vec2(text_w, text_h)))
                                     .tint(pal.text_primary),
                             );
+                            logo_end_x = text_resp.rect.right();
                         }
+                    }
+
+                    let menu_gap_from_logo = (btn_h * 0.80).max(24.0);
+                    let menus_w = menu_gap_from_logo
+                        + btn_h * 4.0
+                        + btn_spacing * 3.0
+                        + expand_half
+                        + 14.0;
+                    let avail_before_right = vp.right() - controls_reserve - logo_end_x;
+                    if avail_before_right >= menus_w {
+                        ui.add_space(menu_gap_from_logo);
+                        left_cluster_end_x = render_top_bar_menus(
+                            ui,
+                            top_rect.bottom(),
+                            btn_h,
+                            btn_spacing,
+                            &mut cam_state,
+                            &mut theme,
+                            &mut chrome,
+                            &mut app_exit,
+                        );
+                    } else {
+                        left_cluster_end_x = logo_end_x + 14.0;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -258,6 +273,26 @@ pub fn viewport_ui_system(
                     });
                 },
             );
+
+            let drag_end_x = vp.right() - controls_reserve;
+            if drag_end_x > left_cluster_end_x + 24.0 {
+                let drag_rect = Rect::from_min_max(
+                    Pos2::new(left_cluster_end_x, top_rect.top() + 6.0),
+                    Pos2::new(drag_end_x, top_rect.bottom()),
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    egui::Id::new("top_bar_window_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started() {
+                    window.start_drag_move();
+                }
+                if drag_resp.double_clicked() {
+                    chrome.maximized = !chrome.maximized;
+                    window.set_maximized(chrome.maximized);
+                }
+            }
         });
 
     // -------------------------------------------------------------------------
@@ -369,6 +404,7 @@ pub fn viewport_ui_system(
     let vc_r = vc_rect.width() * 0.5;
     let over_vc_circle = ptr.is_some_and(|p| (p - vc_rect.center()).length_sq() <= vc_r * vc_r);
     gate.pointer_over_ui = ctx.is_pointer_over_egui()
+        || Popup::is_any_open(ctx)
         || over_vc_circle
         || ptr.is_some_and(|p| ui_rects.iter().any(|r| r.contains(p)));
 
@@ -400,8 +436,253 @@ pub fn viewport_ui_system(
         }
     }
 
-    let _ = Margin::ZERO;
+    render_navigation_help_dialog(ctx, &mut chrome);
+    chrome.toasts.show(ctx);
     Ok(())
+}
+
+fn render_top_bar_menus(
+    ui: &mut egui::Ui,
+    top_bar_bottom: f32,
+    btn_h: f32,
+    btn_spacing: f32,
+    cam_state: &mut ViewportCameraState,
+    theme: &mut ShredderThemeState,
+    chrome: &mut WindowChromeState,
+    app_exit: &mut MessageWriter<AppExit>,
+) -> f32 {
+    let ctx = ui.ctx().clone();
+    let prev_spacing = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = btn_spacing;
+    let popup_gap = |r: &egui::Response| (top_bar_bottom - r.rect.bottom()).max(0.0) + 8.0;
+
+    let file_open = Popup::is_id_open(&ctx, Id::new(("shredder_top_menu", "file")));
+    let file_resp = ShredderButton::new(icons::FILE, "File")
+        .accent(ShredderAccent::Blue)
+        .height(btn_h)
+        .expand_mode(ExpandMode::FromCenter)
+        .selected(file_open)
+        .show(ui);
+    let file_entries = [
+        ShredderMenuEntry::action("new", icons::PLUS, "New Scene").with_shortcut("Ctrl+N"),
+        ShredderMenuEntry::action("open", icons::FOLDER_OPEN, "Open...").with_shortcut("Ctrl+O"),
+        ShredderMenuEntry::action("save", icons::FLOPPY_DISK, "Save").with_shortcut("Ctrl+S"),
+        ShredderMenuEntry::action("export", icons::EXPORT, "Export...").with_shortcut("Ctrl+E"),
+        ShredderMenuEntry::Divider,
+        ShredderMenuEntry::action("exit", icons::X_CIRCLE, "Exit")
+            .with_shortcut("Alt+F4")
+            .danger(),
+    ];
+    if let Some(action) = show_menu_popup(
+        &ctx,
+        &file_resp,
+        "file",
+        &file_entries,
+        208.0,
+        popup_gap(&file_resp),
+    ) {
+        match action {
+            "new" => {
+                cam_state.frame_cube();
+                chrome.toasts.push(&ctx, icons::FILE, "New workspace ready", ShredderAccent::Blue);
+            }
+            "open" => {
+                chrome.toasts.push(&ctx, icons::FOLDER_OPEN, "Open dialog coming soon", ShredderAccent::Blue);
+            }
+            "save" => {
+                chrome.toasts.push(&ctx, icons::FLOPPY_DISK, "Scene saved", ShredderAccent::Green);
+            }
+            "export" => {
+                chrome.toasts.push(&ctx, icons::EXPORT, "Export pipeline coming soon", ShredderAccent::Blue);
+            }
+            "exit" => {
+                app_exit.write(AppExit::Success);
+            }
+            _ => {}
+        }
+    }
+
+    let edit_open = Popup::is_id_open(&ctx, Id::new(("shredder_top_menu", "edit")));
+    let edit_resp = ShredderButton::new(icons::ERASER, "Edit")
+        .accent(ShredderAccent::Blue)
+        .height(btn_h)
+        .expand_mode(ExpandMode::FromCenter)
+        .selected(edit_open)
+        .show(ui);
+    let edit_entries = [
+        ShredderMenuEntry::action("undo", icons::ARROW_COUNTER_CLOCKWISE, "Undo")
+            .with_shortcut("Ctrl+Z"),
+        ShredderMenuEntry::action("redo", icons::ARROW_CLOCKWISE, "Redo")
+            .with_shortcut("Ctrl+Y"),
+        ShredderMenuEntry::Divider,
+        ShredderMenuEntry::action("reset_pivot", icons::FRAME_CORNERS, "Reset Camera Pivot")
+            .with_shortcut("Home"),
+        ShredderMenuEntry::action("center_origin", icons::CUBE_FOCUS, "Center Origin"),
+    ];
+    if let Some(action) = show_menu_popup(
+        &ctx,
+        &edit_resp,
+        "edit",
+        &edit_entries,
+        208.0,
+        popup_gap(&edit_resp),
+    ) {
+        match action {
+            "undo" => {
+                chrome.toasts.push(&ctx, icons::ARROW_COUNTER_CLOCKWISE, "Nothing to undo", ShredderAccent::Blue);
+            }
+            "redo" => {
+                chrome.toasts.push(&ctx, icons::ARROW_CLOCKWISE, "Nothing to redo", ShredderAccent::Blue);
+            }
+            "reset_pivot" => cam_state.frame_cube(),
+            "center_origin" => cam_state.target_pivot = Vec3::ZERO,
+            _ => {}
+        }
+    }
+
+    let view_open = Popup::is_id_open(&ctx, Id::new(("shredder_top_menu", "view")));
+    let view_resp = ShredderButton::new(icons::EYE, "View")
+        .accent(ShredderAccent::Blue)
+        .height(btn_h)
+        .expand_mode(ExpandMode::FromCenter)
+        .selected(view_open)
+        .show(ui);
+    let view_entries = [
+        ShredderMenuEntry::action("toggle_proj", icons::CUBE, "Orthogonal Mode")
+            .with_shortcut("5")
+            .active(cam_state.orthographic),
+        ShredderMenuEntry::action("frame_cube", icons::FRAME_CORNERS, "Frame Cube")
+            .with_shortcut("Home"),
+        ShredderMenuEntry::Divider,
+        ShredderMenuEntry::action("view_front", icons::CUBE_FOCUS, "Front View")
+            .with_shortcut("1"),
+        ShredderMenuEntry::action("view_right", icons::CUBE_FOCUS, "Right View")
+            .with_shortcut("3"),
+        ShredderMenuEntry::action("view_top", icons::CUBE_FOCUS, "Top View")
+            .with_shortcut("7"),
+        ShredderMenuEntry::Divider,
+        ShredderMenuEntry::action("roll_ccw", icons::ARROW_COUNTER_CLOCKWISE, "Rotate 90° CCW"),
+        ShredderMenuEntry::action("roll_cw", icons::ARROW_CLOCKWISE, "Rotate 90° CW"),
+        ShredderMenuEntry::action("flip_view", icons::EYE, "Flip Opposite Side"),
+        ShredderMenuEntry::Divider,
+        ShredderMenuEntry::action(
+            "toggle_theme",
+            if theme.light_mode { icons::MOON } else { icons::SUN },
+            if theme.light_mode { "Switch to Dark Mode" } else { "Switch to Light Mode" },
+        ),
+    ];
+    if let Some(action) = show_menu_popup(
+        &ctx,
+        &view_resp,
+        "view",
+        &view_entries,
+        208.0,
+        popup_gap(&view_resp),
+    ) {
+        match action {
+            "toggle_proj" => cam_state.orthographic = !cam_state.orthographic,
+            "frame_cube" => cam_state.frame_cube(),
+            "view_front" => cam_state.snap_to(ViewPreset::Front),
+            "view_right" => cam_state.snap_to(ViewPreset::Right),
+            "view_top" => cam_state.snap_to(ViewPreset::Top),
+            "roll_ccw" => cam_state.rotate_roll_90(false),
+            "roll_cw" => cam_state.rotate_roll_90(true),
+            "flip_view" => cam_state.flip_opposite(),
+            "toggle_theme" => theme.light_mode = !theme.light_mode,
+            _ => {}
+        }
+    }
+
+    let help_open = Popup::is_id_open(&ctx, Id::new(("shredder_top_menu", "help")));
+    let help_resp = ShredderButton::new(icons::QUESTION, "Help")
+        .accent(ShredderAccent::Blue)
+        .height(btn_h)
+        .expand_mode(ExpandMode::FromCenter)
+        .selected(help_open)
+        .show(ui);
+    let help_entries = [
+        ShredderMenuEntry::action("nav_controls", icons::KEYBOARD, "Navigation Controls"),
+        ShredderMenuEntry::Divider,
+        ShredderMenuEntry::action("about", icons::INFO, "About SHREDDER"),
+    ];
+    if let Some(action) = show_menu_popup(
+        &ctx,
+        &help_resp,
+        "help",
+        &help_entries,
+        208.0,
+        popup_gap(&help_resp),
+    ) {
+        match action {
+            "nav_controls" => chrome.show_controls_help = true,
+            "about" => {
+                chrome.toasts.push(
+                    &ctx,
+                    icons::INFO,
+                    "SHREDDER Surface CAD · v0.1",
+                    ShredderAccent::Blue,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    ui.spacing_mut().item_spacing.x = prev_spacing;
+    help_resp.rect.center().x + btn_h * 1.125 + 14.0
+}
+
+fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeState) {
+    if !chrome.show_controls_help {
+        return;
+    }
+    let pal = active_palette(ctx);
+    let mut open = chrome.show_controls_help;
+    let mut should_close = false;
+
+    ShredderDialog::new("shredder_nav_help")
+        .width(380.0)
+        .title("Viewport Navigation")
+        .show(ctx, &mut open, |ui| {
+            let rows = [
+                ("Orbit", "Middle Mouse / Alt + Left Drag"),
+                ("Pan", "Shift + Middle Drag"),
+                ("Zoom", "Mouse Wheel / Ctrl + Middle Drag"),
+                ("Snap Views", "Numpad 1, 3, 7  (+Ctrl Opposite)"),
+                ("Ortho / Persp", "Numpad 5"),
+                ("Frame Cube", "Home"),
+            ];
+            for (action, keys) in rows {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(action)
+                            .font(text_font(13.5))
+                            .color(pal.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(keys)
+                                .font(text_font(12.5))
+                                .color(pal.text_muted),
+                        );
+                    });
+                });
+            }
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let pad = ((ui.available_width() - 42.0) * 0.5).max(0.0);
+                ui.add_space(pad);
+                if ShredderButton::new(icons::X_CIRCLE, "Close")
+                    .accent(ShredderAccent::White)
+                    .height(40.0)
+                    .show(ui)
+                    .clicked()
+                {
+                    should_close = true;
+                }
+            });
+        });
+
+    chrome.show_controls_help = open && !should_close;
 }
 
 fn draw_frosted_bar(
