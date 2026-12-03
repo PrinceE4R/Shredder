@@ -548,7 +548,7 @@ fn render_top_bar_menus(
         .selected(view_open)
         .show(ui);
     let view_entries = [
-        ShredderMenuEntry::action("toggle_proj", icons::CUBE, "Orthogonal Mode")
+        ShredderMenuEntry::action("toggle_proj", icons::CUBE, "Orthographic Mode")
             .with_shortcut("5")
             .active(cam_state.orthographic),
         ShredderMenuEntry::action("frame_cube", icons::FRAME_CORNERS, "Frame Cube")

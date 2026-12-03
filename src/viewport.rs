@@ -388,7 +388,7 @@ fn setup_viewport_scene(
         Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)).with_scale(Vec3::new(88.0, 1.0, 88.0)),
     ));
 
-    // Main 3D camera (also carries PrimaryEguiContext automatically), defaulting to Orthogonal
+    // Main 3D camera (also carries PrimaryEguiContext automatically), defaulting to Orthographic
     let state = ViewportCameraState::default();
     let cam_pos = state.pivot + (state.orientation * Vec3::Z) * state.distance;
     commands.spawn((
@@ -735,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn default_camera_is_orthogonal_with_wide_infinite_zoom() {
+    fn default_camera_is_orthographic_with_wide_infinite_zoom() {
         let mut cam = ViewportCameraState::default();
         assert!(cam.orthographic);
         for _ in 0..80 {

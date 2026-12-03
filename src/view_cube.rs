@@ -150,7 +150,7 @@ fn build_chamfer_facets() -> Vec<ViewCubeFacet> {
 }
 
 /// Renders the frosted borderless circular View Cube card with Clockwise/Anticlockwise rotate,
-/// Projection toggle (`Orthogonal` / `Perspective`), Top/Front/Side buttons, and Flip control
+/// Projection toggle (`Orthographic` / `Perspective`), Top/Front/Side buttons, and Flip control
 /// arranged symmetrically to fit inside the circle.
 /// Returns the bounding screen rect of the circular View Cube card.
 pub fn render_view_cube_panel(
@@ -213,13 +213,13 @@ pub fn render_view_cube_panel(
             let s = diameter / 224.0;
             let active_preset = cam_state.nearest_preset();
 
-            // 1. Top chord pill: Orthogonal / Perspective toggle
+            // 1. Top chord pill: Orthographic / Perspective toggle
             let proj_rect = Rect::from_center_size(
                 pos2(c.x, c.y - 73.0 * s),
-                vec2(114.0 * s, 26.0 * s),
+                vec2(122.0 * s, 26.0 * s),
             );
             let mode_txt = if cam_state.orthographic {
-                "Orthogonal"
+                "Orthographic"
             } else {
                 "Perspective"
             };
@@ -231,7 +231,7 @@ pub fn render_view_cube_panel(
                 cam_state.orthographic,
                 11.8 * s,
             )
-            .on_hover_text("Toggle Perspective / Orthogonal (5)")
+            .on_hover_text("Toggle Perspective / Orthographic (5)")
             .clicked()
             {
                 cam_state.orthographic = !cam_state.orthographic;
