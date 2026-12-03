@@ -19,19 +19,30 @@ pub enum ExpandMode {
     Inline,
 }
 
+/// Highlighted face for orthographic view presets (`Front`, `Top`, `Side`) inside [`ShredderButton`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsoFaceIcon {
+    Front,
+    Top,
+    Side,
+}
+
 /// Morphing icon-pill button from the Shredder UI spec:
 /// - Normal: circular (`width == height`, `BR = 100%`), `#303030` fill, centered Phosphor Filled icon.
+/// - Active: keeps the compact circular idle footprint filled with accent color (`#0054A5`).
 /// - Hover: expands to `width = 2.25 * height` (or wider if label demands), fills with accent color,
 ///   reveals bold label in the upper band, and enlarges the icon positioned with `2/3` visible
 ///   and `1/3` cleanly clipped along the bottom pill boundary.
 pub struct ShredderButton<'a> {
     icon: &'a str,
+    iso_face: Option<IsoFaceIcon>,
     label: &'a str,
     accent: ShredderAccent,
     height: f32,
     expand_mode: ExpandMode,
     always_expanded: bool,
     selected: bool,
+    active: bool,
     enabled: bool,
     clamp_right: bool,
     tooltip: Option<&'a str>,
@@ -41,16 +52,28 @@ impl<'a> ShredderButton<'a> {
     pub fn new(icon: &'a str, label: &'a str) -> Self {
         Self {
             icon,
+            iso_face: None,
             label,
             accent: ShredderAccent::Blue,
             height: metrics::BUTTON_HEIGHT,
             expand_mode: ExpandMode::FromCenter,
             always_expanded: false,
             selected: false,
+            active: false,
             enabled: true,
             clamp_right: false,
             tooltip: None,
         }
+    }
+
+    pub fn iso_face(mut self, face: IsoFaceIcon) -> Self {
+        self.iso_face = Some(face);
+        self
+    }
+
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
     }
 
     pub fn accent(mut self, accent: ShredderAccent) -> Self {
@@ -176,6 +199,11 @@ impl<'a> ShredderButton<'a> {
 
         let rounding = metrics::pill_radius(h);
         let accent_bg = self.accent.color_in(&pal);
+        let hover_bg = if self.active && self.accent == ShredderAccent::Blue {
+            pal.accent_primary_hover
+        } else {
+            accent_bg
+        };
         let target_bg = if !self.enabled {
             pal.surface_disabled
         } else if response.is_pointer_button_down_on() {
@@ -184,22 +212,29 @@ impl<'a> ShredderButton<'a> {
             } else {
                 Color32::BLACK
             };
-            lerp_color(accent_bg, press_mix, 0.16)
+            lerp_color(hover_bg, press_mix, 0.16)
         } else {
-            accent_bg
+            hover_bg
         };
-        let idle_bg = if self.enabled {
-            pal.surface
-        } else {
+        let idle_bg = if !self.enabled {
             pal.surface_disabled
+        } else if self.active {
+            accent_bg
+        } else {
+            pal.surface
         };
         let bg_color = lerp_color(idle_bg, target_bg, eased_t);
 
         let painter = ui.painter();
         painter.rect_filled(visual_rect, rounding, bg_color);
 
+        let idle_fg = if self.active {
+            self.accent.foreground_in(&pal)
+        } else {
+            pal.text_primary
+        };
         let active_fg = if self.enabled {
-            lerp_color(pal.text_primary, self.accent.foreground_in(&pal), eased_t)
+            lerp_color(idle_fg, self.accent.foreground_in(&pal), eased_t)
         } else {
             pal.disabled_fg
         };
@@ -233,44 +268,96 @@ impl<'a> ShredderButton<'a> {
         let shift_t = eased_t.powf(1.25);
         let cur_icon_px = lerp_f32(idle_icon_px, hover_icon_px, shift_t);
 
-        let glyph_font = if self
-            .icon
-            .chars()
-            .next()
-            .is_some_and(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
-        {
-            icon_font(cur_icon_px)
+        if let Some(face) = self.iso_face {
+            let r = cur_icon_px * 0.48;
+            let ink_h = r * 2.0;
+            let target_ink_center_y =
+                lerp_f32(center.y, visual_rect.bottom() - ink_h / 6.0, shift_t);
+            paint_iso_face_icon(
+                &clipped,
+                Pos2::new(center.x, target_ink_center_y),
+                r,
+                face,
+                active_fg,
+            );
         } else {
-            text_font((cur_icon_px * 0.95).round())
-        };
+            let glyph_font = if self
+                .icon
+                .chars()
+                .next()
+                .is_some_and(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+            {
+                icon_font(cur_icon_px)
+            } else {
+                text_font((cur_icon_px * 0.95).round())
+            };
 
-        let icon_galley =
-            ui.painter()
-                .layout_no_wrap(self.icon.to_owned(), glyph_font, active_fg);
+            let icon_galley =
+                ui.painter()
+                    .layout_no_wrap(self.icon.to_owned(), glyph_font, active_fg);
 
-        let ink_bounds = if icon_galley.mesh_bounds.is_positive() {
-            icon_galley.mesh_bounds
-        } else {
-            icon_galley.rect
-        };
-        let ink_center = ink_bounds.center();
-        let ink_h = ink_bounds.height().max(cur_icon_px * 0.7);
+            let ink_bounds = if icon_galley.mesh_bounds.is_positive() {
+                icon_galley.mesh_bounds
+            } else {
+                icon_galley.rect
+            };
+            let ink_center = ink_bounds.center();
+            let ink_h = ink_bounds.height().max(cur_icon_px * 0.7);
 
-        let idle_ink_center_y = center.y;
-        let hover_ink_center_y = visual_rect.bottom() - ink_h / 6.0;
-        let target_ink_center_y = lerp_f32(idle_ink_center_y, hover_ink_center_y, shift_t);
+            let idle_ink_center_y = center.y;
+            let hover_ink_center_y = visual_rect.bottom() - ink_h / 6.0;
+            let target_ink_center_y = lerp_f32(idle_ink_center_y, hover_ink_center_y, shift_t);
 
-        let galley_pos = Pos2::new(
-            center.x - ink_center.x,
-            target_ink_center_y - ink_center.y,
-        );
-        clipped.galley(galley_pos, icon_galley, active_fg);
+            let galley_pos = Pos2::new(
+                center.x - ink_center.x,
+                target_ink_center_y - ink_center.y,
+            );
+            clipped.galley(galley_pos, icon_galley, active_fg);
+        }
 
         if let Some(tip) = self.tooltip {
             response = response.on_hover_text(tip);
         }
 
         response
+    }
+}
+
+fn paint_iso_face_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    r: f32,
+    face: IsoFaceIcon,
+    fg: Color32,
+) {
+    let dx = r * 0.866;
+    let dy = r * 0.50;
+    let o = center;
+    let t = Pos2::new(center.x, center.y - r);
+    let ul = Pos2::new(center.x - dx, center.y - dy);
+    let ur = Pos2::new(center.x + dx, center.y - dy);
+    let ll = Pos2::new(center.x - dx, center.y + dy);
+    let lr = Pos2::new(center.x + dx, center.y + dy);
+    let b = Pos2::new(center.x, center.y + r);
+
+    let active_poly = match face {
+        IsoFaceIcon::Top => vec![t, ur, o, ul],
+        IsoFaceIcon::Front => vec![ul, o, b, ll],
+        IsoFaceIcon::Side => vec![o, ur, lr, b],
+    };
+    painter.add(egui::Shape::convex_polygon(
+        active_poly,
+        fg,
+        Stroke::NONE,
+    ));
+
+    let edge_stroke = Stroke::new((r * 0.165).clamp(1.25, 2.0), fg);
+    let outline = [t, ur, lr, b, ll, ul];
+    for i in 0..outline.len() {
+        painter.line_segment([outline[i], outline[(i + 1) % outline.len()]], edge_stroke);
+    }
+    for spoke in [ul, ur, b] {
+        painter.line_segment([o, spoke], edge_stroke);
     }
 }
 
@@ -530,5 +617,57 @@ mod tests {
             hovered_right <= screen_w - 7.5,
             "hovered Close button overflowed screen right={screen_w}: right={hovered_right}"
         );
+    }
+
+    #[test]
+    fn active_inline_button_stays_circular_until_hovered() {
+        let ctx = egui::Context::default();
+        setup_shredder_ui(&ctx);
+        let h = 36.0_f32;
+        let mut idle_w = 0.0_f32;
+        let mut center = Pos2::ZERO;
+
+        let mut out0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                let r = ShredderButton::new(egui_phosphor::fill::CUBE, "Front")
+                    .iso_face(IsoFaceIcon::Front)
+                    .active(true)
+                    .height(h)
+                    .expand_mode(ExpandMode::Inline)
+                    .show(ui);
+                idle_w = r.rect.width();
+                center = r.rect.center();
+            },
+        );
+        out0.textures_delta.clear();
+        assert!((idle_w - h).abs() < 0.5, "active button must stay circular when unhovered: {idle_w}");
+
+        let mut expanded_w = 0.0_f32;
+        for step in [0.05, 0.25, 0.35] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0))),
+                    time: Some(step),
+                    events: vec![egui::Event::PointerMoved(center)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let r = ShredderButton::new(egui_phosphor::fill::CUBE, "Front")
+                        .iso_face(IsoFaceIcon::Front)
+                        .active(true)
+                        .height(h)
+                        .expand_mode(ExpandMode::Inline)
+                        .show(ui);
+                    expanded_w = r.rect.width();
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(expanded_w >= h * 2.20, "active inline button must expand on hover: {expanded_w}");
     }
 }

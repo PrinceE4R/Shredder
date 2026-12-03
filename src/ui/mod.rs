@@ -10,7 +10,7 @@ pub mod tabs;
 pub mod text_field;
 pub mod theme;
 
-pub use button::{ExpandMode, ShredderButton, ShredderPillButton};
+pub use button::{ExpandMode, IsoFaceIcon, ShredderButton, ShredderPillButton};
 pub use card::{ShredderCard, ShredderDialog};
 pub use dropdown::{
     DropdownPlacement, ShredderDropdown, ShredderMenuEntry, show_menu_popup,

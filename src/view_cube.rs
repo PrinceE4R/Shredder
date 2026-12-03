@@ -2,16 +2,23 @@ use std::sync::{Arc, OnceLock};
 
 use bevy::prelude::*;
 use bevy_egui::egui::{
-    self, Color32, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, TextureId,
-    epaint::{Mesh, RectShape},
+    self, Align, Color32, CursorIcon, Layout, Pos2, Rect, Sense, Shape, Stroke, epaint::Mesh,
     pos2, vec2,
 };
 use egui_phosphor::fill as icons;
 
 use crate::ui::{
-    active_palette, icon_font, lerp_color, metrics, text_font, theme::vertical_gradient_shape,
+    ExpandMode, IsoFaceIcon, ShredderAccent, ShredderButton, ShredderDropdown, active_palette,
+    lerp_color, metrics, text_font,
 };
-use crate::viewport::{ViewPreset, ViewportCameraState, ViewportInputGate};
+use crate::viewport::{ViewPreset, ViewportCameraState, ViewportDisplayState, ViewportInputGate};
+
+pub const WORKSPACE_MODES: [&str; 4] = [
+    "Model Mode",
+    "Surface Mode",
+    "Inspect Mode",
+    "Render Mode",
+];
 
 const CHAMFER_M: f32 = 0.72;
 const CHAMFER_T: f32 = 0.44;
@@ -149,238 +156,199 @@ fn build_chamfer_facets() -> Vec<ViewCubeFacet> {
     facets
 }
 
-/// Renders the frosted borderless circular View Cube card with Clockwise/Anticlockwise rotate,
-/// Projection toggle (`Orthographic` / `Perspective`), Top/Front/Side buttons, and Flip control
-/// arranged symmetrically to fit inside the circle.
-/// Returns the bounding screen rect of the circular View Cube card.
-pub fn render_view_cube_panel(
+/// Renders the horizontal viewport toolbar strip directly below the top bar:
+/// - Left: Workspace mode selector (`Model Mode` dropdown).
+/// - Right (right-to-left): Clockwise, 3D Cube, Anticlockwise, Flip, Side, Top, Front,
+///   Show Surfaces, Wireframe Edges, Boundary Edges, Vertices — all using `ExpandMode::FromCenter`
+///   and the exact button size/spacing from the top bar so icons never shift neighbors on hover.
+/// Returns `[mode_dropdown_rect, right_controls_rect]` for viewport pointer gating.
+pub fn render_viewport_toolbar(
     ctx: &egui::Context,
-    anchor_top_right: Pos2,
-    diameter: f32,
-    blur_tex: Option<TextureId>,
+    top_left: Pos2,
+    full_width: f32,
+    left_pad: f32,
+    right_pad: f32,
+    cube_d: f32,
+    btn_h: f32,
+    btn_spacing: f32,
+    workspace_mode: &mut usize,
     cam_state: &mut ViewportCameraState,
+    display: &mut ViewportDisplayState,
     gate: &mut ViewportInputGate,
-) -> Rect {
-    let pal = active_palette(ctx);
-    let diameter = diameter.max(180.0);
-    let top_left = Pos2::new(anchor_top_right.x - diameter, anchor_top_right.y);
-    let mut panel_rect = Rect::NOTHING;
+) -> [Rect; 2] {
+    let full_width = full_width.max(400.0);
+    let actual_cube_d = cube_d.clamp(64.0, 88.0).min((full_width * 0.12).max(64.0));
+    let mode_w = (full_width * 0.14).clamp(128.0, 156.0);
+    let center_gap = 20.0;
+    let avail_right = (full_width - left_pad - mode_w - center_gap - right_pad).max(160.0);
+    let eff_spacing = ((avail_right - 10.0 * btn_h - actual_cube_d) / 10.0).clamp(8.0, btn_spacing);
+    let active_preset = cam_state.nearest_preset();
 
-    egui::Area::new("shredder_view_cube_area".into())
+    let bar_rect = Rect::from_min_size(top_left, vec2(full_width, actual_cube_d));
+    let mut mode_rect = Rect::NOTHING;
+    let mut min_right_x = bar_rect.right() - right_pad;
+    let mut max_right_x = bar_rect.right() - right_pad;
+
+    egui::Area::new("shredder_viewport_toolbar".into())
         .order(egui::Order::Middle)
-        .fixed_pos(top_left)
+        .fixed_pos(bar_rect.min)
         .show(ctx, |ui| {
-            let (circle_rect, _) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::hover());
-            panel_rect = circle_rect;
-            let rounding = metrics::pill_radius(diameter);
+            ui.allocate_ui_with_layout(
+                bar_rect.size(),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(left_pad);
+                    let mode_resp = ShredderDropdown::new(
+                        "viewport_workspace_mode",
+                        workspace_mode,
+                        &WORKSPACE_MODES,
+                    )
+                    .width(mode_w)
+                    .height(metrics::DROPDOWN_HEIGHT)
+                    .show(ui);
+                    mode_rect = mode_resp.rect;
 
-            if let Some(tex) = blur_tex {
-                let vp = ctx.viewport_rect();
-                let vw = vp.width().max(1.0);
-                let vh = vp.height().max(1.0);
-                let uv = Rect::from_min_max(
-                    pos2(
-                        ((circle_rect.left() - vp.left()) / vw).clamp(0.0, 1.0),
-                        ((circle_rect.top() - vp.top()) / vh).clamp(0.0, 1.0),
-                    ),
-                    pos2(
-                        ((circle_rect.right() - vp.left()) / vw).clamp(0.0, 1.0),
-                        ((circle_rect.bottom() - vp.top()) / vh).clamp(0.0, 1.0),
-                    ),
-                );
-                ui.painter().add(Shape::Rect(
-                    RectShape::filled(circle_rect, rounding, Color32::WHITE).with_texture(tex, uv),
-                ));
-            }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(right_pad);
+                        ui.spacing_mut().item_spacing.x = eff_spacing;
 
-            let alpha = (0.75_f32 * 255.0).round() as u8;
-            let top_col = Color32::from_rgba_unmultiplied(
-                pal.card_top.r(),
-                pal.card_top.g(),
-                pal.card_top.b(),
-                alpha,
-            );
-            let bot_col = Color32::from_rgba_unmultiplied(
-                pal.card_bottom.r(),
-                pal.card_bottom.g(),
-                pal.card_bottom.b(),
-                alpha,
-            );
-            ui.painter()
-                .add(vertical_gradient_shape(ctx, circle_rect, rounding, top_col, bot_col));
+                        // 1. Clockwise -> Cube -> Anticlockwise
+                        let cw_resp = ShredderButton::new(icons::ARROW_CLOCKWISE, "Clockwise")
+                            .accent(ShredderAccent::Blue)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .clamp_right(true)
+                            .tooltip("Rotate 90° Clockwise")
+                            .show(ui);
+                        max_right_x = cw_resp.rect.right();
+                        if cw_resp.clicked() {
+                            cam_state.rotate_roll_90(true);
+                        }
 
-            let c = circle_rect.center();
-            let s = diameter / 224.0;
-            let active_preset = cam_state.nearest_preset();
+                        let (cube_rect, cube_resp) = ui.allocate_exact_size(
+                            vec2(actual_cube_d, actual_cube_d),
+                            Sense::click_and_drag(),
+                        );
+                        draw_interactive_3d_cube(ui, cube_rect, &cube_resp, cam_state, gate);
 
-            // 1. Top chord pill: Orthographic / Perspective toggle
-            let proj_rect = Rect::from_center_size(
-                pos2(c.x, c.y - 73.0 * s),
-                vec2(122.0 * s, 26.0 * s),
-            );
-            let mode_txt = if cam_state.orthographic {
-                "Orthographic"
-            } else {
-                "Perspective"
-            };
-            if compact_pill_button_at(
-                ui,
-                proj_rect,
-                "vc_proj_toggle",
-                mode_txt,
-                cam_state.orthographic,
-                11.8 * s,
-            )
-            .on_hover_text("Toggle Perspective / Orthographic (5)")
-            .clicked()
-            {
-                cam_state.orthographic = !cam_state.orthographic;
-            }
+                        if ShredderButton::new(icons::ARROW_COUNTER_CLOCKWISE, "Anticlockwise")
+                            .accent(ShredderAccent::Blue)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Rotate 90° Anticlockwise")
+                            .show(ui)
+                            .clicked()
+                        {
+                            cam_state.rotate_roll_90(false);
+                        }
 
-            // 2. Middle wide chord: [Rotate CCW] [Interactive 3D Chamfered Cube] [Rotate CW]
-            let btn_s = (32.0 * s).clamp(26.0, 36.0);
-            let ccw_rect =
-                Rect::from_center_size(pos2(c.x - 76.0 * s, c.y - 16.0 * s), vec2(btn_s, btn_s));
-            if compact_icon_button_at(
-                ui,
-                ccw_rect,
-                "vc_ccw",
-                icons::ARROW_COUNTER_CLOCKWISE,
-                false,
-            )
-            .on_hover_text("Rotate 90° Anticlockwise")
-            .clicked()
-            {
-                cam_state.rotate_roll_90(false);
-            }
+                        // 2. Flip -> Side -> Top -> Front
+                        if ShredderButton::new(icons::SWAP, "Flip")
+                            .accent(ShredderAccent::Blue)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Flip to Opposite View")
+                            .show(ui)
+                            .clicked()
+                        {
+                            cam_state.flip_opposite();
+                        }
 
-            let cw_rect =
-                Rect::from_center_size(pos2(c.x + 76.0 * s, c.y - 16.0 * s), vec2(btn_s, btn_s));
-            if compact_icon_button_at(ui, cw_rect, "vc_cw", icons::ARROW_CLOCKWISE, false)
-                .on_hover_text("Rotate 90° Clockwise")
-                .clicked()
-            {
-                cam_state.rotate_roll_90(true);
-            }
+                        if ShredderButton::new(icons::CUBE, "Side")
+                            .iso_face(IsoFaceIcon::Side)
+                            .accent(ShredderAccent::Blue)
+                            .active(active_preset == Some(ViewPreset::Right))
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Side View (3)")
+                            .show(ui)
+                            .clicked()
+                        {
+                            cam_state.snap_to(ViewPreset::Right);
+                        }
 
-            let cube_rect = Rect::from_center_size(
-                pos2(c.x, c.y - 16.0 * s),
-                vec2(102.0 * s, 92.0 * s),
-            );
-            let cube_resp = ui.interact(
-                cube_rect,
-                ui.make_persistent_id("vc_cube_drag"),
-                Sense::click_and_drag(),
-            );
-            draw_interactive_3d_cube(
-                ui,
-                cube_rect,
-                &cube_resp,
-                cam_state,
-                gate,
-            );
+                        if ShredderButton::new(icons::CUBE, "Top")
+                            .iso_face(IsoFaceIcon::Top)
+                            .accent(ShredderAccent::Blue)
+                            .active(active_preset == Some(ViewPreset::Top))
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Top View (7)")
+                            .show(ui)
+                            .clicked()
+                        {
+                            cam_state.snap_to(ViewPreset::Top);
+                        }
 
-            // 3. Lower-middle chord: Top / Front / Side quick snap pills
-            let pill_w = 53.0 * s;
-            let pill_h = 26.0 * s;
-            let gap = 6.5 * s;
-            let row3_y = c.y + 40.0 * s;
+                        if ShredderButton::new(icons::CUBE, "Front")
+                            .iso_face(IsoFaceIcon::Front)
+                            .accent(ShredderAccent::Blue)
+                            .active(active_preset == Some(ViewPreset::Front))
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Front View (1)")
+                            .show(ui)
+                            .clicked()
+                        {
+                            cam_state.snap_to(ViewPreset::Front);
+                        }
 
-            let top_rect = Rect::from_center_size(pos2(c.x - (pill_w + gap), row3_y), vec2(pill_w, pill_h));
-            if compact_pill_button_at(
-                ui,
-                top_rect,
-                "vc_top",
-                "Top",
-                active_preset == Some(ViewPreset::Top),
-                11.6 * s,
-            )
-            .clicked()
-            {
-                cam_state.snap_to(ViewPreset::Top);
-            }
+                        // 3. Show Surfaces -> Wireframe Edges -> Boundary Edges -> Vertices
+                        if ShredderButton::new(icons::CIRCLE, "Show Surfaces")
+                            .accent(ShredderAccent::Blue)
+                            .active(display.show_surfaces)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Toggle Surface Shading")
+                            .show(ui)
+                            .clicked()
+                        {
+                            display.show_surfaces = !display.show_surfaces;
+                        }
 
-            let front_rect = Rect::from_center_size(pos2(c.x, row3_y), vec2(pill_w, pill_h));
-            if compact_pill_button_at(
-                ui,
-                front_rect,
-                "vc_front",
-                "Front",
-                active_preset == Some(ViewPreset::Front),
-                11.6 * s,
-            )
-            .clicked()
-            {
-                cam_state.snap_to(ViewPreset::Front);
-            }
+                        if ShredderButton::new(icons::GLOBE_SIMPLE, "Wireframe Edges")
+                            .accent(ShredderAccent::Blue)
+                            .active(display.show_wireframe_edges)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Toggle Wireframe Edges")
+                            .show(ui)
+                            .clicked()
+                        {
+                            display.show_wireframe_edges = !display.show_wireframe_edges;
+                        }
 
-            let side_rect = Rect::from_center_size(pos2(c.x + (pill_w + gap), row3_y), vec2(pill_w, pill_h));
-            if compact_pill_button_at(
-                ui,
-                side_rect,
-                "vc_side",
-                "Side",
-                active_preset == Some(ViewPreset::Right),
-                11.6 * s,
-            )
-            .clicked()
-            {
-                cam_state.snap_to(ViewPreset::Right);
-            }
+                        if ShredderButton::new(icons::CIRCLE_DASHED, "Boundary Edges")
+                            .accent(ShredderAccent::Blue)
+                            .active(display.show_boundary_edges)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Toggle Boundary Edges")
+                            .show(ui)
+                            .clicked()
+                        {
+                            display.show_boundary_edges = !display.show_boundary_edges;
+                        }
 
-            // 4. Lower chord: Flip opposite face button
-            let flip_label = match active_preset {
-                Some(p) => format!("Flip -> {}", p.opposite().short_label()),
-                None => "Flip Side".to_owned(),
-            };
-            let flip_rect = Rect::from_center_size(
-                pos2(c.x, c.y + 70.0 * s),
-                vec2(114.0 * s, 25.5 * s),
-            );
-            if compact_icon_pill_button_at(
-                ui,
-                flip_rect,
-                "vc_flip",
-                icons::SWAP,
-                &flip_label,
-                11.5 * s,
-            )
-            .on_hover_text("Flip Front/Back, Left/Right, Top/Bottom")
-            .clicked()
-            {
-                cam_state.flip_opposite();
-            }
-
-            // 5. Bottom chord: compact X Y Z color legend using ShredderPalette accents
-            let legend_y = c.y + 93.0 * s;
-            let legend_step = 26.0 * s;
-            axis_dot_at(
-                ui,
-                pos2(c.x - legend_step, legend_y),
-                pal.accent_red,
-                "X",
-                pal.text_muted,
-                11.0 * s,
-            );
-            axis_dot_at(
-                ui,
-                pos2(c.x, legend_y),
-                pal.accent_green,
-                "Y",
-                pal.text_muted,
-                11.0 * s,
-            );
-            axis_dot_at(
-                ui,
-                pos2(c.x + legend_step, legend_y),
-                pal.accent_primary_hover,
-                "Z",
-                pal.text_muted,
-                11.0 * s,
+                        let vert_resp = ShredderButton::new(icons::DOTS_NINE, "Vertices")
+                            .accent(ShredderAccent::Blue)
+                            .active(display.show_vertices)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Toggle Vertices")
+                            .show(ui);
+                        min_right_x = vert_resp.rect.left();
+                        if vert_resp.clicked() {
+                            display.show_vertices = !display.show_vertices;
+                        }
+                    });
+                },
             );
         });
 
-    panel_rect
+    let right_rect =
+        Rect::from_min_max(pos2(min_right_x, bar_rect.top()), pos2(max_right_x, bar_rect.bottom()));
+    [mode_rect, right_rect]
 }
 
 fn draw_interactive_3d_cube(
@@ -392,7 +360,7 @@ fn draw_interactive_3d_cube(
 ) {
     let pal = active_palette(ui.ctx());
     let inv_rot = cam_state.orientation.inverse();
-    let half_extent = rect.height().min(rect.width()) * 0.315;
+    let half_extent = rect.height().min(rect.width()) * 0.365;
     let center = rect.center();
 
     let project = |p: Vec3| -> Pos2 {
@@ -553,7 +521,7 @@ fn draw_interactive_3d_cube(
                 label_base.b(),
                 (label_alpha * 255.0).round() as u8,
             );
-            let font_sz = (half_extent * 0.29).clamp(7.8, 9.6);
+            let font_sz = (half_extent * 0.29).clamp(7.4, 9.6);
             let galley =
                 painter.layout_no_wrap(preset.short_label().to_owned(), text_font(font_sz), fg);
             painter.galley(
@@ -588,182 +556,111 @@ fn point_in_convex_poly(p: Pos2, poly: &[Pos2]) -> bool {
     pos == poly.len() || neg == poly.len()
 }
 
-fn compact_icon_button_at(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    salt: &str,
-    icon: &str,
-    active: bool,
-) -> egui::Response {
-    let pal = active_palette(ui.ctx());
-    let id = ui.make_persistent_id(salt);
-    let resp = ui.interact(rect, id, Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(id, active || resp.hovered(), metrics::ANIM_DURATION);
-    let bg = lerp_color(pal.surface, pal.accent_primary, t);
-    let fg = lerp_color(pal.text_primary, pal.accent_fg, t);
-    let size = rect.height();
-    ui.painter().rect_filled(rect, metrics::pill_radius(size), bg);
-    let g = ui
-        .painter()
-        .layout_no_wrap(icon.to_owned(), icon_font(size * 0.54), fg);
-    ui.painter().galley(
-        Pos2::new(
-            rect.center().x - g.size().x * 0.5,
-            rect.center().y - g.size().y * 0.5,
-        ),
-        g,
-        fg,
-    );
-    resp
-}
-
-fn compact_pill_button_at(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    salt: &str,
-    label: &str,
-    active: bool,
-    font_px: f32,
-) -> egui::Response {
-    let pal = active_palette(ui.ctx());
-    let id = ui.make_persistent_id(salt);
-    let resp = ui.interact(rect, id, Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let active_t = ui
-        .ctx()
-        .animate_bool_with_time(id.with("active"), active, metrics::ANIM_DURATION);
-    let hover_t = ui
-        .ctx()
-        .animate_bool_with_time(id.with("hover"), resp.hovered(), metrics::ANIM_DURATION);
-    let inactive_bg = lerp_color(pal.surface, pal.surface_hover, hover_t);
-    let active_bg = lerp_color(pal.accent_primary, pal.accent_primary_hover, hover_t);
-    let bg = lerp_color(inactive_bg, active_bg, active_t);
-    let idle_fg = lerp_color(pal.text_muted, pal.text_primary, hover_t);
-    let fg = lerp_color(idle_fg, pal.accent_fg, active_t);
-    ui.painter()
-        .rect_filled(rect, metrics::pill_radius(rect.height()), bg);
-    let g = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        text_font(font_px.clamp(9.0, 12.2)),
-        fg,
-    );
-    ui.painter().galley(
-        Pos2::new(
-            rect.center().x - g.size().x * 0.5,
-            rect.center().y - g.size().y * 0.5,
-        ),
-        g,
-        fg,
-    );
-    resp
-}
-
-fn compact_icon_pill_button_at(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    salt: &str,
-    icon: &str,
-    label: &str,
-    font_px: f32,
-) -> egui::Response {
-    let pal = active_palette(ui.ctx());
-    let id = ui.make_persistent_id(salt);
-    let resp = ui.interact(rect, id, Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(id, resp.hovered(), metrics::ANIM_DURATION);
-    let bg = lerp_color(pal.surface, pal.accent_primary, t);
-    let fg = lerp_color(pal.text_primary, pal.accent_fg, t);
-    ui.painter()
-        .rect_filled(rect, metrics::pill_radius(rect.height()), bg);
-    let f = font_px.clamp(9.0, 12.2);
-    let ig = ui
-        .painter()
-        .layout_no_wrap(icon.to_owned(), icon_font(f + 1.2), fg);
-    let tg = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), text_font(f), fg);
-    let ig_w = ig.size().x;
-    let total_w = ig_w + 5.0 + tg.size().x;
-    let sx = rect.center().x - total_w * 0.5;
-    ui.painter().galley(
-        Pos2::new(sx, rect.center().y - ig.size().y * 0.5),
-        ig,
-        fg,
-    );
-    ui.painter().galley(
-        Pos2::new(sx + ig_w + 5.0, rect.center().y - tg.size().y * 0.5),
-        tg,
-        fg,
-    );
-    resp
-}
-
-fn axis_dot_at(
-    ui: &mut egui::Ui,
-    center: Pos2,
-    color: Color32,
-    name: &str,
-    text_col: Color32,
-    font_px: f32,
-) {
-    let g = ui
-        .painter()
-        .layout_no_wrap(name.to_owned(), text_font(font_px.clamp(8.0, 11.0)), text_col);
-    let r = 3.0_f32;
-    let total_w = r * 2.0 + 3.5 + g.size().x;
-    let x0 = center.x - total_w * 0.5;
-    ui.painter().circle_filled(pos2(x0 + r, center.y), r, color);
-    ui.painter().galley(
-        pos2(x0 + r * 2.0 + 3.5, center.y - g.size().y * 0.5),
-        g,
-        text_col,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::setup_shredder_ui;
 
     #[test]
-    fn view_cube_renders_cleanly_at_multiple_screen_sizes() {
+    fn viewport_toolbar_renders_cleanly_at_multiple_screen_sizes() {
         let ctx = egui::Context::default();
         setup_shredder_ui(&ctx);
+        let mut mode = 0usize;
         let mut cam = ViewportCameraState::default();
+        let mut display = ViewportDisplayState::default();
         let mut gate = ViewportInputGate::default();
 
-        for (w, h) in [(1920.0, 1080.0), (1440.0, 900.0), (800.0, 600.0)] {
-            let d = (w * 0.172_f32).clamp(196.0, 232.0);
+        for (w, h) in [(1920.0_f32, 1080.0_f32), (1440.0, 900.0), (800.0, 600.0)] {
+            let top_h = (h * 0.064_f32).clamp(46.0, 58.0);
+            let margin = (w.min(h) * 0.014_f32).clamp(8.0, 18.0);
+            let btn_h = (top_h * 0.62).clamp(30.0, 36.0);
+            let btn_spacing = (btn_h * 1.56).max(48.0);
+            let cube_d = (h * 0.095_f32).clamp(70.0, 86.0);
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))),
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw, |ui| {
-                let r = render_view_cube_panel(
+                let [mode_r, right_r] = render_viewport_toolbar(
                     ui.ctx(),
-                    Pos2::new(w - 16.0, 68.0),
-                    d,
-                    None,
+                    Pos2::new(0.0, 66.0),
+                    w,
+                    margin + 6.0,
+                    margin + 4.0,
+                    cube_d,
+                    btn_h,
+                    btn_spacing,
+                    &mut mode,
                     &mut cam,
+                    &mut display,
                     &mut gate,
                 );
-                assert!(r.is_positive());
-                assert!((r.width() - r.height()).abs() < 0.5);
-                assert!(r.right() <= w);
+                assert!(mode_r.is_positive());
+                assert!(right_r.is_positive());
+                assert!(mode_r.right() < right_r.left());
+                assert!(right_r.right() <= w);
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn toolbar_hover_does_not_shift_adjacent_controls() {
+        let ctx = egui::Context::default();
+        setup_shredder_ui(&ctx);
+        let mut mode = 0usize;
+        let mut cam = ViewportCameraState::default();
+        let mut display = ViewportDisplayState::default();
+        let mut gate = ViewportInputGate::default();
+
+        let run_frame = |t: f64, ptr: Option<Pos2>, cam: &mut ViewportCameraState, display: &mut ViewportDisplayState, mode: &mut usize, gate: &mut ViewportInputGate| {
+            let mut rects = [Rect::NOTHING; 2];
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+                    time: Some(t),
+                    events: ptr
+                        .map(|p| vec![egui::Event::PointerMoved(p)])
+                        .unwrap_or_default(),
+                    ..Default::default()
+                },
+                |ui| {
+                    rects = render_viewport_toolbar(
+                        ui.ctx(),
+                        Pos2::new(0.0, 66.0),
+                        1440.0,
+                        18.6,
+                        16.6,
+                        85.5,
+                        35.7,
+                        55.7,
+                        mode,
+                        cam,
+                        display,
+                        gate,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            rects
+        };
+
+        let idle_rects = run_frame(0.0, None, &mut cam, &mut display, &mut mode, &mut gate);
+        let front_hover_pt = Pos2::new(
+            idle_rects[1].left() + 4.0 * (35.7 + 55.7) + 35.7 * 0.5,
+            66.0 + 85.5 * 0.5,
+        );
+        let hover_rects = run_frame(
+            0.25,
+            Some(front_hover_pt),
+            &mut cam,
+            &mut display,
+            &mut mode,
+            &mut gate,
+        );
+        assert!((idle_rects[0].left() - hover_rects[0].left()).abs() < 0.1);
+        assert!((idle_rects[1].left() - hover_rects[1].left()).abs() < 0.1);
+        assert!((idle_rects[1].right() - hover_rects[1].right()).abs() < 0.5);
     }
 
     #[test]
@@ -772,7 +669,9 @@ mod tests {
 
         let ctx = egui::Context::default();
         setup_shredder_ui(&ctx);
+        let mut mode = 0usize;
         let mut cam = ViewportCameraState::default();
+        let mut display = ViewportDisplayState::default();
         let mut gate = ViewportInputGate::default();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
@@ -782,16 +681,23 @@ mod tests {
         let font_tex_size = [1024, 1024];
         for step in 0..180 {
             cam.orbit_delta(Vec2::new(7.3, 4.1 + (step % 13) as f32 * 0.45));
-            let mut card_rect = Rect::NOTHING;
+            let mut right_rect = Rect::NOTHING;
             let mut out = ctx.run_ui(raw.clone(), |ui| {
-                card_rect = render_view_cube_panel(
+                let [_, r] = render_viewport_toolbar(
                     ui.ctx(),
-                    Pos2::new(1420.0, 72.0),
-                    232.0,
-                    None,
+                    Pos2::new(0.0, 66.0),
+                    1440.0,
+                    18.6,
+                    16.6,
+                    85.5,
+                    35.7,
+                    55.7,
+                    &mut mode,
                     &mut cam,
+                    &mut display,
                     &mut gate,
                 );
+                right_rect = r;
             });
 
             let mut tess = Tessellator::new(1.0, TessellationOptions::default(), font_tex_size, Vec::new());
@@ -800,8 +706,8 @@ mod tests {
                 if let bevy_egui::egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
                     for v in &mesh.vertices {
                         assert!(
-                            card_rect.expand(4.0).contains(v.pos),
-                            "tessellated vertex {:?} escaped view cube circle {card_rect:?} at step {step}",
+                            v.pos.y >= right_rect.top() - 4.0 && v.pos.y <= right_rect.bottom() + 4.0,
+                            "tessellated vertex {:?} escaped toolbar vertical bounds {right_rect:?} at step {step}",
                             v.pos
                         );
                     }

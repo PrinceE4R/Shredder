@@ -15,8 +15,8 @@ use crate::ui::{
     ShredderThemeState, ShredderToastQueue, active_palette, apply_theme_mode, metrics,
     show_menu_popup, text_font, theme::vertical_gradient_shape,
 };
-use crate::view_cube::render_view_cube_panel;
-use crate::viewport::{ViewPreset, ViewportCameraState, ViewportInputGate};
+use crate::view_cube::render_viewport_toolbar;
+use crate::viewport::{ViewPreset, ViewportCameraState, ViewportDisplayState, ViewportInputGate};
 
 const LOGO_SVG: &str = include_str!("../assets/logos/ShredderLogo.svg");
 const LOGO_TEXT_SVG: &str = include_str!("../assets/logos/ShredderLogoText.svg");
@@ -35,6 +35,7 @@ impl Plugin for ShredderAppUiPlugin {
 pub struct WindowChromeState {
     pub maximized: bool,
     pub show_controls_help: bool,
+    pub workspace_mode: usize,
     pub toasts: ShredderToastQueue,
 }
 
@@ -111,7 +112,7 @@ fn handle_borderless_window_resize(
     }
 }
 
-/// Renders the opaque top bar, frosted 75% / 50-blur side & bottom docks, and top View Cube.
+/// Renders the opaque top bar, viewport toolbar strip, and frosted 75% / 50-blur side & bottom docks.
 pub fn viewport_ui_system(
     mut contexts: EguiContexts,
     mut window: Single<&mut Window>,
@@ -120,6 +121,7 @@ pub fn viewport_ui_system(
     brand: Option<Res<BrandTextures>>,
     blur_target: Option<Res<BlurBackdropTarget>>,
     mut cam_state: ResMut<ViewportCameraState>,
+    mut display_state: ResMut<ViewportDisplayState>,
     mut gate: ResMut<ViewportInputGate>,
     mut app_exit: MessageWriter<AppExit>,
 ) -> Result {
@@ -133,8 +135,12 @@ pub fn viewport_ui_system(
     let blur_tex = blur_target.as_ref().map(|b| b.egui_tex_id);
     let margin = (vp_w.min(vp_h) * 0.014).clamp(8.0, 18.0);
     let top_h = (vp_h * 0.064).clamp(46.0, 58.0);
+    let btn_h = (top_h * 0.62).clamp(30.0, 36.0);
+    let btn_spacing = (btn_h * 1.56).max(48.0);
+    let left_pad = margin + 6.0;
+    let right_pad = margin + 4.0;
 
-    let mut ui_rects: Vec<Rect> = Vec::with_capacity(5);
+    let mut ui_rects: Vec<Rect> = Vec::with_capacity(6);
 
     // -------------------------------------------------------------------------
     // 1. TOP BAR (100% opaque, borderless, rounded bottom corners)
@@ -160,19 +166,16 @@ pub fn viewport_ui_system(
                 pal.card_bottom,
             ));
 
-            let btn_h = (top_h * 0.62).clamp(30.0, 36.0);
-            let btn_spacing = (btn_h * 1.56).max(48.0);
             let expand_half = btn_h * 0.625;
-            let right_pad = margin + 4.0;
             let controls_reserve =
                 btn_h * 4.0 + btn_spacing * 3.0 + right_pad + expand_half + 14.0;
-            let mut left_cluster_end_x = top_rect.left() + margin + 6.0;
+            let mut left_cluster_end_x = top_rect.left() + left_pad;
 
             ui.allocate_ui_with_layout(
                 top_rect.size(),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.add_space(margin + 6.0);
+                    ui.add_space(left_pad);
                     let mut logo_end_x = ui.cursor().left();
                     if let Some(ref b) = brand {
                         let logo_h = (top_h * 0.50).clamp(20.0, 29.0);
@@ -185,7 +188,7 @@ pub fn viewport_ui_system(
 
                         let text_h = (top_h * 0.30).clamp(13.0, 18.0);
                         let text_w = text_h * b.text_aspect;
-                        let left_space = vp_w - controls_reserve - (margin + 6.0) - logo_w - 14.0;
+                        let left_space = vp_w - controls_reserve - left_pad - logo_w - 14.0;
                         if vp_w >= 640.0 && left_space >= text_w + 16.0 {
                             ui.add_space(10.0);
                             let text_resp = ui.add(
@@ -296,21 +299,42 @@ pub fn viewport_ui_system(
         });
 
     // -------------------------------------------------------------------------
-    // 2. DOCKED SIDE BARS, CIRCULAR VIEW CUBE & FLOATING BOTTOM BAR (75% / 50 blur)
+    // 2. VIEWPORT TOOLBAR STRIP & DOCKED SIDE/BOTTOM BARS (75% / 50 blur)
     // -------------------------------------------------------------------------
-    let show_side_bars = vp_w >= 540.0;
+    let cube_d = (vp_h * 0.095).clamp(70.0, 86.0);
+    let strip_top = top_h + (margin * 0.85).max(8.0);
+    let [mode_rect, right_controls_rect] = render_viewport_toolbar(
+        ctx,
+        pos2(vp.left(), strip_top),
+        vp_w,
+        left_pad,
+        right_pad,
+        cube_d,
+        btn_h,
+        btn_spacing,
+        &mut chrome.workspace_mode,
+        &mut cam_state,
+        &mut display_state,
+        &mut gate,
+    );
+    ui_rects.push(mode_rect);
+    ui_rects.push(right_controls_rect);
+
+    let dock_top = strip_top + cube_d + margin;
+    let dock_bottom = vp.bottom() - margin;
+    let show_side_bars = vp_w >= 540.0 && dock_bottom - dock_top >= 110.0;
     let side_w = if show_side_bars {
         (vp_w * 0.175).clamp(144.0, 260.0)
     } else {
         0.0
     };
 
-    // Left bar: docked flush against the left edge (flat left corners, 60px right corners)
+    // Left bar: docked flush against the left edge below the toolbar strip (60px right corners)
     let mut left_edge = vp.left() + margin;
     if show_side_bars {
         let left_rect = Rect::from_min_max(
-            pos2(vp.left(), top_h + margin),
-            pos2(vp.left() + side_w, vp.bottom() - margin),
+            pos2(vp.left(), dock_top),
+            pos2(vp.left() + side_w, dock_bottom),
         );
         left_edge = left_rect.right();
         let hit_left = Rect::from_min_max(
@@ -332,51 +356,31 @@ pub fn viewport_ui_system(
         );
     }
 
-    // Circular View Cube card above the right bar
-    let vc_d = (vp_w * 0.172).clamp(196.0, 232.0);
-    let vc_right = if show_side_bars && side_w > vc_d + margin {
-        vp.right() - (side_w - vc_d) * 0.5
-    } else {
-        vp.right() - margin
-    };
-    let vc_rect = render_view_cube_panel(
-        ctx,
-        pos2(vc_right, top_h + margin),
-        vc_d,
-        blur_tex,
-        &mut cam_state,
-        &mut gate,
-    );
-
-    // Right bar: docked flush against the right edge below the View Cube circle (60px left corners)
+    // Right bar: docked flush against the right edge aligned with the left bar (60px left corners)
     let mut right_edge = vp.right() - margin;
     if show_side_bars {
-        let right_top = vc_rect.bottom() + margin;
-        let right_bottom = vp.bottom() - margin;
-        if right_bottom - right_top >= 110.0 {
-            let right_rect = Rect::from_min_max(
-                pos2(vp.right() - side_w, right_top),
-                pos2(vp.right(), right_bottom),
-            );
-            right_edge = right_rect.left();
-            let hit_right = Rect::from_min_max(
-                pos2(right_rect.left(), right_rect.top()),
-                pos2(right_rect.right() - 6.0, right_rect.bottom()),
-            );
-            ui_rects.push(hit_right);
-            draw_frosted_bar(
-                ctx,
-                "shredder_right_bar",
-                right_rect,
-                CornerRadius {
-                    nw: 60,
-                    ne: 0,
-                    sw: 60,
-                    se: 0,
-                },
-                blur_tex,
-            );
-        }
+        let right_rect = Rect::from_min_max(
+            pos2(vp.right() - side_w, dock_top),
+            pos2(vp.right(), dock_bottom),
+        );
+        right_edge = right_rect.left();
+        let hit_right = Rect::from_min_max(
+            pos2(right_rect.left(), right_rect.top()),
+            pos2(right_rect.right() - 6.0, right_rect.bottom()),
+        );
+        ui_rects.push(hit_right);
+        draw_frosted_bar(
+            ctx,
+            "shredder_right_bar",
+            right_rect,
+            CornerRadius {
+                nw: 60,
+                ne: 0,
+                sw: 60,
+                se: 0,
+            },
+            blur_tex,
+        );
     }
 
     // Bottom capsule bar centered safely in the open span between Left and Right bars
@@ -401,11 +405,8 @@ pub fn viewport_ui_system(
 
     // Update viewport navigation gate + border resize cursors
     let ptr = ctx.pointer_hover_pos();
-    let vc_r = vc_rect.width() * 0.5;
-    let over_vc_circle = ptr.is_some_and(|p| (p - vc_rect.center()).length_sq() <= vc_r * vc_r);
     gate.pointer_over_ui = ctx.is_pointer_over_egui()
         || Popup::is_any_open(ctx)
-        || over_vc_circle
         || ptr.is_some_and(|p| ui_rects.iter().any(|r| r.contains(p)));
 
     if !chrome.maximized

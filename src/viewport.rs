@@ -1,8 +1,12 @@
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::{
+    collections::HashMap,
+    f32::consts::{FRAC_PI_2, PI},
+};
 
 use bevy::{
     camera::{ScalingMode, visibility::NoFrustumCulling},
     input::mouse::{MouseMotion, MouseWheel},
+    mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
     pbr::{MaterialPipeline, MaterialPipelineKey},
     prelude::*,
     render::render_resource::{
@@ -33,6 +37,7 @@ impl Plugin for ShredderViewportPlugin {
 
         app.add_plugins(MaterialPlugin::<ThinGridMaterial>::default())
             .init_resource::<ViewportCameraState>()
+            .init_resource::<ViewportDisplayState>()
             .init_resource::<ViewportInputGate>()
             .init_resource::<ViewportDragSession>()
             .add_systems(
@@ -44,8 +49,10 @@ impl Plugin for ShredderViewportPlugin {
                 (
                     handle_viewport_navigation,
                     animate_viewport_camera,
+                    sync_cad_display_visibility,
                     sync_infinite_grid_and_theme,
                     draw_z_axis_gizmo,
+                    draw_cad_display_overlays,
                 )
                     .chain(),
             );
@@ -156,12 +163,163 @@ impl ViewPreset {
     }
 }
 
-/// Tracks whether the pointer is over an opaque/frosted UI bar or View Cube so navigation
+/// Tracks whether the pointer is over an opaque/frosted UI bar or toolbar control so navigation
 /// never fights UI interactions.
 #[derive(Resource, Default)]
 pub struct ViewportInputGate {
     pub pointer_over_ui: bool,
     pub is_dragging_view_cube: bool,
+}
+
+/// CAD viewport visibility toggles for surfaces, wireframe triangulation, boundary/seam edges,
+/// and geometric vertices.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewportDisplayState {
+    pub show_surfaces: bool,
+    pub show_wireframe_edges: bool,
+    pub show_boundary_edges: bool,
+    pub show_vertices: bool,
+}
+
+impl Default for ViewportDisplayState {
+    fn default() -> Self {
+        Self {
+            show_surfaces: true,
+            show_wireframe_edges: false,
+            show_boundary_edges: false,
+            show_vertices: false,
+        }
+    }
+}
+
+/// Marker component for renderable CAD surface entities controlled by [`ViewportDisplayState`].
+#[derive(Component)]
+pub struct CadGeometry;
+
+/// Cached geometric topology (unique spatial vertices, triangle wireframe edges, and
+/// naked/crease boundary edges) used for CAD overlay rendering.
+#[derive(Component, Clone, Debug)]
+pub struct CadTopology {
+    /// `(local_position, averaged_outward_normal)` for each unique geometric vertex.
+    pub vertices: Vec<(Vec3, Vec3)>,
+    /// `(p0, p1, averaged_outward_normal)` for every unique undirected triangle edge.
+    pub wireframe_edges: Vec<(Vec3, Vec3, Vec3)>,
+    /// `(p0, p1, averaged_outward_normal)` for open boundaries or sharp surface-patch seams.
+    pub boundary_edges: Vec<(Vec3, Vec3, Vec3)>,
+}
+
+impl CadTopology {
+    pub fn from_mesh(mesh: &Mesh) -> Self {
+        if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+            return Self {
+                vertices: Vec::new(),
+                wireframe_edges: Vec::new(),
+                boundary_edges: Vec::new(),
+            };
+        }
+        let Some(VertexAttributeValues::Float32x3(raw_pos)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            return Self {
+                vertices: Vec::new(),
+                wireframe_edges: Vec::new(),
+                boundary_edges: Vec::new(),
+            };
+        };
+
+        let indices: Vec<usize> = match mesh.indices() {
+            Some(Indices::U16(v)) => v.iter().map(|&i| i as usize).collect(),
+            Some(Indices::U32(v)) => v.iter().map(|&i| i as usize).collect(),
+            None => (0..raw_pos.len()).collect(),
+        };
+
+        let mut vert_map: HashMap<IVec3, usize> = HashMap::new();
+        let mut unique_pos: Vec<Vec3> = Vec::new();
+        let mut vert_normal_accum: Vec<Vec3> = Vec::new();
+        let mut raw_to_unique: Vec<usize> = Vec::with_capacity(raw_pos.len());
+
+        for p_arr in raw_pos {
+            let p = Vec3::from_array(*p_arr);
+            let key = IVec3::new(
+                (p.x * 10_000.0).round() as i32,
+                (p.y * 10_000.0).round() as i32,
+                (p.z * 10_000.0).round() as i32,
+            );
+            let uid = *vert_map.entry(key).or_insert_with(|| {
+                let id = unique_pos.len();
+                unique_pos.push(p);
+                vert_normal_accum.push(Vec3::ZERO);
+                id
+            });
+            raw_to_unique.push(uid);
+        }
+
+        let mut edge_normals: HashMap<(usize, usize), Vec<Vec3>> = HashMap::new();
+        let mut edge_order: Vec<(usize, usize)> = Vec::new();
+
+        for tri in indices.chunks_exact(3) {
+            let Some(&ua) = raw_to_unique.get(tri[0]) else {
+                continue;
+            };
+            let Some(&ub) = raw_to_unique.get(tri[1]) else {
+                continue;
+            };
+            let Some(&uc) = raw_to_unique.get(tri[2]) else {
+                continue;
+            };
+            if ua == ub || ub == uc || uc == ua {
+                continue;
+            }
+            let face_n = (unique_pos[ub] - unique_pos[ua])
+                .cross(unique_pos[uc] - unique_pos[ua])
+                .normalize_or_zero();
+            vert_normal_accum[ua] += face_n;
+            vert_normal_accum[ub] += face_n;
+            vert_normal_accum[uc] += face_n;
+
+            for (e0, e1) in [(ua, ub), (ub, uc), (uc, ua)] {
+                let key = (e0.min(e1), e0.max(e1));
+                edge_normals
+                    .entry(key)
+                    .or_insert_with(|| {
+                        edge_order.push(key);
+                        Vec::new()
+                    })
+                    .push(face_n);
+            }
+        }
+
+        let vertices = unique_pos
+            .iter()
+            .zip(vert_normal_accum.iter())
+            .map(|(&p, &n)| (p, n.normalize_or_zero()))
+            .collect();
+
+        let mut wireframe_edges = Vec::with_capacity(edge_order.len());
+        let mut boundary_edges = Vec::new();
+        for key in edge_order {
+            let normals = &edge_normals[&key];
+            let avg_n = normals.iter().copied().sum::<Vec3>().normalize_or_zero();
+            let entry = (unique_pos[key.0], unique_pos[key.1], avg_n);
+            wireframe_edges.push(entry);
+
+            let is_open = normals.len() == 1;
+            let is_crease = normals.iter().any(|&n0| {
+                normals
+                    .iter()
+                    .any(|&n1| n0.dot(n1) < 0.85)
+            });
+            if is_open || is_crease {
+                boundary_edges.push(entry);
+            }
+        }
+
+        Self {
+            vertices,
+            wireframe_edges,
+            boundary_edges,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,8 +525,12 @@ fn setup_viewport_scene(
     ));
 
     // Only the cube in the viewport (neutral CAD grey)
+    let cube_mesh = Mesh::from(Cuboid::new(1.8, 1.8, 1.8));
+    let cube_topology = CadTopology::from_mesh(&cube_mesh);
     commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(1.8, 1.8, 1.8))),
+        CadGeometry,
+        cube_topology,
+        Mesh3d(meshes.add(cube_mesh)),
         MeshMaterial3d(std_materials.add(StandardMaterial {
             base_color: Color::srgb(0.60, 0.61, 0.63),
             perceptual_roughness: 0.72,
@@ -701,6 +863,88 @@ fn draw_z_axis_gizmo(
     );
 }
 
+fn sync_cad_display_visibility(
+    display: Res<ViewportDisplayState>,
+    mut query: Query<&mut Visibility, With<CadGeometry>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if !display.is_changed() {
+        return;
+    }
+    let next = if display.show_surfaces {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    for mut vis in &mut query {
+        *vis = next;
+    }
+    redraw.write(RequestRedraw);
+}
+
+fn draw_cad_display_overlays(
+    mut gizmos: Gizmos,
+    display: Res<ViewportDisplayState>,
+    cam_state: Res<ViewportCameraState>,
+    theme: Res<ShredderThemeState>,
+    query: Query<(&GlobalTransform, &CadTopology), With<CadGeometry>>,
+) {
+    if !display.show_wireframe_edges && !display.show_boundary_edges && !display.show_vertices {
+        return;
+    }
+
+    let view_scale = (cam_state.distance + cam_state.pivot.z.abs() * 0.25).max(MIN_ZOOM_DISTANCE);
+    let offset = (view_scale * 0.0012).clamp(1e-5, 0.004);
+    let vert_r = (view_scale * 0.011).clamp(1e-5, 1e4);
+
+    let wire_col = if theme.light_mode {
+        Color::srgba(0.18, 0.22, 0.28, 0.72)
+    } else {
+        Color::srgba(0.84, 0.87, 0.92, 0.72)
+    };
+    let bound_col = if theme.light_mode {
+        Color::srgba(0.0, 0.33, 0.65, 0.95)
+    } else {
+        Color::srgba(0.043, 0.404, 0.761, 0.98)
+    };
+    let vert_col = if theme.light_mode {
+        Color::srgb(0.69, 0.0, 0.58)
+    } else {
+        Color::WHITE
+    };
+
+    for (gtf, topo) in &query {
+        let mat = gtf.to_matrix();
+        let (_, rot, _) = gtf.to_scale_rotation_translation();
+
+        if display.show_wireframe_edges {
+            for &(p0, p1, n) in &topo.wireframe_edges {
+                let wn = (rot * n).normalize_or_zero() * offset;
+                let a = mat.transform_point3(p0) + wn;
+                let b = mat.transform_point3(p1) + wn;
+                gizmos.line(a, b, wire_col);
+            }
+        }
+
+        if display.show_boundary_edges {
+            for &(p0, p1, n) in &topo.boundary_edges {
+                let wn = (rot * n).normalize_or_zero() * (offset * 1.45);
+                let a = mat.transform_point3(p0) + wn;
+                let b = mat.transform_point3(p1) + wn;
+                gizmos.line(a, b, bound_col);
+            }
+        }
+
+        if display.show_vertices {
+            for &(p, n) in &topo.vertices {
+                let wn = (rot * n).normalize_or_zero() * (offset * 1.7);
+                let wp = mat.transform_point3(p) + wn;
+                gizmos.cross(Isometry3d::from_translation(wp), vert_r, vert_col);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,5 +1013,18 @@ mod tests {
         cam.orbit_delta(Vec2::new(15.0, -40.0));
         cam.orbit_delta(Vec2::new(15.0, 80.0));
         assert!((cam.orbit_yaw_sign - locked_sign).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cad_topology_extracts_cube_and_open_patch_edges_and_vertices() {
+        let cube_topo = CadTopology::from_mesh(&Mesh::from(Cuboid::new(1.8, 1.8, 1.8)));
+        assert_eq!(cube_topo.vertices.len(), 8);
+        assert_eq!(cube_topo.wireframe_edges.len(), 18);
+        assert_eq!(cube_topo.boundary_edges.len(), 12);
+
+        let patch_topo = CadTopology::from_mesh(&Mesh::from(Plane3d::default().mesh().size(1.0, 1.0)));
+        assert_eq!(patch_topo.vertices.len(), 4);
+        assert_eq!(patch_topo.wireframe_edges.len(), 5);
+        assert_eq!(patch_topo.boundary_edges.len(), 4);
     }
 }
