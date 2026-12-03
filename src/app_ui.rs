@@ -11,8 +11,9 @@ use egui_phosphor::fill as icons;
 use crate::backdrop_blur::BlurBackdropTarget;
 use crate::svg::rasterize_svg_to_image;
 use crate::ui::{
-    ExpandMode, ShredderAccent, ShredderButton, ShredderDialog, ShredderMenuEntry,
-    ShredderThemeState, ShredderToastQueue, active_palette, apply_theme_mode, metrics,
+    ColorPickerOutcome, ExpandMode, GlobalColorPickerState, ShredderAccent, ShredderButton,
+    ShredderDialog, ShredderMenuEntry, ShredderThemeState, ShredderToastQueue, active_palette,
+    apply_theme_state, metrics, palette, save_theme_settings, show_global_color_picker_dialog,
     show_menu_popup, text_font, theme::vertical_gradient_shape,
 };
 use crate::view_cube::render_viewport_toolbar;
@@ -35,6 +36,7 @@ impl Plugin for ShredderAppUiPlugin {
 pub struct WindowChromeState {
     pub maximized: bool,
     pub show_controls_help: bool,
+    pub color_picker: GlobalColorPickerState,
     pub workspace_mode: usize,
     pub toasts: ShredderToastQueue,
 }
@@ -126,7 +128,7 @@ pub fn viewport_ui_system(
     mut app_exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
-    apply_theme_mode(ctx, theme.light_mode);
+    apply_theme_state(ctx, &theme);
     let pal = active_palette(ctx);
     let vp = ctx.viewport_rect();
     let vp_w = vp.width().max(320.0);
@@ -168,7 +170,7 @@ pub fn viewport_ui_system(
 
             let expand_half = btn_h * 0.625;
             let controls_reserve =
-                btn_h * 4.0 + btn_spacing * 3.0 + right_pad + expand_half + 14.0;
+                btn_h * 6.0 + btn_spacing * 5.0 + right_pad + expand_half + 14.0;
             let mut left_cluster_end_x = top_rect.left() + left_pad;
 
             ui.allocate_ui_with_layout(
@@ -272,6 +274,37 @@ pub fn viewport_ui_system(
                             .clicked()
                         {
                             theme.light_mode = !theme.light_mode;
+                            let _ = save_theme_settings(&theme);
+                        }
+
+                        if ShredderButton::new(icons::PALETTE, "Accented")
+                            .accent(ShredderAccent::Blue)
+                            .active(theme.accented_mode)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .tooltip("Toggle Tonal Accented Theme")
+                            .show(ui)
+                            .clicked()
+                        {
+                            theme.accented_mode = !theme.accented_mode;
+                            let _ = save_theme_settings(&theme);
+                        }
+
+                        if ShredderButton::new(icons::EYEDROPPER, "Color")
+                            .accent(ShredderAccent::Blue)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .selected(chrome.color_picker.open)
+                            .tooltip("Primary Theme Color")
+                            .show(ui)
+                            .clicked()
+                        {
+                            if chrome.color_picker.open {
+                                theme.primary_color = chrome.color_picker.original_color;
+                                chrome.color_picker.open = false;
+                            } else {
+                                chrome.color_picker.open_with(theme.primary_color);
+                            }
                         }
                     });
                 },
@@ -301,7 +334,7 @@ pub fn viewport_ui_system(
     // -------------------------------------------------------------------------
     // 2. VIEWPORT TOOLBAR STRIP & DOCKED SIDE/BOTTOM BARS (75% / 50 blur)
     // -------------------------------------------------------------------------
-    let cube_d = (vp_h * 0.095).clamp(70.0, 86.0);
+    let cube_d = (vp_h * 0.098).clamp(72.0, 90.0);
     let strip_top = top_h + (margin * 0.85).max(8.0);
     let [mode_rect, right_controls_rect] = render_viewport_toolbar(
         ctx,
@@ -320,7 +353,8 @@ pub fn viewport_ui_system(
     ui_rects.push(mode_rect);
     ui_rects.push(right_controls_rect);
 
-    let dock_top = strip_top + cube_d + margin;
+    let strip_bottom = right_controls_rect.bottom().max(mode_rect.bottom());
+    let dock_top = strip_bottom + margin;
     let dock_bottom = vp.bottom() - margin;
     let show_side_bars = vp_w >= 540.0 && dock_bottom - dock_top >= 110.0;
     let side_w = if show_side_bars {
@@ -407,6 +441,8 @@ pub fn viewport_ui_system(
     let ptr = ctx.pointer_hover_pos();
     gate.pointer_over_ui = ctx.is_pointer_over_egui()
         || Popup::is_any_open(ctx)
+        || chrome.color_picker.open
+        || chrome.show_controls_help
         || ptr.is_some_and(|p| ui_rects.iter().any(|r| r.contains(p)));
 
     if !chrome.maximized
@@ -438,6 +474,24 @@ pub fn viewport_ui_system(
     }
 
     render_navigation_help_dialog(ctx, &mut chrome);
+    match show_global_color_picker_dialog(
+        ctx,
+        &mut chrome.color_picker,
+        &mut theme.primary_color,
+        palette::ACCENT_BLUE,
+        "Primary Theme Color",
+    ) {
+        ColorPickerOutcome::Applied => {
+            let _ = save_theme_settings(&theme);
+            chrome.toasts.push(
+                ctx,
+                icons::EYEDROPPER,
+                "Primary theme color saved",
+                ShredderAccent::Green,
+            );
+        }
+        ColorPickerOutcome::Cancelled | ColorPickerOutcome::None => {}
+    }
     chrome.toasts.show(ctx);
     Ok(())
 }
@@ -571,6 +625,8 @@ fn render_top_bar_menus(
             if theme.light_mode { icons::MOON } else { icons::SUN },
             if theme.light_mode { "Switch to Dark Mode" } else { "Switch to Light Mode" },
         ),
+        ShredderMenuEntry::action("toggle_accented", icons::PALETTE, "Accented Theme")
+            .active(theme.accented_mode),
     ];
     if let Some(action) = show_menu_popup(
         &ctx,
@@ -589,7 +645,14 @@ fn render_top_bar_menus(
             "roll_ccw" => cam_state.rotate_roll_90(false),
             "roll_cw" => cam_state.rotate_roll_90(true),
             "flip_view" => cam_state.flip_opposite(),
-            "toggle_theme" => theme.light_mode = !theme.light_mode,
+            "toggle_theme" => {
+                theme.light_mode = !theme.light_mode;
+                let _ = save_theme_settings(theme);
+            }
+            "toggle_accented" => {
+                theme.accented_mode = !theme.accented_mode;
+                let _ = save_theme_settings(theme);
+            }
             _ => {}
         }
     }
@@ -673,7 +736,7 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
                 let pad = ((ui.available_width() - 42.0) * 0.5).max(0.0);
                 ui.add_space(pad);
                 if ShredderButton::new(icons::X_CIRCLE, "Close")
-                    .accent(ShredderAccent::White)
+                    .accent(ShredderAccent::Blue)
                     .height(40.0)
                     .show(ui)
                     .clicked()

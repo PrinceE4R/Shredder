@@ -17,7 +17,7 @@ use bevy::{
 };
 use bevy_egui::{EguiContexts, EguiStartupSet};
 
-use crate::ui::ShredderThemeState;
+use crate::ui::{ShredderPalette, ShredderThemeState, lerp_color};
 
 const THIN_GRID_WGSL: &str = include_str!("../assets/shaders/thin_grid.wgsl");
 const THIN_GRID_SHADER_HANDLE: Handle<Shader> =
@@ -65,6 +65,8 @@ pub struct GridUniform {
     pub grid_params: Vec4,
     /// `(light_mode, minor_alpha, major_alpha, axis_alpha)`
     pub color_params: Vec4,
+    /// `(r, g, b, 1.0)` grid line tint in sRGB.
+    pub grid_rgb: Vec4,
 }
 
 impl Default for GridUniform {
@@ -72,8 +74,18 @@ impl Default for GridUniform {
         Self {
             grid_params: Vec4::new(0.0, 0.0, 33.6, 5.8),
             color_params: Vec4::new(0.0, 0.048, 0.11, 0.65),
+            grid_rgb: Vec4::new(0.36, 0.36, 0.38, 1.0),
         }
     }
+}
+
+fn color32_to_srgba(c: bevy_egui::egui::Color32, alpha: f32) -> Color {
+    Color::srgba(
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+        alpha,
+    )
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
@@ -474,6 +486,7 @@ pub struct MainViewportCamera;
 
 fn setup_viewport_scene(
     mut commands: Commands,
+    theme: Option<Res<ShredderThemeState>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut std_materials: ResMut<Assets<StandardMaterial>>,
     mut grid_materials: ResMut<Assets<ThinGridMaterial>>,
@@ -551,6 +564,10 @@ fn setup_viewport_scene(
     ));
 
     // Main 3D camera (also carries PrimaryEguiContext automatically), defaulting to Orthographic
+    let init_pal = theme
+        .as_deref()
+        .map(ShredderPalette::for_theme_state)
+        .unwrap_or_else(ShredderPalette::dark_default);
     let state = ViewportCameraState::default();
     let cam_pos = state.pivot + (state.orientation * Vec3::Z) * state.distance;
     commands.spawn((
@@ -558,7 +575,7 @@ fn setup_viewport_scene(
         Camera3d::default(),
         Projection::Orthographic(ortho_for_distance(state.distance)),
         Camera {
-            clear_color: ClearColorConfig::Custom(Color::BLACK),
+            clear_color: ClearColorConfig::Custom(color32_to_srgba(init_pal.canvas_bg, 1.0)),
             ..default()
         },
         Transform::from_translation(cam_pos).with_rotation(state.orientation),
@@ -776,23 +793,24 @@ fn animate_viewport_camera(
 }
 
 fn sync_infinite_grid_and_theme(
+    mut did_init: Local<bool>,
     cam_state: Res<ViewportCameraState>,
     theme: Res<ShredderThemeState>,
     mut clear_color: ResMut<ClearColor>,
     mut cameras: Query<&mut Camera, With<MainViewportCamera>>,
     mut grid_query: Query<(&mut Transform, &MeshMaterial3d<ThinGridMaterial>), With<InfiniteGridPlane>>,
     mut grid_materials: ResMut<Assets<ThinGridMaterial>>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if theme.is_changed() {
-        let bg = if theme.light_mode {
-            Color::srgb(0xE8 as f32 / 255.0, 0xEC as f32 / 255.0, 0xF0 as f32 / 255.0)
-        } else {
-            Color::BLACK
-        };
+    let pal = ShredderPalette::for_theme_state(&theme);
+    if !*did_init || theme.is_changed() {
+        *did_init = true;
+        let bg = color32_to_srgba(pal.canvas_bg, 1.0);
         clear_color.0 = bg;
         if let Ok(mut cam) = cameras.single_mut() {
             cam.clear_color = ClearColorConfig::Custom(bg);
         }
+        redraw.write(RequestRedraw);
     }
 
     let view_scale = (cam_state.distance + cam_state.pivot.z.abs() * 0.25).max(MIN_ZOOM_DISTANCE);
@@ -805,6 +823,14 @@ fn sync_infinite_grid_and_theme(
         Vec4::new(1.0, 0.075, 0.16, 0.78)
     } else {
         Vec4::new(0.0, 0.048, 0.11, 0.65)
+    };
+    let next_grid_rgb = if theme.accented_mode {
+        let g = lerp_color(pal.text_subtle, pal.text_muted, 0.5);
+        Vec4::new(g.r() as f32 / 255.0, g.g() as f32 / 255.0, g.b() as f32 / 255.0, 1.0)
+    } else if theme.light_mode {
+        Vec4::new(0.16, 0.18, 0.22, 1.0)
+    } else {
+        Vec4::new(0.36, 0.36, 0.38, 1.0)
     };
 
     for (mut tf, mat_handle) in &mut grid_query {
@@ -819,12 +845,14 @@ fn sync_infinite_grid_and_theme(
         if let Some(cur) = grid_materials.get(&mat_handle.0)
             && cur.uniform.grid_params == next_grid_params
             && cur.uniform.color_params == next_color_params
+            && cur.uniform.grid_rgb == next_grid_rgb
         {
             continue;
         }
         if let Some(mut mat) = grid_materials.get_mut(&mat_handle.0) {
             mat.uniform.grid_params = next_grid_params;
             mat.uniform.color_params = next_color_params;
+            mat.uniform.grid_rgb = next_grid_rgb;
         }
     }
 }
@@ -897,21 +925,23 @@ fn draw_cad_display_overlays(
     let offset = (view_scale * 0.0012).clamp(1e-5, 0.004);
     let vert_r = (view_scale * 0.011).clamp(1e-5, 1e4);
 
-    let wire_col = if theme.light_mode {
-        Color::srgba(0.18, 0.22, 0.28, 0.72)
+    let pal = ShredderPalette::for_theme_state(&theme);
+    let wire_c = lerp_color(pal.text_muted, pal.text_primary, 0.65);
+    let wire_col = color32_to_srgba(wire_c, 0.72);
+    let bound_c = if theme.light_mode {
+        pal.accent_primary
     } else {
-        Color::srgba(0.84, 0.87, 0.92, 0.72)
+        pal.accent_primary_hover
     };
-    let bound_col = if theme.light_mode {
-        Color::srgba(0.0, 0.33, 0.65, 0.95)
-    } else {
-        Color::srgba(0.043, 0.404, 0.761, 0.98)
-    };
-    let vert_col = if theme.light_mode {
-        Color::srgb(0.69, 0.0, 0.58)
-    } else {
-        Color::WHITE
-    };
+    let bound_col = color32_to_srgba(bound_c, 0.96);
+    let vert_col = color32_to_srgba(
+        if theme.light_mode {
+            pal.accent_secondary
+        } else {
+            pal.text_primary
+        },
+        1.0,
+    );
 
     for (gtf, topo) in &query {
         let mat = gtf.to_matrix();

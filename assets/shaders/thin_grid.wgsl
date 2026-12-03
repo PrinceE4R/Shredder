@@ -3,6 +3,8 @@ struct GridUniform {
     grid_params: vec4<f32>,
     // x = 1.0 in light mode / 0.0 in dark mode, y = minor alpha, z = major alpha, w = axis alpha
     color_params: vec4<f32>,
+    // xyz = grid line sRGB tint
+    grid_rgb: vec4<f32>,
 };
 
 @group(3) @binding(0) var<uniform> grid: GridUniform;
@@ -53,7 +55,7 @@ fn fragment(@location(0) world_position: vec4<f32>) -> @location(0) vec4<f32> {
     let a2 = l2 * mix(0.0, major_a, smoothstep(0.05, 0.85, frac_l));
 
     let light_mode = grid.color_params.x;
-    var color = mix(vec3<f32>(0.36, 0.36, 0.38), vec3<f32>(0.16, 0.18, 0.22), light_mode);
+    var color = grid.grid_rgb.xyz;
     var alpha = max(a0, max(a1, a2)) * fade;
 
     // Hairline X (red) and Y (green) world axes on the XY floor plane (Z-up)

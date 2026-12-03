@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use bevy::prelude::Resource;
 use bevy_egui::egui::{
@@ -7,10 +10,22 @@ use bevy_egui::egui::{
     epaint::{Mesh, RectShape, TessellationOptions, Tessellator},
 };
 
-/// Global Dark/Light UI & viewport mode (`light_mode = false` keeps Dark as default).
-#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+/// Global Dark/Light UI & viewport mode, tonal accented switch, and primary theme accent color.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShredderThemeState {
     pub light_mode: bool,
+    pub accented_mode: bool,
+    pub primary_color: Color32,
+}
+
+impl Default for ShredderThemeState {
+    fn default() -> Self {
+        Self {
+            light_mode: false,
+            accented_mode: false,
+            primary_color: palette::ACCENT_BLUE,
+        }
+    }
 }
 
 /// Core Shredder UI palette constants derived from `UI_DESIGN_SPEC.txt`.
@@ -150,6 +165,12 @@ impl ShredderPalette {
         let accent_primary_hover = hsl_to_rgb(h, sat_vivid, (primary_l + 0.08).min(0.58));
         let accent_secondary = hsl_to_rgb(h, sat_vivid, (primary_l + 0.13).clamp(0.46, 0.62));
 
+        let accent_fg = if relative_luminance(accent_primary) > 0.40 {
+            palette::FG_ON_WHITE
+        } else {
+            Color32::WHITE
+        };
+
         Self {
             canvas_bg,
             card_top,
@@ -169,7 +190,7 @@ impl ShredderPalette {
             accent_red: palette::ACCENT_RED,
             accent_white: text_primary,
             fg_on_white: canvas_bg,
-            accent_fg: Color32::WHITE,
+            accent_fg,
             modal_backdrop: Color32::from_rgba_unmultiplied(
                 canvas_bg.r(),
                 canvas_bg.g(),
@@ -179,6 +200,131 @@ impl ShredderPalette {
             divider: surface_hover,
         }
     }
+
+    /// Generates a light tonal accented palette from `primary`, replacing light grey neutrals
+    /// with crisp tinted shades and deriving accented secondary & tertiary tokens.
+    pub fn from_primary_light(primary: Color32) -> Self {
+        let (h, s, l) = rgb_to_hsl(primary);
+        let sat_dark = (s * 0.72).clamp(0.42, 0.85);
+        let sat_mid = (s * 0.82).clamp(0.50, 0.92);
+        let sat_vivid = s.max(0.75);
+        let primary_l = l.clamp(0.32, 0.48);
+
+        let canvas_bg = hsl_to_rgb(h, sat_dark * 0.42, 0.915);
+        let card_top = hsl_to_rgb(h, sat_dark * 0.35, 0.975);
+        let card_bottom = hsl_to_rgb(h, sat_dark * 0.38, 0.935);
+        let surface = hsl_to_rgb(h, sat_mid * 0.45, 0.865);
+        let surface_hover = hsl_to_rgb(h, sat_mid * 0.52, 0.805);
+        let surface_pressed = hsl_to_rgb(h, sat_mid * 0.52, 0.755);
+        let surface_disabled = hsl_to_rgb(h, sat_dark * 0.25, 0.90);
+
+        let text_primary = hsl_to_rgb(h, (s * 0.85).clamp(0.45, 0.92), 0.115);
+        let text_muted = hsl_to_rgb(h, sat_mid * 0.55, 0.38);
+        let text_subtle = hsl_to_rgb(h, sat_mid * 0.45, 0.53);
+        let disabled_fg = hsl_to_rgb(h, sat_dark * 0.35, 0.62);
+
+        let accent_primary = hsl_to_rgb(h, sat_vivid, primary_l);
+        let accent_primary_hover = hsl_to_rgb(h, sat_vivid, (primary_l + 0.08).min(0.58));
+        let accent_secondary = hsl_to_rgb(h, sat_vivid, (primary_l + 0.13).clamp(0.46, 0.62));
+        let accent_fg = if relative_luminance(accent_primary) > 0.40 {
+            palette::FG_ON_WHITE
+        } else {
+            Color32::WHITE
+        };
+
+        Self {
+            canvas_bg,
+            card_top,
+            card_bottom,
+            surface,
+            surface_hover,
+            surface_pressed,
+            surface_disabled,
+            text_primary,
+            text_muted,
+            text_subtle,
+            disabled_fg,
+            accent_primary,
+            accent_primary_hover,
+            accent_secondary,
+            accent_green: palette::ACCENT_GREEN,
+            accent_red: palette::ACCENT_RED,
+            accent_white: text_primary,
+            fg_on_white: canvas_bg,
+            accent_fg,
+            modal_backdrop: Color32::from_rgba_unmultiplied(
+                canvas_bg.r(),
+                canvas_bg.g(),
+                canvas_bg.b(),
+                185,
+            ),
+            divider: surface_hover,
+        }
+    }
+
+    /// Resolves the full [`ShredderPalette`] for a [`ShredderThemeState`].
+    pub fn for_theme_state(state: &ShredderThemeState) -> Self {
+        if state.accented_mode {
+            if state.light_mode {
+                Self::from_primary_light(state.primary_color)
+            } else {
+                Self::from_primary(state.primary_color)
+            }
+        } else {
+            Self::for_theme(state.light_mode, state.primary_color)
+        }
+    }
+
+    /// Returns a palette matching `light_mode` and overriding primary accents with `primary`.
+    pub fn for_theme(light_mode: bool, primary: Color32) -> Self {
+        let base = if light_mode {
+            Self::light_default()
+        } else {
+            Self::dark_default()
+        };
+        base.with_primary_accent(primary)
+    }
+
+    /// Replaces primary accent, derived hover & secondary highlight tints, and contrast-safe
+    /// foreground while keeping base dark/light neutrals intact.
+    pub fn with_primary_accent(mut self, primary: Color32) -> Self {
+        let primary = Color32::from_rgb(primary.r(), primary.g(), primary.b());
+        if primary == palette::ACCENT_BLUE {
+            self.accent_primary = palette::ACCENT_BLUE;
+            self.accent_primary_hover = palette::ACCENT_BLUE_HOVER;
+            self.accent_secondary = palette::ACCENT_MAGENTA;
+            self.accent_fg = Color32::WHITE;
+            return self;
+        }
+        let (h, s, l) = rgb_to_hsl(primary);
+        let hover_l = if l > 0.72 {
+            (l - 0.09).max(0.40)
+        } else {
+            (l + 0.08).min(0.84)
+        };
+        let sec_l = (l.clamp(0.32, 0.48) + 0.13).clamp(0.46, 0.62);
+        self.accent_primary = primary;
+        self.accent_primary_hover = hsl_to_rgb(h, s.max(0.18), hover_l);
+        self.accent_secondary = hsl_to_rgb(h, s.max(0.75), sec_l);
+        self.accent_fg = if relative_luminance(primary) > 0.40 {
+            palette::FG_ON_WHITE
+        } else {
+            Color32::WHITE
+        };
+        self
+    }
+}
+
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |ch: u8| -> f32 {
+        let s = ch as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
 }
 
 impl Default for ShredderPalette {
@@ -199,17 +345,142 @@ pub fn active_palette(ctx: &egui::Context) -> ShredderPalette {
 
 /// Sets the active palette globally on the `egui::Context` and syncs `egui::Theme`.
 pub fn apply_theme_mode(ctx: &egui::Context, light_mode: bool) {
-    let pal = if light_mode {
-        ShredderPalette::light_default()
-    } else {
-        ShredderPalette::dark_default()
+    let state = ShredderThemeState {
+        light_mode,
+        ..Default::default()
     };
+    apply_theme_state(ctx, &state);
+}
+
+/// Applies the full [`ShredderThemeState`] (light/dark mode + accented tonal toggle + primary color).
+pub fn apply_theme_state(ctx: &egui::Context, state: &ShredderThemeState) {
+    let pal = ShredderPalette::for_theme_state(state);
+    let prev = active_palette(ctx);
     ctx.data_mut(|d| d.insert_temp(active_palette_id(), pal));
-    ctx.set_theme(if light_mode {
+
+    let egui_theme = if state.light_mode {
         egui::Theme::Light
     } else {
         egui::Theme::Dark
-    });
+    };
+    if prev != pal {
+        configure_theme_visuals(ctx, egui_theme, &pal);
+    }
+    ctx.set_theme(egui_theme);
+}
+
+/// Formats an opaque sRGB `#RRGGBB` string.
+pub fn format_hex_rgb(c: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+}
+
+/// Parses `#RRGGBB` or `RRGGBB` into an opaque [`Color32`].
+pub fn parse_hex_rgb(raw: &str) -> Option<Color32> {
+    let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if s.len() != 6 || !s.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+/// Converts `(h: 0..1, s: 0..1, l: 0..1)` to opaque [`Color32`].
+pub fn hsl_to_color32(h: f32, s: f32, l: f32) -> Color32 {
+    hsl_to_rgb(h.rem_euclid(1.0), s, l)
+}
+
+/// Converts opaque [`Color32`] to `(h: 0..1, s: 0..1, l: 0..1)`.
+pub fn color32_to_hsl(c: Color32) -> (f32, f32, f32) {
+    rgb_to_hsl(c)
+}
+
+pub fn encode_theme_settings(state: &ShredderThemeState) -> String {
+    format!(
+        "primary_color={}\nlight_mode={}\naccented_mode={}\n",
+        format_hex_rgb(state.primary_color),
+        state.light_mode,
+        state.accented_mode
+    )
+}
+
+pub fn decode_theme_settings(text: &str) -> ShredderThemeState {
+    let mut state = ShredderThemeState::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "primary_color" => {
+                if let Some(c) = parse_hex_rgb(val) {
+                    state.primary_color = c;
+                }
+            }
+            "light_mode" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    state.light_mode = b;
+                }
+            }
+            "accented_mode" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    state.accented_mode = b;
+                }
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+/// Returns the user configuration file path for persistent theme preferences.
+pub fn theme_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))?;
+        Some(PathBuf::from(base).join("SHREDDER").join("theme.cfg"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("shredder").join("theme.cfg"))
+    }
+}
+
+pub fn save_theme_settings_to(path: &Path, state: &ShredderThemeState) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, encode_theme_settings(state))
+}
+
+pub fn load_theme_settings_from(path: &Path) -> ShredderThemeState {
+    match std::fs::read_to_string(path) {
+        Ok(content) => decode_theme_settings(&content),
+        Err(_) => ShredderThemeState::default(),
+    }
+}
+
+pub fn save_theme_settings(state: &ShredderThemeState) -> std::io::Result<()> {
+    if let Some(path) = theme_config_path() {
+        save_theme_settings_to(&path, state)?;
+    }
+    Ok(())
+}
+
+pub fn load_theme_settings() -> ShredderThemeState {
+    theme_config_path()
+        .map(|p| load_theme_settings_from(&p))
+        .unwrap_or_default()
 }
 
 /// Temporarily overrides the active [`ShredderPalette`] for all widgets rendered inside `f`.
@@ -648,5 +919,38 @@ mod tests {
         assert_ne!(dark.divider, dark.surface);
         assert_ne!(light.divider, light.surface);
         assert_ne!(themed.divider, themed.surface);
+    }
+
+    #[test]
+    fn primary_color_derives_contrast_foreground_and_hover() {
+        let dark_crimson = ShredderPalette::for_theme(false, Color32::from_rgb(0xB9, 0x1C, 0x1C));
+        assert_eq!(dark_crimson.accent_primary, Color32::from_rgb(0xB9, 0x1C, 0x1C));
+        assert_ne!(dark_crimson.accent_primary_hover, dark_crimson.accent_primary);
+        assert_eq!(dark_crimson.accent_fg, Color32::WHITE);
+
+        let bright_yellow = ShredderPalette::for_theme(false, Color32::from_rgb(0xFA, 0xCC, 0x15));
+        assert_eq!(bright_yellow.accent_fg, palette::FG_ON_WHITE);
+    }
+
+    #[test]
+    fn theme_settings_round_trip_file_persistence() {
+        let tmp_dir = std::env::temp_dir().join("shredder_theme_persistence_test");
+        let cfg_path = tmp_dir.join("theme.cfg");
+        let _ = std::fs::remove_file(&cfg_path);
+
+        let saved = ShredderThemeState {
+            light_mode: true,
+            accented_mode: true,
+            primary_color: Color32::from_rgb(0x14, 0xA9, 0x50),
+        };
+        save_theme_settings_to(&cfg_path, &saved).expect("write theme.cfg");
+        let reloaded = load_theme_settings_from(&cfg_path);
+        assert_eq!(reloaded, saved);
+
+        let accented_pal = ShredderPalette::for_theme_state(&saved);
+        assert!(accented_pal.canvas_bg.g() > accented_pal.canvas_bg.r());
+        assert!(accented_pal.accent_secondary.g() > accented_pal.accent_secondary.r());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

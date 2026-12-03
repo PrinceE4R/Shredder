@@ -156,11 +156,14 @@ fn build_chamfer_facets() -> Vec<ViewCubeFacet> {
     facets
 }
 
-/// Renders the horizontal viewport toolbar strip directly below the top bar:
+/// Renders the viewport toolbar strip directly below the top bar:
 /// - Left: Workspace mode selector (`Model Mode` dropdown).
-/// - Right (right-to-left): Clockwise, 3D Cube, Anticlockwise, Flip, Side, Top, Front,
-///   Show Surfaces, Wireframe Edges, Boundary Edges, Vertices — all using `ExpandMode::FromCenter`
-///   and the exact button size/spacing from the top bar so icons never shift neighbors on hover.
+/// - Right: `3D Cube` vertically centered on the far right, with a 5x2 grid immediately to its
+///   left:
+///   - Top row: `Front`, `Top`, `Side`, `Flip`, `Anticlockwise`
+///   - Bottom row: `Vertices`, `Boundary Edges`, `Wireframe Edges`, `Show Surfaces`, `Clockwise`
+/// All morph buttons use `ExpandMode::FromCenter` and the top bar's button size/spacing so
+/// icons unfold in place without moving neighbors.
 /// Returns `[mode_dropdown_rect, right_controls_rect]` for viewport pointer gating.
 pub fn render_viewport_toolbar(
     ctx: &egui::Context,
@@ -177,14 +180,19 @@ pub fn render_viewport_toolbar(
     gate: &mut ViewportInputGate,
 ) -> [Rect; 2] {
     let full_width = full_width.max(400.0);
-    let actual_cube_d = cube_d.clamp(64.0, 88.0).min((full_width * 0.12).max(64.0));
+    let actual_cube_d = cube_d.clamp(68.0, 92.0).min((full_width * 0.12).max(68.0));
+    let row_gap = (btn_h * 0.42).clamp(12.0, 16.0);
+    let two_rows_h = btn_h * 2.0 + row_gap;
+    let band_h = actual_cube_d.max(two_rows_h);
+
     let mode_w = (full_width * 0.14).clamp(128.0, 156.0);
     let center_gap = 20.0;
     let avail_right = (full_width - left_pad - mode_w - center_gap - right_pad).max(160.0);
-    let eff_spacing = ((avail_right - 10.0 * btn_h - actual_cube_d) / 10.0).clamp(8.0, btn_spacing);
+    let eff_spacing = ((avail_right - 5.0 * btn_h - actual_cube_d) / 5.0).clamp(8.0, btn_spacing);
+    let grid_w = 5.0 * btn_h + 4.0 * eff_spacing;
     let active_preset = cam_state.nearest_preset();
 
-    let bar_rect = Rect::from_min_size(top_left, vec2(full_width, actual_cube_d));
+    let bar_rect = Rect::from_min_size(top_left, vec2(full_width, band_h));
     let mut mode_rect = Rect::NOTHING;
     let mut min_right_x = bar_rect.right() - right_pad;
     let mut max_right_x = bar_rect.right() - right_pad;
@@ -212,135 +220,179 @@ pub fn render_viewport_toolbar(
                         ui.add_space(right_pad);
                         ui.spacing_mut().item_spacing.x = eff_spacing;
 
-                        // 1. Clockwise -> Cube -> Anticlockwise
-                        let cw_resp = ShredderButton::new(icons::ARROW_CLOCKWISE, "Clockwise")
-                            .accent(ShredderAccent::Blue)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .clamp_right(true)
-                            .tooltip("Rotate 90° Clockwise")
-                            .show(ui);
-                        max_right_x = cw_resp.rect.right();
-                        if cw_resp.clicked() {
-                            cam_state.rotate_roll_90(true);
-                        }
-
+                        // Far right: Interactive 3D Cube spanning the 2-row band height
                         let (cube_rect, cube_resp) = ui.allocate_exact_size(
                             vec2(actual_cube_d, actual_cube_d),
                             Sense::click_and_drag(),
                         );
+                        max_right_x = cube_rect.right();
                         draw_interactive_3d_cube(ui, cube_rect, &cube_resp, cam_state, gate);
 
-                        if ShredderButton::new(icons::ARROW_COUNTER_CLOCKWISE, "Anticlockwise")
-                            .accent(ShredderAccent::Blue)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Rotate 90° Anticlockwise")
-                            .show(ui)
-                            .clicked()
-                        {
-                            cam_state.rotate_roll_90(false);
-                        }
+                        // Left-of-cube 5x2 grid so Clockwise sits directly below Anticlockwise
+                        ui.allocate_ui_with_layout(
+                            vec2(grid_w, two_rows_h),
+                            Layout::top_down(Align::Max),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
 
-                        // 2. Flip -> Side -> Top -> Front
-                        if ShredderButton::new(icons::SWAP, "Flip")
-                            .accent(ShredderAccent::Blue)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Flip to Opposite View")
-                            .show(ui)
-                            .clicked()
-                        {
-                            cam_state.flip_opposite();
-                        }
+                                // Top row (left -> right): Front | Top | Side | Flip | Anticlockwise
+                                ui.allocate_ui_with_layout(
+                                    vec2(grid_w, btn_h),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = eff_spacing;
 
-                        if ShredderButton::new(icons::CUBE, "Side")
-                            .iso_face(IsoFaceIcon::Side)
-                            .accent(ShredderAccent::Blue)
-                            .active(active_preset == Some(ViewPreset::Right))
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Side View (3)")
-                            .show(ui)
-                            .clicked()
-                        {
-                            cam_state.snap_to(ViewPreset::Right);
-                        }
+                                        if ShredderButton::new(
+                                            icons::ARROW_COUNTER_CLOCKWISE,
+                                            "Anticlockwise",
+                                        )
+                                        .accent(ShredderAccent::Blue)
+                                        .height(btn_h)
+                                        .expand_mode(ExpandMode::FromCenter)
+                                        .tooltip("Rotate 90° Anticlockwise")
+                                        .show(ui)
+                                        .clicked()
+                                        {
+                                            cam_state.rotate_roll_90(false);
+                                        }
 
-                        if ShredderButton::new(icons::CUBE, "Top")
-                            .iso_face(IsoFaceIcon::Top)
-                            .accent(ShredderAccent::Blue)
-                            .active(active_preset == Some(ViewPreset::Top))
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Top View (7)")
-                            .show(ui)
-                            .clicked()
-                        {
-                            cam_state.snap_to(ViewPreset::Top);
-                        }
+                                        if ShredderButton::new(icons::SWAP, "Flip")
+                                            .accent(ShredderAccent::Blue)
+                                            .height(btn_h)
+                                            .expand_mode(ExpandMode::FromCenter)
+                                            .tooltip("Flip to Opposite View")
+                                            .show(ui)
+                                            .clicked()
+                                        {
+                                            cam_state.flip_opposite();
+                                        }
 
-                        if ShredderButton::new(icons::CUBE, "Front")
-                            .iso_face(IsoFaceIcon::Front)
-                            .accent(ShredderAccent::Blue)
-                            .active(active_preset == Some(ViewPreset::Front))
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Front View (1)")
-                            .show(ui)
-                            .clicked()
-                        {
-                            cam_state.snap_to(ViewPreset::Front);
-                        }
+                                        if ShredderButton::new(icons::CUBE, "Side")
+                                            .iso_face(IsoFaceIcon::Side)
+                                            .accent(ShredderAccent::Blue)
+                                            .active(active_preset == Some(ViewPreset::Right))
+                                            .height(btn_h)
+                                            .expand_mode(ExpandMode::FromCenter)
+                                            .tooltip("Side View (3)")
+                                            .show(ui)
+                                            .clicked()
+                                        {
+                                            cam_state.snap_to(ViewPreset::Right);
+                                        }
 
-                        // 3. Show Surfaces -> Wireframe Edges -> Boundary Edges -> Vertices
-                        if ShredderButton::new(icons::CIRCLE, "Show Surfaces")
-                            .accent(ShredderAccent::Blue)
-                            .active(display.show_surfaces)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Toggle Surface Shading")
-                            .show(ui)
-                            .clicked()
-                        {
-                            display.show_surfaces = !display.show_surfaces;
-                        }
+                                        if ShredderButton::new(icons::CUBE, "Top")
+                                            .iso_face(IsoFaceIcon::Top)
+                                            .accent(ShredderAccent::Blue)
+                                            .active(active_preset == Some(ViewPreset::Top))
+                                            .height(btn_h)
+                                            .expand_mode(ExpandMode::FromCenter)
+                                            .tooltip("Top View (7)")
+                                            .show(ui)
+                                            .clicked()
+                                        {
+                                            cam_state.snap_to(ViewPreset::Top);
+                                        }
 
-                        if ShredderButton::new(icons::GLOBE_SIMPLE, "Wireframe Edges")
-                            .accent(ShredderAccent::Blue)
-                            .active(display.show_wireframe_edges)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Toggle Wireframe Edges")
-                            .show(ui)
-                            .clicked()
-                        {
-                            display.show_wireframe_edges = !display.show_wireframe_edges;
-                        }
+                                        let front_resp = ShredderButton::new(icons::CUBE, "Front")
+                                            .iso_face(IsoFaceIcon::Front)
+                                            .accent(ShredderAccent::Blue)
+                                            .active(active_preset == Some(ViewPreset::Front))
+                                            .height(btn_h)
+                                            .expand_mode(ExpandMode::FromCenter)
+                                            .tooltip("Front View (1)")
+                                            .show(ui);
+                                        min_right_x = min_right_x.min(front_resp.rect.left());
+                                        if front_resp.clicked() {
+                                            cam_state.snap_to(ViewPreset::Front);
+                                        }
+                                    },
+                                );
 
-                        if ShredderButton::new(icons::CIRCLE_DASHED, "Boundary Edges")
-                            .accent(ShredderAccent::Blue)
-                            .active(display.show_boundary_edges)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Toggle Boundary Edges")
-                            .show(ui)
-                            .clicked()
-                        {
-                            display.show_boundary_edges = !display.show_boundary_edges;
-                        }
+                                ui.add_space(row_gap);
 
-                        let vert_resp = ShredderButton::new(icons::DOTS_NINE, "Vertices")
-                            .accent(ShredderAccent::Blue)
-                            .active(display.show_vertices)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Toggle Vertices")
-                            .show(ui);
-                        min_right_x = vert_resp.rect.left();
-                        if vert_resp.clicked() {
-                            display.show_vertices = !display.show_vertices;
-                        }
+                                // Bottom row (left -> right): Vertices | Boundary | Wireframe | Surfaces | Clockwise
+                                ui.allocate_ui_with_layout(
+                                    vec2(grid_w, btn_h),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = eff_spacing;
+
+                                        if ShredderButton::new(
+                                            icons::ARROW_CLOCKWISE,
+                                            "Clockwise",
+                                        )
+                                        .accent(ShredderAccent::Blue)
+                                        .height(btn_h)
+                                        .expand_mode(ExpandMode::FromCenter)
+                                        .tooltip("Rotate 90° Clockwise")
+                                        .show(ui)
+                                        .clicked()
+                                        {
+                                            cam_state.rotate_roll_90(true);
+                                        }
+
+                                        if ShredderButton::new(icons::CIRCLE, "Show Surfaces")
+                                            .accent(ShredderAccent::Blue)
+                                            .active(display.show_surfaces)
+                                            .height(btn_h)
+                                            .expand_mode(ExpandMode::FromCenter)
+                                            .tooltip("Toggle Surface Shading")
+                                            .show(ui)
+                                            .clicked()
+                                        {
+                                            display.show_surfaces = !display.show_surfaces;
+                                        }
+
+                                        if ShredderButton::new(
+                                            icons::GLOBE_SIMPLE,
+                                            "Wireframe Edges",
+                                        )
+                                        .accent(ShredderAccent::Blue)
+                                        .active(display.show_wireframe_edges)
+                                        .height(btn_h)
+                                        .expand_mode(ExpandMode::FromCenter)
+                                        .tooltip("Toggle Wireframe Edges")
+                                        .show(ui)
+                                        .clicked()
+                                        {
+                                            display.show_wireframe_edges =
+                                                !display.show_wireframe_edges;
+                                        }
+
+                                        if ShredderButton::new(
+                                            icons::CIRCLE_DASHED,
+                                            "Boundary Edges",
+                                        )
+                                        .accent(ShredderAccent::Blue)
+                                        .active(display.show_boundary_edges)
+                                        .height(btn_h)
+                                        .expand_mode(ExpandMode::FromCenter)
+                                        .tooltip("Toggle Boundary Edges")
+                                        .show(ui)
+                                        .clicked()
+                                        {
+                                            display.show_boundary_edges =
+                                                !display.show_boundary_edges;
+                                        }
+
+                                        let vert_resp = ShredderButton::new(
+                                            icons::DOTS_NINE,
+                                            "Vertices",
+                                        )
+                                        .accent(ShredderAccent::Blue)
+                                        .active(display.show_vertices)
+                                        .height(btn_h)
+                                        .expand_mode(ExpandMode::FromCenter)
+                                        .tooltip("Toggle Vertices")
+                                        .show(ui);
+                                        min_right_x = min_right_x.min(vert_resp.rect.left());
+                                        if vert_resp.clicked() {
+                                            display.show_vertices = !display.show_vertices;
+                                        }
+                                    },
+                                );
+                            },
+                        );
                     });
                 },
             );
@@ -646,13 +698,19 @@ mod tests {
         };
 
         let idle_rects = run_frame(0.0, None, &mut cam, &mut display, &mut mode, &mut gate);
-        let front_hover_pt = Pos2::new(
-            idle_rects[1].left() + 4.0 * (35.7 + 55.7) + 35.7 * 0.5,
-            66.0 + 85.5 * 0.5,
+        assert!(
+            idle_rects[1].width() < 600.0,
+            "5x2 two-row layout should stay compact on the right: width={}",
+            idle_rects[1].width()
+        );
+        // Top row "Side" button sits at column 2 from the left of the 4-col grid
+        let side_hover_pt = Pos2::new(
+            idle_rects[1].left() + 2.0 * (35.7 + 55.7) + 35.7 * 0.5,
+            66.0 + 35.7 * 0.5,
         );
         let hover_rects = run_frame(
             0.25,
-            Some(front_hover_pt),
+            Some(side_hover_pt),
             &mut cam,
             &mut display,
             &mut mode,
