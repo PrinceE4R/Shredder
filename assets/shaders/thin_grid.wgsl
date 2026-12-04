@@ -67,14 +67,14 @@ fn fragment(@location(0) world_position: vec4<f32>) -> @location(0) vec4<f32> {
     if x_axis > 0.01 {
         let a = x_axis * axis_base_a * axis_fade;
         if a > alpha {
-            color = mix(vec3<f32>(0.80, 0.16, 0.18), vec3<f32>(0.82, 0.12, 0.14), light_mode);
+            color = mix(vec3<f32>(0.80, 0.16, 0.18), vec3<f32>(0.76, 0.18, 0.20), light_mode);
             alpha = a;
         }
     }
     if y_axis > 0.01 {
         let a = y_axis * axis_base_a * axis_fade;
         if a > alpha {
-            color = mix(vec3<f32>(0.12, 0.68, 0.34), vec3<f32>(0.08, 0.54, 0.24), light_mode);
+            color = mix(vec3<f32>(0.12, 0.68, 0.34), vec3<f32>(0.12, 0.50, 0.27), light_mode);
             alpha = a;
         }
     }

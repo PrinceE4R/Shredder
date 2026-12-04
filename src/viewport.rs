@@ -1046,7 +1046,7 @@ fn sync_infinite_grid_and_theme(
     let focus_y = cam_state.pivot.y;
     let next_grid_params = Vec4::new(focus_x, focus_y, fade_radius, view_scale);
     let next_color_params = if theme.light_mode {
-        Vec4::new(1.0, 0.075, 0.16, 0.78)
+        Vec4::new(1.0, 0.055, 0.118, 0.65)
     } else {
         Vec4::new(0.0, 0.048, 0.11, 0.65)
     };
@@ -1054,7 +1054,7 @@ fn sync_infinite_grid_and_theme(
         let g = lerp_color(pal.text_subtle, pal.text_muted, 0.5);
         Vec4::new(g.r() as f32 / 255.0, g.g() as f32 / 255.0, g.b() as f32 / 255.0, 1.0)
     } else if theme.light_mode {
-        Vec4::new(0.16, 0.18, 0.22, 1.0)
+        Vec4::new(0.32, 0.35, 0.40, 1.0)
     } else {
         Vec4::new(0.36, 0.36, 0.38, 1.0)
     };
@@ -1094,8 +1094,8 @@ fn draw_z_axis_gizmo(
 
     let (blue_strong, blue_fade) = if theme.light_mode {
         (
-            Color::srgba(0.10, 0.42, 0.85, 0.78),
-            Color::srgba(0.10, 0.42, 0.85, 0.0),
+            Color::srgba(0.14, 0.44, 0.80, 0.65),
+            Color::srgba(0.14, 0.44, 0.80, 0.0),
         )
     } else {
         (

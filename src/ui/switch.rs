@@ -117,7 +117,7 @@ impl<'a> ShredderSwitch<'a> {
             );
 
             let thumb_color = if self.enabled {
-                pal.text_primary
+                lerp_color(pal.text_primary, pal.accent_fg, t)
             } else {
                 pal.disabled_fg
             };

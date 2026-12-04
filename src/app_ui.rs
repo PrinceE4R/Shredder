@@ -1297,8 +1297,13 @@ fn render_scene_objects_directory_items(
                             } else {
                                 icons::LOCK
                             };
+                            let lock_amber = if pal.text_primary.r() < 128 {
+                                Color32::from_rgb(198, 115, 20)
+                            } else {
+                                Color32::from_rgb(235, 160, 72)
+                            };
                             let sel_tint = if !obj.selectable {
-                                lerp_color(pal.text_muted, Color32::from_rgb(235, 160, 72), 0.72)
+                                lerp_color(pal.text_muted, lock_amber, 0.72)
                             } else if sel_resp.hovered() {
                                 pal.accent_primary
                             } else {

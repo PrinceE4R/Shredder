@@ -208,7 +208,7 @@ impl<'a> ShredderSlider<'a> {
                 drawn_thumb_size,
             );
             let thumb_color = if self.enabled {
-                pal.text_primary
+                pal.accent_fg
             } else {
                 pal.disabled_fg
             };

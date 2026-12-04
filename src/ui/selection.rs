@@ -114,10 +114,11 @@ impl<'a> ShredderCheckbox<'a> {
             }
 
             if t > 0.05 {
+                let icon_base = if self.enabled { pal.accent_fg } else { fg };
                 let icon_col = Color32::from_rgba_unmultiplied(
-                    fg.r(),
-                    fg.g(),
-                    fg.b(),
+                    icon_base.r(),
+                    icon_base.g(),
+                    icon_base.b(),
                     (t * 255.0) as u8,
                 );
                 let ic = painter.layout_no_wrap(
@@ -288,12 +289,17 @@ impl<'a> ShredderRadioGroup<'a> {
                     Stroke::new(metrics::BORDER_WIDTH, stroke_col),
                 );
             }
+            let pill_fg = if self.enabled {
+                lerp_color(fg, pal.accent_fg, sel_t)
+            } else {
+                fg
+            };
             if sel_t > 0.02 {
                 let dot_r = ring_r * lerp_f32(0.2, 0.92, sel_t);
                 let dot_col = Color32::from_rgba_unmultiplied(
-                    fg.r(),
-                    fg.g(),
-                    fg.b(),
+                    pill_fg.r(),
+                    pill_fg.g(),
+                    pill_fg.b(),
                     (sel_t * 255.0) as u8,
                 );
                 painter.circle_filled(circle_center, dot_r, dot_col);
@@ -303,7 +309,7 @@ impl<'a> ShredderRadioGroup<'a> {
                 circle_center.x + ring_r + gap,
                 rect.center().y - label_galley.size().y * 0.5,
             );
-            painter.galley(text_pos, label_galley, fg);
+            painter.galley(text_pos, label_galley, pill_fg);
         }
 
         response
@@ -526,14 +532,19 @@ impl<'a> ShredderSelectionBox<'a> {
                         );
                     }
 
+                    let item_fg = if is_active {
+                        pal.accent_fg
+                    } else {
+                        pal.text_primary
+                    };
                     let g = ui
                         .painter()
-                        .layout_no_wrap(item.clone(), text_font(13.5), pal.text_primary);
+                        .layout_no_wrap(item.clone(), text_font(13.5), item_fg);
                     let text_pos = Pos2::new(
                         row_rect.left() + 10.0,
                         row_rect.center().y - g.size().y * 0.5,
                     );
-                    ui.painter().galley(text_pos, g, pal.text_primary);
+                    ui.painter().galley(text_pos, g, item_fg);
 
                     if self.removable {
                         let rm_rect = Rect::from_center_size(
@@ -548,6 +559,8 @@ impl<'a> ShredderSelectionBox<'a> {
                         if is_active || row_resp.hovered() || rm_resp.hovered() {
                             let rm_col = if rm_resp.hovered() {
                                 pal.accent_red
+                            } else if is_active {
+                                pal.accent_fg
                             } else {
                                 pal.text_muted
                             };

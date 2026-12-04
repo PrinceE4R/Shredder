@@ -113,7 +113,7 @@ impl<'a> ShredderDropdown<'a> {
             painter.rect_filled(rect, rounding, bg);
 
             let fg = if self.enabled {
-                pal.text_primary
+                lerp_color(pal.text_primary, pal.accent_fg, hover_t)
             } else {
                 pal.disabled_fg
             };
@@ -190,16 +190,17 @@ impl<'a> ShredderDropdown<'a> {
                             row_bg,
                         );
 
+                        let item_fg = lerp_color(pal.text_primary, pal.accent_fg, row_t);
                         let label_galley = ui.painter().layout_no_wrap(
                             (*option).to_owned(),
                             text_font(font_sz),
-                            pal.text_primary,
+                            item_fg,
                         );
                         let pos = Pos2::new(
                             item_rect.left() + 12.0,
                             item_rect.center().y - label_galley.size().y * 0.5,
                         );
-                        ui.painter().galley(pos, label_galley, pal.text_primary);
+                        ui.painter().galley(pos, label_galley, item_fg);
 
                         if item_resp.clicked() {
                             if *self.selected != idx {

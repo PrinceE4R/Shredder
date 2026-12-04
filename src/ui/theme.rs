@@ -112,30 +112,31 @@ impl ShredderPalette {
         }
     }
 
-    /// Clean cool studio CAD light UI palette preserving Shredder borderless & frosted geometry.
+    /// Calm studio-slate light UI palette inspired by low-glare architectural mist tones,
+    /// preserving Shredder's borderless frosted geometry and multi-color accents.
     pub const fn light_default() -> Self {
         Self {
-            canvas_bg: Color32::from_rgb(0xE8, 0xEC, 0xF0),
-            card_top: Color32::from_rgb(0xFB, 0xFC, 0xFD),
-            card_bottom: Color32::from_rgb(0xEE, 0xF1, 0xF5),
-            surface: Color32::from_rgb(0xDF, 0xE3, 0xE8),
-            surface_hover: Color32::from_rgb(0xCF, 0xD5, 0xDC),
-            surface_pressed: Color32::from_rgb(0xC2, 0xC9, 0xD2),
-            surface_disabled: Color32::from_rgb(0xE7, 0xEA, 0xEE),
-            text_primary: Color32::from_rgb(0x16, 0x18, 0x1C),
-            text_muted: Color32::from_rgb(0x5B, 0x62, 0x6D),
-            text_subtle: Color32::from_rgb(0x84, 0x8B, 0x96),
-            disabled_fg: Color32::from_rgb(0x9A, 0xA1, 0xAB),
+            canvas_bg: Color32::from_rgb(0xB2, 0xB8, 0xC0),
+            card_top: Color32::from_rgb(0xC6, 0xCC, 0xD3),
+            card_bottom: Color32::from_rgb(0xBB, 0xC1, 0xC9),
+            surface: Color32::from_rgb(0xD3, 0xD8, 0xDF),
+            surface_hover: Color32::from_rgb(0xDE, 0xE2, 0xE8),
+            surface_pressed: Color32::from_rgb(0xC4, 0xCA, 0xD2),
+            surface_disabled: Color32::from_rgb(0xC3, 0xC9, 0xD1),
+            text_primary: Color32::from_rgb(0x14, 0x18, 0x1E),
+            text_muted: Color32::from_rgb(0x3E, 0x45, 0x50),
+            text_subtle: Color32::from_rgb(0x55, 0x5D, 0x69),
+            disabled_fg: Color32::from_rgb(0x76, 0x7E, 0x8A),
             accent_primary: palette::ACCENT_BLUE,
             accent_primary_hover: palette::ACCENT_BLUE_HOVER,
             accent_secondary: palette::ACCENT_MAGENTA,
             accent_green: palette::ACCENT_GREEN,
             accent_red: palette::ACCENT_RED,
-            accent_white: Color32::from_rgb(0x1C, 0x20, 0x26),
-            fg_on_white: Color32::WHITE,
+            accent_white: Color32::from_rgb(0x16, 0x1B, 0x22),
+            fg_on_white: Color32::from_rgb(0xE4, 0xE8, 0xEE),
             accent_fg: Color32::WHITE,
-            modal_backdrop: Color32::from_rgba_premultiplied(230, 234, 240, 185),
-            divider: Color32::from_rgb(0xCF, 0xD5, 0xDC),
+            modal_backdrop: Color32::from_rgba_premultiplied(10, 13, 16, 108),
+            divider: Color32::from_rgb(0x9E, 0xA6, 0xB0),
         }
     }
 
@@ -201,27 +202,33 @@ impl ShredderPalette {
         }
     }
 
-    /// Generates a light tonal accented palette from `primary`, replacing light grey neutrals
-    /// with crisp tinted shades and deriving accented secondary & tertiary tokens.
+    /// Generates a low-glare studio-mist light tonal accented palette from `primary`,
+    /// replacing neutral slates with calm tinted tones while preserving primary/secondary contrast.
     pub fn from_primary_light(primary: Color32) -> Self {
         let (h, s, l) = rgb_to_hsl(primary);
-        let sat_dark = (s * 0.72).clamp(0.42, 0.85);
-        let sat_mid = (s * 0.82).clamp(0.50, 0.92);
-        let sat_vivid = s.max(0.75);
+        let has_hue = s > 0.02;
+        let sat_dark = if has_hue { (s * 0.72).clamp(0.42, 0.85) } else { 0.0 };
+        let sat_mid = if has_hue { (s * 0.82).clamp(0.50, 0.92) } else { 0.0 };
+        let sat_vivid = if has_hue { s.max(0.75) } else { 0.0 };
         let primary_l = l.clamp(0.32, 0.48);
 
-        let canvas_bg = hsl_to_rgb(h, sat_dark * 0.42, 0.915);
-        let card_top = hsl_to_rgb(h, sat_dark * 0.35, 0.975);
-        let card_bottom = hsl_to_rgb(h, sat_dark * 0.38, 0.935);
-        let surface = hsl_to_rgb(h, sat_mid * 0.45, 0.865);
-        let surface_hover = hsl_to_rgb(h, sat_mid * 0.52, 0.805);
-        let surface_pressed = hsl_to_rgb(h, sat_mid * 0.52, 0.755);
-        let surface_disabled = hsl_to_rgb(h, sat_dark * 0.25, 0.90);
+        let sat_bg = if has_hue { (sat_dark * 0.34).clamp(0.08, 0.34) } else { 0.0 };
+        let sat_card = if has_hue { (sat_dark * 0.30).clamp(0.08, 0.30) } else { 0.0 };
+        let sat_surf = if has_hue { (sat_mid * 0.32).clamp(0.10, 0.34) } else { 0.0 };
 
-        let text_primary = hsl_to_rgb(h, (s * 0.85).clamp(0.45, 0.92), 0.115);
-        let text_muted = hsl_to_rgb(h, sat_mid * 0.55, 0.38);
-        let text_subtle = hsl_to_rgb(h, sat_mid * 0.45, 0.53);
-        let disabled_fg = hsl_to_rgb(h, sat_dark * 0.35, 0.62);
+        let canvas_bg = hsl_to_rgb(h, sat_bg, 0.725);
+        let card_top = hsl_to_rgb(h, sat_card, 0.795);
+        let card_bottom = hsl_to_rgb(h, sat_card, 0.760);
+        let surface = hsl_to_rgb(h, sat_surf, 0.840);
+        let surface_hover = hsl_to_rgb(h, (sat_surf * 1.08).min(0.38), 0.880);
+        let surface_pressed = hsl_to_rgb(h, (sat_surf * 1.12).min(0.40), 0.780);
+        let surface_disabled = hsl_to_rgb(h, sat_bg * 0.65, 0.775);
+
+        let text_primary = hsl_to_rgb(h, if has_hue { (s * 0.72).clamp(0.28, 0.82) } else { 0.0 }, 0.11);
+        let text_muted = hsl_to_rgb(h, if has_hue { (sat_mid * 0.45).clamp(0.14, 0.44) } else { 0.0 }, 0.29);
+        let text_subtle = hsl_to_rgb(h, if has_hue { (sat_mid * 0.38).clamp(0.12, 0.36) } else { 0.0 }, 0.39);
+        let disabled_fg = hsl_to_rgb(h, sat_dark * 0.28, 0.48);
+        let divider = hsl_to_rgb(h, if has_hue { (sat_mid * 0.34).clamp(0.10, 0.34) } else { 0.0 }, 0.655);
 
         let accent_primary = hsl_to_rgb(h, sat_vivid, primary_l);
         let accent_primary_hover = hsl_to_rgb(h, sat_vivid, (primary_l + 0.08).min(0.58));
@@ -250,15 +257,15 @@ impl ShredderPalette {
             accent_green: palette::ACCENT_GREEN,
             accent_red: palette::ACCENT_RED,
             accent_white: text_primary,
-            fg_on_white: canvas_bg,
+            fg_on_white: surface,
             accent_fg,
             modal_backdrop: Color32::from_rgba_unmultiplied(
-                canvas_bg.r(),
-                canvas_bg.g(),
-                canvas_bg.b(),
-                185,
+                text_primary.r(),
+                text_primary.g(),
+                text_primary.b(),
+                108,
             ),
-            divider: surface_hover,
+            divider,
         }
     }
 
@@ -905,7 +912,8 @@ mod tests {
     #[test]
     fn light_palette_keeps_white_fg_on_accent_buttons() {
         let light = ShredderPalette::light_default();
-        assert!(light.canvas_bg.r() > 200);
+        assert!(light.canvas_bg.r() >= 165 && light.canvas_bg.r() <= 215);
+        assert!(light.card_top.r() <= 220);
         assert!(light.text_primary.r() < 40);
         assert_eq!(ShredderAccent::Blue.foreground_in(&light), Color32::WHITE);
         assert_eq!(ShredderAccent::Red.foreground_in(&light), Color32::WHITE);
@@ -952,5 +960,26 @@ mod tests {
         assert!(accented_pal.accent_secondary.g() > accented_pal.accent_secondary.r());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn light_studio_palette_maintains_low_glare_hierarchy_and_valid_backdrop() {
+        let light = ShredderPalette::light_default();
+        assert!(relative_luminance(light.canvas_bg) < relative_luminance(light.card_bottom));
+        assert!(relative_luminance(light.card_bottom) < relative_luminance(light.card_top));
+        assert!(relative_luminance(light.card_top) < relative_luminance(light.surface));
+        assert!(light.card_top.r() <= 210 && light.surface.b() <= 226);
+        assert!(light.modal_backdrop.a() < 150);
+        assert_ne!(light.accent_primary, light.accent_secondary);
+        assert_ne!(light.accent_green, light.accent_red);
+
+        let accented_blue = ShredderPalette::from_primary_light(palette::ACCENT_BLUE);
+        assert!(relative_luminance(accented_blue.canvas_bg) < relative_luminance(accented_blue.surface));
+        assert!(accented_blue.card_top.r() <= 220);
+        assert_ne!(accented_blue.divider, accented_blue.surface);
+
+        let neutral_grey = ShredderPalette::from_primary_light(Color32::from_rgb(128, 128, 128));
+        assert_eq!(neutral_grey.canvas_bg.r(), neutral_grey.canvas_bg.g());
+        assert_eq!(neutral_grey.canvas_bg.g(), neutral_grey.canvas_bg.b());
     }
 }

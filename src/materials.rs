@@ -494,7 +494,7 @@ pub fn render_material_picker_list(
                 paint_material_sphere_preview(ui, sphere_center, 12.0, kind, previews);
 
                 let text_col = if is_selected {
-                    Color32::WHITE
+                    pal.accent_fg
                 } else {
                     pal.text_primary
                 };

@@ -616,7 +616,7 @@ fn draw_interactive_3d_cube(
         }
     }
 
-    // Milled seam grooves use card_bottom (#101010 in dark / #EEF1F5 in light) to preserve
+    // Milled seam grooves use card_bottom (#101010 in dark / #BBC1C9 in light) to preserve
     // Shredder's borderless plate separation without harsh black wireframes.
     let seam_stroke = Stroke::new(1.35, pal.card_bottom);
     let base_id = ui.make_persistent_id("vc_cube_facets");

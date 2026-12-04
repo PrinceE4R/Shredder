@@ -48,8 +48,27 @@ SHREDDER UI DESIGN SPECIFICATION & COMPONENT RULES
                         (used on Cancel buttons so Cancel stays distinct from
                         red Delete actions)
 
-4. ACCENT-THEMED VARIANT (ShredderPalette::from_primary)
+4. STUDIO LIGHT THEME & ACCENT-THEMED VARIANTS
 --------------------------------------------------------------------------------
+A. Standard Studio Light Theme (ShredderPalette::light_default):
+   Low-glare cool architectural studio-slate mist (avoiding stark paper whites
+   to eliminate eye fatigue while keeping crisp Shredder frosted hierarchy and
+   full multi-color semantic accents):
+- Canvas Background   : #B2B8C0 (cool matte studio mist)
+- Card / Dialog Grad  : #C6CCD3 (top) -> #BBC1C9 (bottom) vertical gradient
+- Control Surface     : #D3D8DF (idle buttons, switches off, fields, menus)
+- Surface Hover       : #DEE2E8
+- Surface Pressed     : #C4CAD2
+- Disabled Surface    : #C3C9D1
+- Disabled Foreground : #767E8A
+- Primary Foreground  : #14181E (deep graphite ink for text, active labels/icons)
+- Muted Text          : #3E4550
+- Subtle Text         : #555D69
+- Divider             : #9EA6B0 (2 px linear divider)
+- Dark Hover Pill     : #161B22 background with #E4E8EE foreground (accent_white)
+- Modal Backdrop      : rgba(24, 30, 38, 108/255) cool translucent veil
+
+B. Dark Accented Variant (ShredderPalette::from_primary):
 Replaces black, grey, and pure white neutrals with tonal shades and tints of a
 chosen Primary Accent color (HSL-derived from the primary hue H):
 - Canvas Background   : hsl(H, sat_dark,  5.5%)   [replaces #000000]
@@ -61,6 +80,17 @@ chosen Primary Accent color (HSL-derived from the primary hue H):
 - Muted / Subtle Text : hsl(H, sat_mid*0.72, 62%) / hsl(H, sat_mid*0.62, 47%)
 - Highlight Secondary : hsl(H, sat_vivid, L+13%)  [replaces #B00095 focus/selection]
 - White Hover Button  : Bright foreground tint bg with deep canvas_bg fg
+
+C. Light Accented Variant (ShredderPalette::from_primary_light):
+Tinted studio-mist counterpart preserving low-glare luminance and derived
+secondary highlights:
+- Canvas Background   : hsl(H, sat_bg,   72.5%)
+- Card Top -> Bottom  : hsl(H, sat_card, 79.5% -> 76.0%)
+- Control Surface     : hsl(H, sat_surf, 84.0%)
+- Surface Hover       : hsl(H, sat_surf*1.08, 88.0%)
+- Primary Foreground  : hsl(H, sat_ink,  11.0%)
+- Muted / Subtle Text : hsl(H, sat_mid*0.45, 29%) / hsl(H, sat_mid*0.38, 39%)
+- Divider             : hsl(H, sat_mid*0.34, 65.5%)
 
 5. EXACT PIXEL SIZES, RATIOS & COMPONENT BEHAVIOR
 --------------------------------------------------------------------------------
