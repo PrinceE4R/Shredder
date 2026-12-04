@@ -7,6 +7,10 @@ use bevy_egui::egui::{
 };
 use egui_phosphor::fill as icons;
 
+use crate::materials::{
+    CadMaterialKind, MaterialPreviewTextures, paint_material_sphere_preview,
+    render_material_picker_list,
+};
 use crate::ui::{
     ExpandMode, IsoFaceIcon, ShredderAccent, ShredderButton, ShredderDropdown, active_palette,
     lerp_color, metrics, text_font,
@@ -164,7 +168,8 @@ fn build_chamfer_facets() -> Vec<ViewCubeFacet> {
 ///   - Bottom row: `Vertices`, `Boundary Edges`, `Wireframe Edges`, `Show Surfaces`, `Clockwise`
 /// All morph buttons use `ExpandMode::FromCenter` and the top bar's button size/spacing so
 /// icons unfold in place without moving neighbors.
-/// Returns `[mode_dropdown_rect, right_controls_rect]` for viewport pointer gating.
+/// Returns `[mode_and_material_rect, right_controls_rect]` for viewport pointer gating.
+#[allow(clippy::too_many_arguments)]
 pub fn render_viewport_toolbar(
     ctx: &egui::Context,
     top_left: Pos2,
@@ -175,6 +180,9 @@ pub fn render_viewport_toolbar(
     btn_h: f32,
     btn_spacing: f32,
     workspace_mode: &mut usize,
+    global_material: &mut CadMaterialKind,
+    mat_previews: Option<&MaterialPreviewTextures>,
+    mat_search: &mut String,
     cam_state: &mut ViewportCameraState,
     display: &mut ViewportDisplayState,
     gate: &mut ViewportInputGate,
@@ -186,26 +194,38 @@ pub fn render_viewport_toolbar(
     let band_h = actual_cube_d.max(two_rows_h);
 
     let mode_w = (full_width * 0.14).clamp(128.0, 156.0);
+    let mat_btn_d = metrics::DROPDOWN_HEIGHT;
+    let mat_gap = 10.0;
     let center_gap = 20.0;
-    let avail_right = (full_width - left_pad - mode_w - center_gap - right_pad).max(160.0);
+    let avail_right =
+        (full_width - left_pad - mode_w - mat_gap - mat_btn_d - center_gap - right_pad).max(160.0);
     let eff_spacing = ((avail_right - 5.0 * btn_h - actual_cube_d) / 5.0).clamp(8.0, btn_spacing);
     let grid_w = 5.0 * btn_h + 4.0 * eff_spacing;
     let active_preset = cam_state.nearest_preset();
 
     let bar_rect = Rect::from_min_size(top_left, vec2(full_width, band_h));
-    let mut mode_rect = Rect::NOTHING;
+    let mut left_controls_rect = Rect::NOTHING;
     let mut min_right_x = bar_rect.right() - right_pad;
     let mut max_right_x = bar_rect.right() - right_pad;
+    let pal = active_palette(ctx);
+    let mat_popup_id = egui::Id::new("viewport_global_material_popup");
 
-    egui::Area::new("shredder_viewport_toolbar".into())
+    let left_cluster_w = mode_w + mat_gap + mat_btn_d;
+    let left_cluster_h = metrics::DROPDOWN_HEIGHT;
+    let left_origin = pos2(
+        bar_rect.left() + left_pad,
+        bar_rect.center().y - left_cluster_h * 0.5,
+    );
+
+    egui::Area::new("shredder_viewport_toolbar_left".into())
         .order(egui::Order::Middle)
-        .fixed_pos(bar_rect.min)
+        .fixed_pos(left_origin)
+        .default_size(vec2(left_cluster_w, left_cluster_h))
         .show(ctx, |ui| {
             ui.allocate_ui_with_layout(
-                bar_rect.size(),
+                vec2(left_cluster_w, left_cluster_h),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.add_space(left_pad);
                     let mode_resp = ShredderDropdown::new(
                         "viewport_workspace_mode",
                         workspace_mode,
@@ -214,25 +234,112 @@ pub fn render_viewport_toolbar(
                     .width(mode_w)
                     .height(metrics::DROPDOWN_HEIGHT)
                     .show(ui);
-                    mode_rect = mode_resp.rect;
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(right_pad);
-                        ui.spacing_mut().item_spacing.x = eff_spacing;
+                    ui.add_space(mat_gap);
 
-                        // Far right: Interactive 3D Cube spanning the 2-row band height
-                        let (cube_rect, cube_resp) = ui.allocate_exact_size(
-                            vec2(actual_cube_d, actual_cube_d),
-                            Sense::click_and_drag(),
+                    let mat_is_open = egui::Popup::is_id_open(ui.ctx(), mat_popup_id);
+                    let (mat_rect, mat_resp) =
+                        ui.allocate_exact_size(vec2(mat_btn_d, mat_btn_d), Sense::click());
+                    if mat_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let mat_hover_t = ui.ctx().animate_bool_with_time(
+                        mat_popup_id.with("hover_ring"),
+                        mat_resp.hovered() || mat_is_open,
+                        0.16,
+                    );
+                    let circle_bg = lerp_color(pal.surface, pal.surface_hover, mat_hover_t);
+                    ui.painter()
+                        .circle_filled(mat_rect.center(), mat_btn_d * 0.5, circle_bg);
+                    if mat_hover_t > 0.01 {
+                        ui.painter().circle_stroke(
+                            mat_rect.center(),
+                            mat_btn_d * 0.5 - 1.0,
+                            Stroke::new(2.0, pal.accent_primary.gamma_multiply(mat_hover_t)),
                         );
-                        max_right_x = cube_rect.right();
-                        draw_interactive_3d_cube(ui, cube_rect, &cube_resp, cam_state, gate);
+                    }
+                    paint_material_sphere_preview(
+                        ui,
+                        mat_rect.center(),
+                        mat_btn_d * 0.38,
+                        *global_material,
+                        mat_previews,
+                    );
 
-                        // Left-of-cube 5x2 grid so Clockwise sits directly below Anticlockwise
-                        ui.allocate_ui_with_layout(
-                            vec2(grid_w, two_rows_h),
-                            Layout::top_down(Align::Max),
-                            |ui| {
+                    let mat_resp = mat_resp
+                        .on_hover_text(format!("Global Material: {}", global_material.name()));
+
+                    let mat_menu_frame = egui::Frame::NONE
+                        .fill(pal.surface)
+                        .corner_radius(egui::CornerRadius::from(metrics::MENU_RADIUS))
+                        .inner_margin(egui::Margin::same(8))
+                        .stroke(Stroke::NONE);
+
+                    let mat_popup_w = 258.0;
+                    if let Some(pop_resp) = egui::Popup::menu(&mat_resp)
+                        .id(mat_popup_id)
+                        .align(egui::RectAlign::BOTTOM_START)
+                        .gap(8.0)
+                        .width(mat_popup_w)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .frame(mat_menu_frame)
+                        .show(|ui| {
+                            ui.label(
+                                egui::RichText::new("GLOBAL MATERIAL")
+                                    .font(text_font(11.0))
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(4.0);
+                            if render_material_picker_list(
+                                ui,
+                                global_material,
+                                mat_previews,
+                                mat_search,
+                                "global_mat_picker",
+                                mat_popup_w - 16.0,
+                                332.0,
+                            ) {
+                                ui.close();
+                            }
+                        })
+                    {
+                        if pop_resp.response.hovered() || ui.ctx().is_pointer_over_egui() {
+                            gate.pointer_over_ui = true;
+                        }
+                    }
+
+                    left_controls_rect = mode_resp.rect.union(mat_rect);
+                },
+            );
+        });
+
+    let right_cluster_w = grid_w + eff_spacing + actual_cube_d;
+    let right_origin_x = (bar_rect.right() - right_pad - right_cluster_w)
+        .max(left_origin.x + left_cluster_w + center_gap);
+    egui::Area::new("shredder_viewport_toolbar_right".into())
+        .order(egui::Order::Middle)
+        .fixed_pos(pos2(right_origin_x, bar_rect.top()))
+        .default_size(vec2(right_cluster_w, band_h))
+        .show(ctx, |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(right_cluster_w, band_h),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = eff_spacing;
+
+                    // Far right: Interactive 3D Cube spanning the 2-row band height
+                    let (cube_rect, cube_resp) = ui.allocate_exact_size(
+                        vec2(actual_cube_d, actual_cube_d),
+                        Sense::click_and_drag(),
+                    );
+                    max_right_x = cube_rect.right();
+                    draw_interactive_3d_cube(ui, cube_rect, &cube_resp, cam_state, gate);
+
+                    // Left-of-cube 5x2 grid so Clockwise sits directly below Anticlockwise
+                    ui.allocate_ui_with_layout(
+                        vec2(grid_w, two_rows_h),
+                        Layout::top_down(Align::Max),
+                        |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
 
                                 // Top row (left -> right): Front | Top | Side | Flip | Anticlockwise
@@ -391,16 +498,14 @@ pub fn render_viewport_toolbar(
                                         }
                                     },
                                 );
-                            },
-                        );
-                    });
-                },
-            );
+                    },
+                );
+            });
         });
 
     let right_rect =
         Rect::from_min_max(pos2(min_right_x, bar_rect.top()), pos2(max_right_x, bar_rect.bottom()));
-    [mode_rect, right_rect]
+    [left_controls_rect, right_rect]
 }
 
 fn draw_interactive_3d_cube(
@@ -618,6 +723,8 @@ mod tests {
         let ctx = egui::Context::default();
         setup_shredder_ui(&ctx);
         let mut mode = 0usize;
+        let mut mat_kind = CadMaterialKind::Default;
+        let mut mat_search = String::new();
         let mut cam = ViewportCameraState::default();
         let mut display = ViewportDisplayState::default();
         let mut gate = ViewportInputGate::default();
@@ -643,6 +750,9 @@ mod tests {
                     btn_h,
                     btn_spacing,
                     &mut mode,
+                    &mut mat_kind,
+                    None,
+                    &mut mat_search,
                     &mut cam,
                     &mut display,
                     &mut gate,
@@ -661,11 +771,20 @@ mod tests {
         let ctx = egui::Context::default();
         setup_shredder_ui(&ctx);
         let mut mode = 0usize;
+        let mut mat_kind = CadMaterialKind::Default;
+        let mut mat_search = String::new();
         let mut cam = ViewportCameraState::default();
         let mut display = ViewportDisplayState::default();
         let mut gate = ViewportInputGate::default();
 
-        let run_frame = |t: f64, ptr: Option<Pos2>, cam: &mut ViewportCameraState, display: &mut ViewportDisplayState, mode: &mut usize, gate: &mut ViewportInputGate| {
+        let run_frame = |t: f64,
+                         ptr: Option<Pos2>,
+                         cam: &mut ViewportCameraState,
+                         display: &mut ViewportDisplayState,
+                         mode: &mut usize,
+                         mat_kind: &mut CadMaterialKind,
+                         mat_search: &mut String,
+                         gate: &mut ViewportInputGate| {
             let mut rects = [Rect::NOTHING; 2];
             let mut out = ctx.run_ui(
                 egui::RawInput {
@@ -687,6 +806,9 @@ mod tests {
                         35.7,
                         55.7,
                         mode,
+                        mat_kind,
+                        None,
+                        mat_search,
                         cam,
                         display,
                         gate,
@@ -697,7 +819,16 @@ mod tests {
             rects
         };
 
-        let idle_rects = run_frame(0.0, None, &mut cam, &mut display, &mut mode, &mut gate);
+        let idle_rects = run_frame(
+            0.0,
+            None,
+            &mut cam,
+            &mut display,
+            &mut mode,
+            &mut mat_kind,
+            &mut mat_search,
+            &mut gate,
+        );
         assert!(
             idle_rects[1].width() < 600.0,
             "5x2 two-row layout should stay compact on the right: width={}",
@@ -714,6 +845,8 @@ mod tests {
             &mut cam,
             &mut display,
             &mut mode,
+            &mut mat_kind,
+            &mut mat_search,
             &mut gate,
         );
         assert!((idle_rects[0].left() - hover_rects[0].left()).abs() < 0.1);
@@ -728,6 +861,8 @@ mod tests {
         let ctx = egui::Context::default();
         setup_shredder_ui(&ctx);
         let mut mode = 0usize;
+        let mut mat_kind = CadMaterialKind::Default;
+        let mut mat_search = String::new();
         let mut cam = ViewportCameraState::default();
         let mut display = ViewportDisplayState::default();
         let mut gate = ViewportInputGate::default();
@@ -751,6 +886,9 @@ mod tests {
                     35.7,
                     55.7,
                     &mut mode,
+                    &mut mat_kind,
+                    None,
+                    &mut mat_search,
                     &mut cam,
                     &mut display,
                     &mut gate,
@@ -802,5 +940,84 @@ mod tests {
                 assert!(fwd.dot(-f.view_dir.normalize()) > 0.999);
             }
         }
+    }
+
+    #[test]
+    fn viewport_toolbar_leaves_center_gap_free_for_3d_navigation() {
+        let ctx = egui::Context::default();
+        setup_shredder_ui(&ctx);
+        let mut mode = 0usize;
+        let mut mat_kind = CadMaterialKind::Default;
+        let mut mat_search = String::new();
+        let mut cam = ViewportCameraState::default();
+        let mut display = ViewportDisplayState::default();
+        let mut gate = ViewportInputGate::default();
+
+        // Warm up frame so egui records area bounds
+        let mut left_r = Rect::NOTHING;
+        let mut right_r = Rect::NOTHING;
+        let mut out0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let [l, r] = render_viewport_toolbar(
+                    ui.ctx(),
+                    Pos2::new(0.0, 66.0),
+                    1440.0,
+                    18.0,
+                    16.0,
+                    85.0,
+                    35.0,
+                    55.0,
+                    &mut mode,
+                    &mut mat_kind,
+                    None,
+                    &mut mat_search,
+                    &mut cam,
+                    &mut display,
+                    &mut gate,
+                );
+                left_r = l;
+                right_r = r;
+            },
+        );
+        out0.textures_delta.clear();
+
+        let gap_center = pos2((left_r.right() + right_r.left()) * 0.5, right_r.center().y);
+        let mut gap_over_ui = true;
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+                events: vec![egui::Event::PointerMoved(gap_center)],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = render_viewport_toolbar(
+                    ui.ctx(),
+                    Pos2::new(0.0, 66.0),
+                    1440.0,
+                    18.0,
+                    16.0,
+                    85.0,
+                    35.0,
+                    55.0,
+                    &mut mode,
+                    &mut mat_kind,
+                    None,
+                    &mut mat_search,
+                    &mut cam,
+                    &mut display,
+                    &mut gate,
+                );
+                gap_over_ui = ui.ctx().is_pointer_over_egui();
+            },
+        );
+        out1.textures_delta.clear();
+        assert!(
+            !gap_over_ui,
+            "open gap at {gap_center:?} between left {left_r:?} and right {right_r:?} should not trigger pointer_over_egui"
+        );
     }
 }

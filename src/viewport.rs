@@ -15,9 +15,16 @@ use bevy::{
     shader::ShaderRef,
     window::RequestRedraw,
 };
-use bevy_egui::{EguiContexts, EguiStartupSet};
+use bevy_egui::{EguiContexts, EguiStartupSet, egui::Pos2};
 
-use crate::ui::{ShredderPalette, ShredderThemeState, lerp_color};
+use crate::{
+    materials::{self, CadMatUniform, CadSurfaceMaterial},
+    scene_objects::{
+        CadObjectAction, CadObjectActionQueue, CadObjectKind, CadObjectOverlays, CadObjectSequence,
+        CadSceneObject, GlobalMaterialState, LocalViewModes,
+    },
+    ui::{ShredderPalette, ShredderThemeState, lerp_color},
+};
 
 const THIN_GRID_WGSL: &str = include_str!("../assets/shaders/thin_grid.wgsl");
 const THIN_GRID_SHADER_HANDLE: Handle<Shader> =
@@ -35,9 +42,15 @@ impl Plugin for ShredderViewportPlugin {
             Shader::from_wgsl(THIN_GRID_WGSL, "shredder/thin_grid.wgsl"),
         );
 
+        materials::register_cad_surface_shader(app);
+
         app.add_plugins(MaterialPlugin::<ThinGridMaterial>::default())
             .init_resource::<ViewportCameraState>()
             .init_resource::<ViewportDisplayState>()
+            .init_resource::<GlobalMaterialState>()
+            .init_resource::<CadObjectActionQueue>()
+            .init_resource::<CadObjectSequence>()
+            .init_resource::<ViewportObjectPickState>()
             .init_resource::<ViewportInputGate>()
             .init_resource::<ViewportDragSession>()
             .add_systems(
@@ -47,12 +60,14 @@ impl Plugin for ShredderViewportPlugin {
             .add_systems(
                 Update,
                 (
+                    handle_cad_object_actions,
+                    ApplyDeferred,
                     handle_viewport_navigation,
+                    handle_cad_viewport_picking,
                     animate_viewport_camera,
-                    sync_cad_display_visibility,
                     sync_infinite_grid_and_theme,
                     draw_z_axis_gizmo,
-                    draw_cad_display_overlays,
+                    sync_cad_objects_and_overlays,
                 )
                     .chain(),
             );
@@ -181,6 +196,13 @@ impl ViewPreset {
 pub struct ViewportInputGate {
     pub pointer_over_ui: bool,
     pub is_dragging_view_cube: bool,
+    pub context_menu_open: bool,
+}
+
+/// Viewport object picking state produced in 3D picking and consumed by UI Chrome.
+#[derive(Resource, Default)]
+pub struct ViewportObjectPickState {
+    pub right_clicked_entity: Option<(Entity, Pos2)>,
 }
 
 /// CAD viewport visibility toggles for surfaces, wireframe triangulation, boundary/seam edges,
@@ -198,18 +220,37 @@ impl Default for ViewportDisplayState {
         Self {
             show_surfaces: true,
             show_wireframe_edges: false,
-            show_boundary_edges: false,
+            show_boundary_edges: true,
             show_vertices: false,
         }
     }
+}
+
+/// Resolves an object's effective display modes from global viewport toggles and its local override.
+pub fn effective_view_modes(
+    obj: &CadSceneObject,
+    display: &ViewportDisplayState,
+) -> LocalViewModes {
+    obj.view_mode_override.unwrap_or(LocalViewModes {
+        show_surfaces: display.show_surfaces,
+        show_wireframe_edges: display.show_wireframe_edges,
+        show_boundary_edges: display.show_boundary_edges,
+        show_vertices: display.show_vertices,
+    })
 }
 
 /// Marker component for renderable CAD surface entities controlled by [`ViewportDisplayState`].
 #[derive(Component)]
 pub struct CadGeometry;
 
-/// Cached geometric topology (unique spatial vertices, triangle wireframe edges, and
-/// naked/crease boundary edges) used for CAD overlay rendering.
+/// Shared reusable primitive geometry handles for CAD overlays (3D vertex spheres).
+#[derive(Resource, Clone)]
+pub struct CadSharedPrimitives {
+    pub unit_sphere_mesh: Handle<Mesh>,
+}
+
+/// Cached geometric topology (unique spatial vertices, triangle wireframe edges, naked/crease
+/// boundary edges, triangles, bounding sphere, and discrete curvature attributes).
 #[derive(Component, Clone, Debug)]
 pub struct CadTopology {
     /// `(local_position, averaged_outward_normal)` for each unique geometric vertex.
@@ -218,25 +259,43 @@ pub struct CadTopology {
     pub wireframe_edges: Vec<(Vec3, Vec3, Vec3)>,
     /// `(p0, p1, averaged_outward_normal)` for open boundaries or sharp surface-patch seams.
     pub boundary_edges: Vec<(Vec3, Vec3, Vec3)>,
+    /// Indexed triangle list in local space for ray picking.
+    pub triangles: Vec<[Vec3; 3]>,
+    pub bounds_center: Vec3,
+    pub bounds_radius: f32,
+    /// Per-unique-vertex normalized `[gaussian_k, mean_h]` in `[-1.0, 1.0]`.
+    pub vert_curvature: Vec<[f32; 2]>,
+    /// Cached mesh handle-free source copy used when duplicating an object.
+    pub source_mesh: Option<Mesh>,
+}
+
+fn spatial_vertex_key(p: Vec3) -> IVec3 {
+    IVec3::new(
+        (p.x * 10_000.0).round() as i32,
+        (p.y * 10_000.0).round() as i32,
+        (p.z * 10_000.0).round() as i32,
+    )
 }
 
 impl CadTopology {
     pub fn from_mesh(mesh: &Mesh) -> Self {
+        let empty = Self {
+            vertices: Vec::new(),
+            wireframe_edges: Vec::new(),
+            boundary_edges: Vec::new(),
+            triangles: Vec::new(),
+            bounds_center: Vec3::ZERO,
+            bounds_radius: 1.0,
+            vert_curvature: Vec::new(),
+            source_mesh: None,
+        };
         if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
-            return Self {
-                vertices: Vec::new(),
-                wireframe_edges: Vec::new(),
-                boundary_edges: Vec::new(),
-            };
+            return empty;
         }
         let Some(VertexAttributeValues::Float32x3(raw_pos)) =
             mesh.attribute(Mesh::ATTRIBUTE_POSITION)
         else {
-            return Self {
-                vertices: Vec::new(),
-                wireframe_edges: Vec::new(),
-                boundary_edges: Vec::new(),
-            };
+            return empty;
         };
 
         let indices: Vec<usize> = match mesh.indices() {
@@ -250,13 +309,14 @@ impl CadTopology {
         let mut vert_normal_accum: Vec<Vec3> = Vec::new();
         let mut raw_to_unique: Vec<usize> = Vec::with_capacity(raw_pos.len());
 
+        let mut min_b = Vec3::splat(f32::INFINITY);
+        let mut max_b = Vec3::splat(f32::NEG_INFINITY);
+
         for p_arr in raw_pos {
             let p = Vec3::from_array(*p_arr);
-            let key = IVec3::new(
-                (p.x * 10_000.0).round() as i32,
-                (p.y * 10_000.0).round() as i32,
-                (p.z * 10_000.0).round() as i32,
-            );
+            min_b = min_b.min(p);
+            max_b = max_b.max(p);
+            let key = spatial_vertex_key(p);
             let uid = *vert_map.entry(key).or_insert_with(|| {
                 let id = unique_pos.len();
                 unique_pos.push(p);
@@ -266,8 +326,24 @@ impl CadTopology {
             raw_to_unique.push(uid);
         }
 
+        let (bounds_center, bounds_radius) = if unique_pos.is_empty() {
+            (Vec3::ZERO, 1.0)
+        } else {
+            let center = (min_b + max_b) * 0.5;
+            let rad = unique_pos
+                .iter()
+                .map(|&p| (p - center).length())
+                .fold(0.0_f32, f32::max)
+                .max(0.05);
+            (center, rad)
+        };
+
+        let mut angle_sum = vec![0.0_f32; unique_pos.len()];
+        let mut first_face_n = vec![None::<Vec3>; unique_pos.len()];
+        let mut is_non_planar = vec![false; unique_pos.len()];
         let mut edge_normals: HashMap<(usize, usize), Vec<Vec3>> = HashMap::new();
         let mut edge_order: Vec<(usize, usize)> = Vec::new();
+        let mut triangles = Vec::with_capacity(indices.len() / 3);
 
         for tri in indices.chunks_exact(3) {
             let Some(&ua) = raw_to_unique.get(tri[0]) else {
@@ -282,12 +358,32 @@ impl CadTopology {
             if ua == ub || ub == uc || uc == ua {
                 continue;
             }
-            let face_n = (unique_pos[ub] - unique_pos[ua])
-                .cross(unique_pos[uc] - unique_pos[ua])
-                .normalize_or_zero();
+            let pa = unique_pos[ua];
+            let pb = unique_pos[ub];
+            let pc = unique_pos[uc];
+            triangles.push([pa, pb, pc]);
+
+            let face_n = (pb - pa).cross(pc - pa).normalize_or_zero();
+            for u in [ua, ub, uc] {
+                match first_face_n[u] {
+                    None => first_face_n[u] = Some(face_n),
+                    Some(n0) if n0.dot(face_n) < 0.9999 => is_non_planar[u] = true,
+                    Some(_) => {}
+                }
+            }
             vert_normal_accum[ua] += face_n;
             vert_normal_accum[ub] += face_n;
             vert_normal_accum[uc] += face_n;
+
+            let ab = (pb - pa).normalize_or_zero();
+            let ac = (pc - pa).normalize_or_zero();
+            let ba = -ab;
+            let bc = (pc - pb).normalize_or_zero();
+            let ca = -ac;
+            let cb = -bc;
+            angle_sum[ua] += ab.dot(ac).clamp(-1.0, 1.0).acos();
+            angle_sum[ub] += ba.dot(bc).clamp(-1.0, 1.0).acos();
+            angle_sum[uc] += ca.dot(cb).clamp(-1.0, 1.0).acos();
 
             for (e0, e1) in [(ua, ub), (ub, uc), (uc, ua)] {
                 let key = (e0.min(e1), e0.max(e1));
@@ -301,36 +397,123 @@ impl CadTopology {
             }
         }
 
-        let vertices = unique_pos
+        let unit_normals: Vec<Vec3> = vert_normal_accum
             .iter()
-            .zip(vert_normal_accum.iter())
-            .map(|(&p, &n)| (p, n.normalize_or_zero()))
+            .map(|n| n.normalize_or_zero())
             .collect();
+
+        let vertices: Vec<(Vec3, Vec3)> = unique_pos
+            .iter()
+            .zip(unit_normals.iter())
+            .map(|(&p, &n)| (p, n))
+            .collect();
+
+        let mut is_open_vert = vec![false; unique_pos.len()];
+        let mut mean_accum = vec![0.0_f32; unique_pos.len()];
+        let mut mean_count = vec![0u32; unique_pos.len()];
 
         let mut wireframe_edges = Vec::with_capacity(edge_order.len());
         let mut boundary_edges = Vec::new();
         for key in edge_order {
             let normals = &edge_normals[&key];
             let avg_n = normals.iter().copied().sum::<Vec3>().normalize_or_zero();
-            let entry = (unique_pos[key.0], unique_pos[key.1], avg_n);
+            let p0 = unique_pos[key.0];
+            let p1 = unique_pos[key.1];
+            let entry = (p0, p1, avg_n);
             wireframe_edges.push(entry);
 
             let is_open = normals.len() == 1;
-            let is_crease = normals.iter().any(|&n0| {
-                normals
-                    .iter()
-                    .any(|&n1| n0.dot(n1) < 0.85)
-            });
+            if is_open {
+                is_open_vert[key.0] = true;
+                is_open_vert[key.1] = true;
+            }
+
+            // Weingarten normal curvature projection along each incident edge:
+            // (p1 - p0) . (n1 - n0) / |p1 - p0|^2
+            let dp = p1 - p0;
+            let len2 = dp.length_squared();
+            if len2 > 1e-8 {
+                let dn = unit_normals[key.1] - unit_normals[key.0];
+                let kappa = dp.dot(dn) / len2;
+                mean_accum[key.0] += kappa;
+                mean_accum[key.1] += kappa;
+                mean_count[key.0] += 1;
+                mean_count[key.1] += 1;
+            }
+
+            let is_crease = normals.iter().any(|&n0| normals.iter().any(|&n1| n0.dot(n1) < 0.85));
             if is_open || is_crease {
                 boundary_edges.push(entry);
             }
         }
 
+        let mut k_raw = vec![0.0_f32; unique_pos.len()];
+        let mut h_raw = vec![0.0_f32; unique_pos.len()];
+        let mut k_max = 0.2_f32;
+        let mut h_max = 0.2_f32;
+
+        for u in 0..unique_pos.len() {
+            let k = if !is_non_planar[u] {
+                0.0
+            } else if is_open_vert[u] {
+                PI - angle_sum[u]
+            } else {
+                std::f32::consts::TAU - angle_sum[u]
+            };
+            k_raw[u] = k;
+            k_max = k_max.max(k.abs());
+
+            let h = if mean_count[u] > 0 {
+                mean_accum[u] / mean_count[u] as f32
+            } else {
+                0.0
+            };
+            h_raw[u] = h;
+            h_max = h_max.max(h.abs());
+        }
+
+        let vert_curvature = (0..unique_pos.len())
+            .map(|u| {
+                [
+                    (k_raw[u] / k_max).clamp(-1.0, 1.0),
+                    (h_raw[u] / h_max).clamp(-1.0, 1.0),
+                ]
+            })
+            .collect();
+
         Self {
             vertices,
             wireframe_edges,
             boundary_edges,
+            triangles,
+            bounds_center,
+            bounds_radius,
+            vert_curvature,
+            source_mesh: None,
         }
+    }
+
+    /// Writes normalized `(gaussian_k, mean_h)` curvature values into `Mesh::ATTRIBUTE_UV_0`.
+    pub fn apply_curvature_uvs(&self, mesh: &mut Mesh) {
+        let Some(VertexAttributeValues::Float32x3(raw_pos)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            return;
+        };
+        let mut lookup: HashMap<IVec3, [f32; 2]> = HashMap::with_capacity(self.vertices.len());
+        for (&(p, _), &curv) in self.vertices.iter().zip(self.vert_curvature.iter()) {
+            lookup.insert(spatial_vertex_key(p), curv);
+        }
+        let uvs: Vec<[f32; 2]> = raw_pos
+            .iter()
+            .map(|p| {
+                lookup
+                    .get(&spatial_vertex_key(Vec3::from_array(*p)))
+                    .copied()
+                    .unwrap_or([0.0, 0.0])
+            })
+            .collect();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     }
 }
 
@@ -348,7 +531,7 @@ struct ViewportDragSession {
 }
 
 /// Z-up Blender-style camera rig driving the 3D viewport camera smoothly.
-#[derive(Resource)]
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct ViewportCameraState {
     pub pivot: Vec3,
     pub target_pivot: Vec3,
@@ -358,6 +541,7 @@ pub struct ViewportCameraState {
     pub target_orientation: Quat,
     pub orthographic: bool,
     pub orbit_yaw_sign: f32,
+    pub orbit_use_trackball: bool,
 }
 
 impl Default for ViewportCameraState {
@@ -372,6 +556,7 @@ impl Default for ViewportCameraState {
             target_orientation: initial,
             orthographic: true,
             orbit_yaw_sign: 1.0,
+            orbit_use_trackball: false,
         }
     }
 }
@@ -407,21 +592,28 @@ impl ViewportCameraState {
         self.target_orientation = (self.target_orientation * Quat::from_rotation_y(PI)).normalize();
     }
 
-    /// Latches horizontal turntable orbit direction at the start of a drag stroke so crossing
-    /// near Top/Bottom poles never reverses left/right control mid-drag.
+    /// Latches turntable/trackball mode and horizontal direction at the start of a drag stroke
+    /// so crossing poles never reverses control mid-drag and rolled camera views rotate freely
+    /// without Z-axis / local-X gimbal lock.
     pub fn begin_orbit_stroke(&mut self) {
-        self.orbit_yaw_sign = if (self.orientation * Vec3::Y).z < -0.05 {
-            -1.0
-        } else {
-            1.0
-        };
+        let q = self.target_orientation;
+        let cam_right_z = (q * Vec3::X).z;
+        let cam_up_z = (q * Vec3::Y).z;
+        self.orbit_use_trackball = cam_right_z.abs() > 0.08;
+        self.orbit_yaw_sign = if cam_up_z < -0.05 { -1.0 } else { 1.0 };
     }
 
     pub fn orbit_delta(&mut self, delta: Vec2) {
         let sens = 0.0075;
-        let yaw = Quat::from_axis_angle(Vec3::Z, -delta.x * sens * self.orbit_yaw_sign);
-        let pitch = Quat::from_axis_angle(Vec3::X, -delta.y * sens);
-        self.target_orientation = (yaw * self.target_orientation * pitch).normalize();
+        if self.orbit_use_trackball {
+            let yaw = Quat::from_axis_angle(Vec3::Y, -delta.x * sens);
+            let pitch = Quat::from_axis_angle(Vec3::X, -delta.y * sens);
+            self.target_orientation = (self.target_orientation * yaw * pitch).normalize();
+        } else {
+            let yaw = Quat::from_axis_angle(Vec3::Z, -delta.x * sens * self.orbit_yaw_sign);
+            let pitch = Quat::from_axis_angle(Vec3::X, -delta.y * sens);
+            self.target_orientation = (yaw * self.target_orientation * pitch).normalize();
+        }
         self.orientation = self.target_orientation;
     }
 
@@ -448,6 +640,11 @@ impl ViewportCameraState {
     pub fn frame_cube(&mut self) {
         self.target_pivot = Vec3::ZERO;
         self.target_distance = 5.8;
+    }
+
+    pub fn frame_bounds(&mut self, world_center: Vec3, world_radius: f32) {
+        self.target_pivot = world_center;
+        self.target_distance = (world_radius * 2.9).clamp(1.2, 500.0);
     }
 
     pub fn nearest_preset(&self) -> Option<ViewPreset> {
@@ -489,8 +686,10 @@ fn setup_viewport_scene(
     theme: Option<Res<ShredderThemeState>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut std_materials: ResMut<Assets<StandardMaterial>>,
+    mut cad_materials: ResMut<Assets<CadSurfaceMaterial>>,
     mut grid_materials: ResMut<Assets<ThinGridMaterial>>,
     mut gizmo_store: ResMut<GizmoConfigStore>,
+    mut seq: ResMut<CadObjectSequence>,
 ) {
 
     // Subtle thin Z-axis line configuration
@@ -537,22 +736,24 @@ fn setup_viewport_scene(
         Transform::from_xyz(2.0, 3.0, -7.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
-    // Only the cube in the viewport (neutral CAD grey)
+    let shared = CadSharedPrimitives {
+        unit_sphere_mesh: meshes.add(Mesh::from(Sphere::new(1.0))),
+    };
+    commands.insert_resource(shared.clone());
+
+    // Initial startup object: exact creation timestamp captured at app open
     let cube_mesh = Mesh::from(Cuboid::new(1.8, 1.8, 1.8));
-    let cube_topology = CadTopology::from_mesh(&cube_mesh);
-    commands.spawn((
-        CadGeometry,
-        cube_topology,
-        Mesh3d(meshes.add(cube_mesh)),
-        MeshMaterial3d(std_materials.add(StandardMaterial {
-            base_color: Color::srgb(0.60, 0.61, 0.63),
-            perceptual_roughness: 0.72,
-            metallic: 0.04,
-            reflectance: 0.25,
-            ..default()
-        })),
+    let cube_obj = CadSceneObject::new("Cube", CadObjectKind::PackedSolid, seq.next());
+    spawn_cad_object(
+        &mut commands,
+        &mut meshes,
+        &mut std_materials,
+        &mut cad_materials,
+        &shared,
+        cube_obj,
+        cube_mesh,
         Transform::IDENTITY,
-    ));
+    );
 
     // Infinite dynamically-resizing XY ground grid + X/Y axes (Z-up: rotate XZ plane into XY plane)
     commands.spawn((
@@ -635,7 +836,11 @@ fn handle_viewport_navigation(
 
     let mut scroll_y = 0.0_f32;
     for msg in wheel_msgs.read() {
-        scroll_y += msg.y;
+        let step = match msg.unit {
+            bevy::input::mouse::MouseScrollUnit::Line => msg.y,
+            bevy::input::mouse::MouseScrollUnit::Pixel => msg.y / 24.0,
+        };
+        scroll_y += step;
     }
 
     let egui_wants_kbd = contexts
@@ -735,12 +940,14 @@ fn handle_viewport_navigation(
 
     if !gate.pointer_over_ui && !gate.is_dragging_view_cube && scroll_y.abs() > 0.001 {
         cam_state.zoom_delta(scroll_y);
+        redraw.write(RequestRedraw);
     }
 }
 
 fn animate_viewport_camera(
     time: Res<Time>,
     mut startup_frames: Local<u8>,
+    mut did_sync_cam: Local<bool>,
     mut cam_state: ResMut<ViewportCameraState>,
     mut cam_query: Query<(&mut Transform, &mut Projection), With<MainViewportCamera>>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -752,6 +959,10 @@ fn animate_viewport_camera(
 
     let dt = time.delta_secs().clamp(1e-4, 0.05);
     let t = 1.0 - (-14.0 * dt).exp();
+
+    let prev_orient = cam_state.orientation;
+    let prev_pivot = cam_state.pivot;
+    let prev_dist = cam_state.distance;
 
     cam_state.orientation = cam_state
         .orientation
@@ -776,13 +987,28 @@ fn animate_viewport_camera(
         cam_state.distance = cam_state.target_distance;
     }
 
+    let cam_moved = !*did_sync_cam
+        || animating
+        || cam_state.is_changed()
+        || prev_orient != cam_state.orientation
+        || prev_pivot != cam_state.pivot
+        || (prev_dist - cam_state.distance).abs() > 1e-7;
+    if !cam_moved {
+        return;
+    }
+    *did_sync_cam = true;
+
     let Ok((mut transform, mut proj)) = cam_query.single_mut() else {
         return;
     };
 
     let cam_pos = cam_state.pivot + (cam_state.orientation * Vec3::Z) * cam_state.distance;
-    transform.translation = cam_pos;
-    transform.rotation = cam_state.orientation;
+    if transform.translation != cam_pos {
+        transform.translation = cam_pos;
+    }
+    if transform.rotation != cam_state.orientation {
+        transform.rotation = cam_state.orientation;
+    }
 
     let want_ortho = cam_state.orthographic;
     if want_ortho {
@@ -891,85 +1117,868 @@ fn draw_z_axis_gizmo(
     );
 }
 
-fn sync_cad_display_visibility(
-    display: Res<ViewportDisplayState>,
-    mut query: Query<&mut Visibility, With<CadGeometry>>,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    if !display.is_changed() {
-        return;
+#[derive(Component)]
+struct CadEdgeOverlayTag;
+
+#[derive(Component)]
+struct CadVertexBallTag;
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_cad_object(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    std_materials: &mut Assets<StandardMaterial>,
+    cad_materials: &mut Assets<CadSurfaceMaterial>,
+    shared: &CadSharedPrimitives,
+    scene_obj: CadSceneObject,
+    mut mesh: Mesh,
+    transform: Transform,
+) -> Entity {
+    let mut topo = CadTopology::from_mesh(&mesh);
+    topo.apply_curvature_uvs(&mut mesh);
+    topo.source_mesh = Some(mesh.clone());
+
+    let surface_mesh_h = meshes.add(mesh);
+    let cad_mat_h = cad_materials.add(CadSurfaceMaterial::default());
+
+    let wireframe_mesh_h = meshes.add(build_edge_quad_mesh(topo.wireframe_edges.len()));
+    let wireframe_mat_h = std_materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        unlit: true,
+        cull_mode: None,
+        ..default()
+    });
+    let wireframe_edge_entity = commands
+        .spawn((
+            CadEdgeOverlayTag,
+            Mesh3d(wireframe_mesh_h),
+            MeshMaterial3d(wireframe_mat_h),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            NoFrustumCulling,
+        ))
+        .id();
+
+    let boundary_mesh_h = meshes.add(build_edge_quad_mesh(topo.boundary_edges.len()));
+    let boundary_mat_h = std_materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        unlit: true,
+        cull_mode: None,
+        ..default()
+    });
+    let boundary_edge_entity = commands
+        .spawn((
+            CadEdgeOverlayTag,
+            Mesh3d(boundary_mesh_h),
+            MeshMaterial3d(boundary_mat_h),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            NoFrustumCulling,
+        ))
+        .id();
+
+    let vertex_mat_h = std_materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        emissive: LinearRgba::BLACK,
+        perceptual_roughness: 0.30,
+        metallic: 0.06,
+        ..default()
+    });
+    let mut vertex_balls = Vec::with_capacity(topo.vertices.len());
+    for &(p, _) in &topo.vertices {
+        let ball = commands
+            .spawn((
+                CadVertexBallTag,
+                Mesh3d(shared.unit_sphere_mesh.clone()),
+                MeshMaterial3d(vertex_mat_h.clone()),
+                Transform::from_translation(transform.transform_point(p))
+                    .with_scale(Vec3::splat(0.03)),
+                Visibility::Hidden,
+                NoFrustumCulling,
+            ))
+            .id();
+        vertex_balls.push(ball);
     }
-    let next = if display.show_surfaces {
-        Visibility::Visible
-    } else {
-        Visibility::Hidden
+
+    let overlays = CadObjectOverlays {
+        wireframe_edge_entity,
+        boundary_edge_entity,
+        vertex_balls,
     };
-    for mut vis in &mut query {
-        *vis = next;
-    }
-    redraw.write(RequestRedraw);
+
+    commands
+        .spawn((
+            CadGeometry,
+            scene_obj,
+            topo,
+            overlays,
+            Mesh3d(surface_mesh_h),
+            MeshMaterial3d(cad_mat_h),
+            transform,
+            Visibility::Visible,
+        ))
+        .id()
 }
 
-fn draw_cad_display_overlays(
-    mut gizmos: Gizmos,
-    display: Res<ViewportDisplayState>,
-    cam_state: Res<ViewportCameraState>,
-    theme: Res<ShredderThemeState>,
-    query: Query<(&GlobalTransform, &CadTopology), With<CadGeometry>>,
+fn build_edge_quad_mesh(edge_count: usize) -> Mesh {
+    let vert_count = edge_count * 4;
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0_f32, 0.0, 0.0]; vert_count]);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0_f32, 0.0, 1.0]; vert_count]);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0_f32, 0.0]; vert_count]);
+
+    let mut indices = Vec::with_capacity(edge_count * 6);
+    for i in 0..edge_count {
+        let base = (i * 4) as u32;
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+fn world_per_pixel_at(
+    point: Vec3,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    ortho: bool,
+    distance: f32,
+    viewport_h_px: f32,
+) -> f32 {
+    let h = viewport_h_px.max(120.0);
+    let view_h = if ortho {
+        distance * 0.85
+    } else {
+        let depth = (point - cam_pos).dot(cam_fwd).abs().max(0.02);
+        depth * (2.0 * std::f32::consts::FRAC_PI_8.tan())
+    };
+    (view_h / h).max(1e-6)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_edge_quad_mesh(
+    mesh: &mut Mesh,
+    edges: &[(Vec3, Vec3, Vec3)],
+    model: Mat4,
+    rot: Quat,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    ortho: bool,
+    distance: f32,
+    viewport_h_px: f32,
+    width_px: f32,
+    normal_bias_px: f32,
+    view_bias_px: f32,
 ) {
-    if !display.show_wireframe_edges && !display.show_boundary_edges && !display.show_vertices {
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return;
+    };
+    if positions.len() != edges.len() * 4 {
         return;
     }
 
-    let view_scale = (cam_state.distance + cam_state.pivot.z.abs() * 0.25).max(MIN_ZOOM_DISTANCE);
-    let offset = (view_scale * 0.0012).clamp(1e-5, 0.004);
-    let vert_r = (view_scale * 0.011).clamp(1e-5, 1e4);
+    for (i, &(p0, p1, n_local)) in edges.iter().enumerate() {
+        let wa = model.transform_point3(p0);
+        let wb = model.transform_point3(p1);
+        let mid = (wa + wb) * 0.5;
+        let view_dir = if ortho {
+            -cam_fwd
+        } else {
+            (cam_pos - mid).normalize_or_zero()
+        };
+        let px_world = world_per_pixel_at(mid, cam_pos, cam_fwd, ortho, distance, viewport_h_px);
+        let half_w = (width_px * px_world * 0.5).max(1e-5);
+        let n_world = (rot * n_local).normalize_or_zero();
+        let bias = n_world * (normal_bias_px * px_world) + view_dir * (view_bias_px * px_world);
+        let a = wa + bias;
+        let b = wb + bias;
+        let dir = (b - a).normalize_or_zero();
+        let side = dir.cross(view_dir).normalize_or_zero() * half_w;
+        let cap = dir * (half_w * 0.65);
+
+        let base = i * 4;
+        positions[base] = (a - cap - side).to_array();
+        positions[base + 1] = (b + cap - side).to_array();
+        positions[base + 2] = (b + cap + side).to_array();
+        positions[base + 3] = (a - cap + side).to_array();
+    }
+}
+
+fn make_unique_copy_name(base: &str, existing: &[String]) -> String {
+    let trimmed = base.trim();
+    let stem = trimmed
+        .rsplit_once(" (")
+        .and_then(|(prefix, suffix)| {
+            suffix
+                .strip_suffix(')')
+                .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                .map(|_| prefix)
+        })
+        .unwrap_or(trimmed);
+
+    for n in 2..10_000 {
+        let candidate = format!("{stem} ({n})");
+        if !existing.iter().any(|e| e == &candidate) {
+            return candidate;
+        }
+    }
+    format!("{stem} Copy")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_cad_object_actions(
+    mut commands: Commands,
+    mut queue: ResMut<CadObjectActionQueue>,
+    mut seq: ResMut<CadObjectSequence>,
+    mut cam_state: ResMut<ViewportCameraState>,
+    shared: Option<Res<CadSharedPrimitives>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut std_materials: ResMut<Assets<StandardMaterial>>,
+    mut cad_materials: ResMut<Assets<CadSurfaceMaterial>>,
+    mut obj_query: Query<(
+        Entity,
+        &mut CadSceneObject,
+        &CadTopology,
+        &CadObjectOverlays,
+        &Transform,
+        &GlobalTransform,
+    )>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if queue.pending.is_empty() {
+        return;
+    }
+    let actions = std::mem::take(&mut queue.pending);
+
+    for action in actions {
+        match action {
+            CadObjectAction::Frame(target) => {
+                if let Ok((_, _, topo, _, _, gtf)) = obj_query.get(target) {
+                    let (scale, _, _) = gtf.to_scale_rotation_translation();
+                    let world_center = gtf.to_matrix().transform_point3(topo.bounds_center);
+                    let max_s = scale.x.abs().max(scale.y.abs()).max(scale.z.abs()).max(0.1);
+                    cam_state.frame_bounds(world_center, topo.bounds_radius * max_s);
+                    redraw.write(RequestRedraw);
+                }
+            }
+            CadObjectAction::Duplicate(source) => {
+                let Some(shared) = shared.as_ref() else {
+                    continue;
+                };
+                let existing_names: Vec<String> =
+                    obj_query.iter().map(|(_, o, _, _, _, _)| o.name.clone()).collect();
+                let snapshot = obj_query.get(source).ok().map(|(_, o, topo, _, tf, _)| {
+                    (o.clone(), topo.clone(), *tf)
+                });
+                if let Some((src_obj, src_topo, src_tf)) = snapshot
+                    && let Some(src_mesh) = src_topo.source_mesh
+                {
+                    let new_name = make_unique_copy_name(&src_obj.name, &existing_names);
+                    let mut dup = CadSceneObject::new(new_name, src_obj.kind, seq.next());
+                    dup.selectable = src_obj.selectable;
+                    dup.visible = src_obj.visible;
+                    dup.selected = true;
+                    dup.material_override = src_obj.material_override;
+                    dup.view_mode_override = src_obj.view_mode_override;
+                    dup.edge_color_override = src_obj.edge_color_override;
+                    dup.edge_width_override = src_obj.edge_width_override;
+                    dup.vertex_color_override = src_obj.vertex_color_override;
+                    dup.vertex_radius_override = src_obj.vertex_radius_override;
+
+                    for (_, mut existing_obj, _, _, _, _) in &mut obj_query {
+                        existing_obj.selected = false;
+                    }
+
+                    let offset_x = (src_topo.bounds_radius * 1.45).max(2.2);
+                    let mut new_tf = src_tf;
+                    new_tf.translation.x += offset_x;
+
+                    spawn_cad_object(
+                        &mut commands,
+                        &mut meshes,
+                        &mut std_materials,
+                        &mut cad_materials,
+                        shared,
+                        dup,
+                        src_mesh,
+                        new_tf,
+                    );
+                    redraw.write(RequestRedraw);
+                }
+            }
+            CadObjectAction::Delete(target) => {
+                if let Ok((_, _, _, overlays, _, _)) = obj_query.get(target) {
+                    commands.entity(overlays.wireframe_edge_entity).despawn();
+                    commands.entity(overlays.boundary_edge_entity).despawn();
+                    for &b in &overlays.vertex_balls {
+                        commands.entity(b).despawn();
+                    }
+                    commands.entity(target).despawn();
+                    redraw.write(RequestRedraw);
+                }
+            }
+            CadObjectAction::Isolate(target) => {
+                for (e, mut o, _, _, _, _) in &mut obj_query {
+                    o.visible = e == target;
+                }
+                redraw.write(RequestRedraw);
+            }
+            CadObjectAction::ShowAll => {
+                for (_, mut o, _, _, _, _) in &mut obj_query {
+                    o.visible = true;
+                }
+                redraw.write(RequestRedraw);
+            }
+            CadObjectAction::SelectOnly(maybe_target) => {
+                for (e, mut o, _, _, _, _) in &mut obj_query {
+                    o.selected = Some(e) == maybe_target;
+                }
+                redraw.write(RequestRedraw);
+            }
+            CadObjectAction::ToggleSelect(target) => {
+                if let Ok((_, mut o, _, _, _, _)) = obj_query.get_mut(target) {
+                    o.selected = !o.selected;
+                    redraw.write(RequestRedraw);
+                }
+            }
+            CadObjectAction::ResetOverrides(target) => {
+                if let Ok((_, mut o, _, _, _, _)) = obj_query.get_mut(target) {
+                    o.reset_overrides();
+                    redraw.write(RequestRedraw);
+                }
+            }
+        }
+    }
+}
+
+fn ray_triangle_intersect(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = dir.cross(e2);
+    let a = e1.dot(h);
+    if a.abs() < 1e-6 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = origin - v0;
+    let u = f * s.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = f * dir.dot(q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * e2.dot(q);
+    if t > 1e-4 { Some(t) } else { None }
+}
+
+fn ray_segment_closest(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3) -> (f32, f32) {
+    let u = dir;
+    let v = b - a;
+    let w = origin - a;
+    let a_len = u.dot(u);
+    let b_dot = u.dot(v);
+    let c_len = v.dot(v);
+    let d_dot = u.dot(w);
+    let e_dot = v.dot(w);
+    let denom = a_len * c_len - b_dot * b_dot;
+
+    let (sc, tc) = if denom < 1e-8 {
+        (0.0, if c_len > 1e-8 { (e_dot / c_len).clamp(0.0, 1.0) } else { 0.0 })
+    } else {
+        let s = ((b_dot * e_dot - c_len * d_dot) / denom).max(0.0);
+        let t = ((b_dot * s + e_dot) / c_len).clamp(0.0, 1.0);
+        (s, t)
+    };
+
+    let p_ray = origin + u * sc;
+    let p_seg = a + v * tc;
+    (sc, (p_ray - p_seg).length())
+}
+
+fn ray_point_distance(origin: Vec3, dir: Vec3, pt: Vec3) -> (f32, f32) {
+    let t = (pt - origin).dot(dir).max(0.0);
+    let closest = origin + dir * t;
+    (t, (pt - closest).length())
+}
+
+fn pick_cad_object(
+    ray: Ray3d,
+    window_h: f32,
+    cam_state: &ViewportCameraState,
+    display: &ViewportDisplayState,
+    candidates: &[(Entity, &CadSceneObject, &GlobalTransform, &CadTopology)],
+) -> Option<Entity> {
+    let cam_pos = ray.origin;
+    let ray_dir = *ray.direction;
+    let cam_fwd = cam_state.orientation * Vec3::NEG_Z;
+
+    let mut best: Option<(f32, Entity)> = None;
+
+    for &(entity, obj, gtf, topo) in candidates {
+        if !obj.visible || !obj.selectable {
+            continue;
+        }
+        let modes = effective_view_modes(obj, display);
+        let model = gtf.to_matrix();
+        let inv = model.inverse();
+        let local_origin = inv.transform_point3(cam_pos);
+        let local_dir_raw = inv.transform_vector3(ray_dir);
+        let local_dir_len = local_dir_raw.length();
+        if local_dir_len < 1e-8 {
+            continue;
+        }
+        let local_dir = local_dir_raw / local_dir_len;
+
+        let mut hit_t: Option<f32> = None;
+
+        if modes.show_surfaces {
+            for tri in &topo.triangles {
+                if let Some(t_local) =
+                    ray_triangle_intersect(local_origin, local_dir, tri[0], tri[1], tri[2])
+                {
+                    let world_pt = model.transform_point3(local_origin + local_dir * t_local);
+                    let world_t = (world_pt - cam_pos).dot(ray_dir);
+                    if world_t > 1e-4 {
+                        hit_t = Some(hit_t.map_or(world_t, |prev| prev.min(world_t)));
+                    }
+                }
+            }
+        }
+
+        if hit_t.is_none() && (modes.show_boundary_edges || modes.show_wireframe_edges) {
+            let edges = if modes.show_wireframe_edges {
+                &topo.wireframe_edges
+            } else {
+                &topo.boundary_edges
+            };
+            for &(p0, p1, _) in edges {
+                let wa = model.transform_point3(p0);
+                let wb = model.transform_point3(p1);
+                let mid = (wa + wb) * 0.5;
+                let px_w = world_per_pixel_at(
+                    mid,
+                    cam_pos,
+                    cam_fwd,
+                    cam_state.orthographic,
+                    cam_state.distance,
+                    window_h,
+                );
+                let tol = (obj.effective_edge_width() * 0.5 + 8.0) * px_w;
+                let (t_ray, dist) = ray_segment_closest(cam_pos, ray_dir, wa, wb);
+                if dist <= tol && t_ray > 1e-4 {
+                    hit_t = Some(hit_t.map_or(t_ray, |prev| prev.min(t_ray)));
+                }
+            }
+        }
+
+        if hit_t.is_none() && modes.show_vertices {
+            for &(p, _) in &topo.vertices {
+                let wp = model.transform_point3(p);
+                let px_w = world_per_pixel_at(
+                    wp,
+                    cam_pos,
+                    cam_fwd,
+                    cam_state.orthographic,
+                    cam_state.distance,
+                    window_h,
+                );
+                let tol = (obj.effective_vertex_radius() + 5.0) * px_w;
+                let (t_ray, dist) = ray_point_distance(cam_pos, ray_dir, wp);
+                if dist <= tol && t_ray > 1e-4 {
+                    hit_t = Some(hit_t.map_or(t_ray, |prev| prev.min(t_ray)));
+                }
+            }
+        }
+
+        if let Some(t) = hit_t
+            && best.is_none_or(|(best_t, _)| t < best_t)
+        {
+            best = Some((t, entity));
+        }
+    }
+
+    best.map(|(_, e)| e)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_cad_viewport_picking(
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    cam_query: Query<(&Camera, &GlobalTransform), With<MainViewportCamera>>,
+    cam_state: Res<ViewportCameraState>,
+    display: Res<ViewportDisplayState>,
+    gate: Res<ViewportInputGate>,
+    drag_session: Res<ViewportDragSession>,
+    mut pick_state: ResMut<ViewportObjectPickState>,
+    mut obj_query: Query<(Entity, &mut CadSceneObject, &GlobalTransform, &CadTopology)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if gate.pointer_over_ui || gate.is_dragging_view_cube || drag_session.kind.is_some() {
+        return;
+    }
+
+    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let left_click = !alt && mouse_buttons.just_pressed(MouseButton::Left);
+    let right_click = mouse_buttons.just_pressed(MouseButton::Right);
+    if !left_click && !right_click {
+        return;
+    }
+
+    // If a context menu is already open, let an outside left-click dismiss it first without
+    // unexpectedly altering selection.
+    if left_click && gate.context_menu_open {
+        return;
+    }
+
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    let Ok((camera, cam_gtf)) = cam_query.single() else {
+        return;
+    };
+    let Ok(ray) = camera.viewport_to_world(cam_gtf, cursor) else {
+        return;
+    };
+
+    let candidates: Vec<(Entity, &CadSceneObject, &GlobalTransform, &CadTopology)> =
+        obj_query.iter().map(|(e, o, g, t)| (e, o, g, t)).collect();
+    let hit = pick_cad_object(ray, window.height(), &cam_state, &display, &candidates);
+
+    if right_click {
+        if let Some(hit_entity) = hit {
+            for (e, mut o, _, _) in &mut obj_query {
+                o.selected = e == hit_entity;
+            }
+            pick_state.right_clicked_entity = Some((hit_entity, Pos2::new(cursor.x, cursor.y)));
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+
+    if left_click {
+        let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        match hit {
+            Some(hit_entity) => {
+                if shift {
+                    if let Ok((_, mut o, _, _)) = obj_query.get_mut(hit_entity) {
+                        o.selected = !o.selected;
+                    }
+                } else {
+                    for (e, mut o, _, _) in &mut obj_query {
+                        o.selected = e == hit_entity;
+                    }
+                }
+                redraw.write(RequestRedraw);
+            }
+            None if !shift => {
+                for (_, mut o, _, _) in &mut obj_query {
+                    o.selected = false;
+                }
+                redraw.write(RequestRedraw);
+            }
+            None => {}
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct OverlaySyncKey {
+    model: Mat4,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    ortho: bool,
+    distance: f32,
+    win_h: f32,
+    edge_width_px: f32,
+    vert_radius_px: f32,
+    show_wire: bool,
+    show_bound: bool,
+    show_verts: bool,
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_cad_objects_and_overlays(
+    mut sync_cache: Local<HashMap<Entity, OverlaySyncKey>>,
+    display: Res<ViewportDisplayState>,
+    global_mat: Res<GlobalMaterialState>,
+    cam_state: Res<ViewportCameraState>,
+    theme: Res<ShredderThemeState>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    cam_query: Query<&Transform, (With<MainViewportCamera>, Without<CadVertexBallTag>)>,
+    mut obj_query: Query<(
+        Entity,
+        &CadSceneObject,
+        &CadTopology,
+        &CadObjectOverlays,
+        &GlobalTransform,
+        &MeshMaterial3d<CadSurfaceMaterial>,
+        &mut Visibility,
+    )>,
+    mut edge_query: Query<
+        (&Mesh3d, &MeshMaterial3d<StandardMaterial>, &mut Visibility),
+        (
+            With<CadEdgeOverlayTag>,
+            Without<CadSceneObject>,
+            Without<CadVertexBallTag>,
+        ),
+    >,
+    mut ball_query: Query<
+        (&MeshMaterial3d<StandardMaterial>, &mut Transform, &mut Visibility),
+        (
+            With<CadVertexBallTag>,
+            Without<CadSceneObject>,
+            Without<CadEdgeOverlayTag>,
+        ),
+    >,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut std_materials: ResMut<Assets<StandardMaterial>>,
+    mut cad_materials: ResMut<Assets<CadSurfaceMaterial>>,
+) {
+    let win_h = windows.single().map(|w| w.height()).unwrap_or(800.0);
+    let (cam_pos, cam_fwd, cam_right, cam_up) = if let Ok(cam_tf) = cam_query.single() {
+        (
+            cam_tf.translation,
+            cam_tf.rotation * Vec3::NEG_Z,
+            cam_tf.rotation * Vec3::X,
+            cam_tf.rotation * Vec3::Y,
+        )
+    } else {
+        (
+            cam_state.pivot + (cam_state.orientation * Vec3::Z) * cam_state.distance,
+            cam_state.orientation * Vec3::NEG_Z,
+            cam_state.orientation * Vec3::X,
+            cam_state.orientation * Vec3::Y,
+        )
+    };
 
     let pal = ShredderPalette::for_theme_state(&theme);
-    let wire_c = lerp_color(pal.text_muted, pal.text_primary, 0.65);
-    let wire_col = color32_to_srgba(wire_c, 0.72);
-    let bound_c = if theme.light_mode {
+    let default_wire_c = lerp_color(pal.text_muted, pal.text_primary, 0.65);
+    let default_bound_c = if theme.light_mode {
         pal.accent_primary
     } else {
         pal.accent_primary_hover
     };
-    let bound_col = color32_to_srgba(bound_c, 0.96);
-    let vert_col = color32_to_srgba(
-        if theme.light_mode {
-            pal.accent_secondary
+    let default_vert_c = if theme.light_mode {
+        pal.accent_secondary
+    } else {
+        pal.text_primary
+    };
+
+    for (entity, obj, topo, overlays, gtf, cad_mat_h, mut surf_vis) in &mut obj_query {
+        let modes = effective_view_modes(obj, &display);
+        let show_surf = obj.visible && modes.show_surfaces;
+        let next_surf_vis = if show_surf {
+            Visibility::Visible
         } else {
-            pal.text_primary
-        },
-        1.0,
-    );
+            Visibility::Hidden
+        };
+        if *surf_vis != next_surf_vis {
+            *surf_vis = next_surf_vis;
+        }
 
-    for (gtf, topo) in &query {
-        let mat = gtf.to_matrix();
+        let mat_kind = obj.effective_material(global_mat.active);
+        let next_u = CadMatUniform {
+            cam_pos_ortho: Vec4::new(
+                cam_pos.x,
+                cam_pos.y,
+                cam_pos.z,
+                if cam_state.orthographic { 1.0 } else { 0.0 },
+            ),
+            cam_fwd_kind: Vec4::new(cam_fwd.x, cam_fwd.y, cam_fwd.z, mat_kind.index() as f32),
+            cam_right_sel: Vec4::new(
+                cam_right.x,
+                cam_right.y,
+                cam_right.z,
+                if obj.selected { 1.0 } else { 0.0 },
+            ),
+            cam_up_pad: Vec4::new(cam_up.x, cam_up.y, cam_up.z, 1.0),
+        };
+        let needs_mat_write = cad_materials.get(&cad_mat_h.0).is_some_and(|cur| {
+            cur.uniform.cam_pos_ortho != next_u.cam_pos_ortho
+                || cur.uniform.cam_fwd_kind != next_u.cam_fwd_kind
+                || cur.uniform.cam_right_sel != next_u.cam_right_sel
+                || cur.uniform.cam_up_pad != next_u.cam_up_pad
+        });
+        if needs_mat_write && let Some(mut mat) = cad_materials.get_mut(&cad_mat_h.0) {
+            mat.uniform = next_u;
+        }
+
+        let model = gtf.to_matrix();
         let (_, rot, _) = gtf.to_scale_rotation_translation();
+        let edge_width_px = obj.effective_edge_width();
+        let vert_radius_px = obj.effective_vertex_radius();
+        let show_wire = obj.visible && modes.show_wireframe_edges && !topo.wireframe_edges.is_empty();
+        let show_bound = obj.visible && modes.show_boundary_edges && !topo.boundary_edges.is_empty();
+        let show_verts = obj.visible && modes.show_vertices && !overlays.vertex_balls.is_empty();
 
-        if display.show_wireframe_edges {
-            for &(p0, p1, n) in &topo.wireframe_edges {
-                let wn = (rot * n).normalize_or_zero() * offset;
-                let a = mat.transform_point3(p0) + wn;
-                let b = mat.transform_point3(p1) + wn;
-                gizmos.line(a, b, wire_col);
+        let next_key = OverlaySyncKey {
+            model,
+            cam_pos,
+            cam_fwd,
+            ortho: cam_state.orthographic,
+            distance: cam_state.distance,
+            win_h,
+            edge_width_px,
+            vert_radius_px,
+            show_wire,
+            show_bound,
+            show_verts,
+        };
+        let geom_dirty = sync_cache.get(&entity).is_none_or(|prev| prev != &next_key);
+        if geom_dirty {
+            sync_cache.insert(entity, next_key);
+        }
+
+        let (bound_col, wire_col) = match obj.edge_color_override {
+            Some([r, g, b]) => {
+                let custom = Color::srgb_u8(r, g, b);
+                let dim = Color::srgb(
+                    (r as f32 / 255.0) * 0.72 + 0.14,
+                    (g as f32 / 255.0) * 0.72 + 0.14,
+                    (b as f32 / 255.0) * 0.72 + 0.14,
+                );
+                (custom, dim)
+            }
+            None => {
+                let b_c = if obj.selected {
+                    lerp_color(default_bound_c, pal.text_primary, 0.28)
+                } else {
+                    default_bound_c
+                };
+                (
+                    color32_to_srgba(b_c, 1.0),
+                    color32_to_srgba(default_wire_c, 1.0),
+                )
+            }
+        };
+
+        // Wireframe billboard edge overlay
+        if let Ok((mesh_h, mat_h, mut vis)) = edge_query.get_mut(overlays.wireframe_edge_entity) {
+            let next_vis = if show_wire {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if *vis != next_vis {
+                *vis = next_vis;
+            }
+            if show_wire {
+                if let Some(mut m) = std_materials.get_mut(&mat_h.0)
+                    && m.base_color != wire_col
+                {
+                    m.base_color = wire_col;
+                }
+                if geom_dirty && let Some(mut mesh) = meshes.get_mut(&mesh_h.0) {
+                    update_edge_quad_mesh(
+                        &mut mesh,
+                        &topo.wireframe_edges,
+                        model,
+                        rot,
+                        cam_pos,
+                        cam_fwd,
+                        cam_state.orthographic,
+                        cam_state.distance,
+                        win_h,
+                        (edge_width_px * 0.72).max(0.75),
+                        0.9,
+                        1.2,
+                    );
+                }
             }
         }
 
-        if display.show_boundary_edges {
-            for &(p0, p1, n) in &topo.boundary_edges {
-                let wn = (rot * n).normalize_or_zero() * (offset * 1.45);
-                let a = mat.transform_point3(p0) + wn;
-                let b = mat.transform_point3(p1) + wn;
-                gizmos.line(a, b, bound_col);
+        // Boundary / crease billboard edge overlay
+        if let Ok((mesh_h, mat_h, mut vis)) = edge_query.get_mut(overlays.boundary_edge_entity) {
+            let next_vis = if show_bound {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if *vis != next_vis {
+                *vis = next_vis;
+            }
+            if show_bound {
+                if let Some(mut m) = std_materials.get_mut(&mat_h.0)
+                    && m.base_color != bound_col
+                {
+                    m.base_color = bound_col;
+                }
+                if geom_dirty && let Some(mut mesh) = meshes.get_mut(&mesh_h.0) {
+                    update_edge_quad_mesh(
+                        &mut mesh,
+                        &topo.boundary_edges,
+                        model,
+                        rot,
+                        cam_pos,
+                        cam_fwd,
+                        cam_state.orthographic,
+                        cam_state.distance,
+                        win_h,
+                        edge_width_px,
+                        1.4,
+                        2.1,
+                    );
+                }
             }
         }
 
-        if display.show_vertices {
-            for &(p, n) in &topo.vertices {
-                let wn = (rot * n).normalize_or_zero() * (offset * 1.7);
-                let wp = mat.transform_point3(p) + wn;
-                gizmos.cross(Isometry3d::from_translation(wp), vert_r, vert_col);
+        // 3D Spherical Vertex Balls
+        let vert_col = match obj.vertex_color_override {
+            Some([r, g, b]) => Color::srgb_u8(r, g, b),
+            None => color32_to_srgba(default_vert_c, 1.0),
+        };
+        let mut updated_mat = false;
+
+        for (idx, &ball_e) in overlays.vertex_balls.iter().enumerate() {
+            let Ok((mat_h, mut ball_tf, mut ball_vis)) = ball_query.get_mut(ball_e) else {
+                continue;
+            };
+            let next_vis = if show_verts {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if *ball_vis != next_vis {
+                *ball_vis = next_vis;
+            }
+            if !show_verts {
+                continue;
+            }
+            if !updated_mat {
+                updated_mat = true;
+                if let Some(mut m) = std_materials.get_mut(&mat_h.0)
+                    && m.base_color != vert_col
+                {
+                    m.base_color = vert_col;
+                    m.emissive = LinearRgba::from(vert_col) * 0.22;
+                }
+            }
+            if geom_dirty && let Some(&(p_local, _)) = topo.vertices.get(idx) {
+                let wp = model.transform_point3(p_local);
+                let px_w = world_per_pixel_at(
+                    wp,
+                    cam_pos,
+                    cam_fwd,
+                    cam_state.orthographic,
+                    cam_state.distance,
+                    win_h,
+                );
+                let r_world = (vert_radius_px * px_w).max(1e-5);
+                let view_dir = if cam_state.orthographic {
+                    -cam_fwd
+                } else {
+                    (cam_pos - wp).normalize_or_zero()
+                };
+                ball_tf.translation = wp + view_dir * (r_world * 0.22);
+                ball_tf.scale = Vec3::splat(r_world);
             }
         }
     }
@@ -1046,6 +2055,46 @@ mod tests {
     }
 
     #[test]
+    fn roll_then_orbit_moves_freely_without_gimbal_lock() {
+        for clockwise in [true, false] {
+            for start_front in [false, true] {
+                let mut cam = ViewportCameraState::default();
+                if start_front {
+                    cam.snap_to(ViewPreset::Front);
+                    cam.orientation = cam.target_orientation;
+                }
+                cam.rotate_roll_90(clockwise);
+                cam.begin_orbit_stroke();
+                assert!(cam.orbit_use_trackball);
+
+                let right_before = cam.target_orientation * Vec3::X;
+                let up_before = cam.target_orientation * Vec3::Y;
+
+                // Pure vertical drag should change view forward along screen up (never locked onto world Z)
+                let fwd0 = cam.target_orientation * Vec3::NEG_Z;
+                cam.orbit_delta(Vec2::new(0.0, 120.0));
+                let fwd_vert = cam.target_orientation * Vec3::NEG_Z;
+                let vert_change = (fwd_vert - fwd0).dot(up_before).abs();
+                assert!(
+                    vert_change > 0.5,
+                    "vertical orbit locked after roll (cw={clockwise}, front={start_front}): {vert_change}"
+                );
+
+                // Reset and verify pure horizontal drag moves cleanly along screen right
+                cam.orientation = cam.target_orientation;
+                let fwd1 = cam.target_orientation * Vec3::NEG_Z;
+                cam.orbit_delta(Vec2::new(120.0, 0.0));
+                let fwd_horiz = cam.target_orientation * Vec3::NEG_Z;
+                let horiz_change = (fwd_horiz - fwd1).length();
+                assert!(
+                    horiz_change > 0.5 && right_before.length() > 0.99,
+                    "horizontal orbit stalled after roll: {horiz_change}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cad_topology_extracts_cube_and_open_patch_edges_and_vertices() {
         let cube_topo = CadTopology::from_mesh(&Mesh::from(Cuboid::new(1.8, 1.8, 1.8)));
         assert_eq!(cube_topo.vertices.len(), 8);
@@ -1056,5 +2105,53 @@ mod tests {
         assert_eq!(patch_topo.vertices.len(), 4);
         assert_eq!(patch_topo.wireframe_edges.len(), 5);
         assert_eq!(patch_topo.boundary_edges.len(), 4);
+        assert!(patch_topo.vert_curvature.iter().all(|c| c[0].abs() < 1e-4 && c[1].abs() < 1e-4));
+        assert!(cube_topo.vert_curvature.iter().all(|c| c[0] > 0.5 && c[1] > 0.5));
+    }
+
+    #[test]
+    fn default_display_shows_boundary_edges_and_ray_picker_respects_flags() {
+        let disp = ViewportDisplayState::default();
+        assert!(disp.show_surfaces);
+        assert!(disp.show_boundary_edges);
+        assert!(!disp.show_wireframe_edges);
+        assert!(!disp.show_vertices);
+
+        let cube_topo = CadTopology::from_mesh(&Mesh::from(Cuboid::new(1.8, 1.8, 1.8)));
+        let cam_state = ViewportCameraState::default();
+        let ray = Ray3d::new(Vec3::new(0.0, -5.0, 0.0), Dir3::Y);
+        let gtf = GlobalTransform::IDENTITY;
+
+        let e_hit = Entity::from_bits(10);
+        let e_locked = Entity::from_bits(11);
+        let mut obj_ok = CadSceneObject::with_timestamp(
+            "Cube",
+            CadObjectKind::PackedSolid,
+            0,
+            "10:00:00".into(),
+            "04/12/26".into(),
+            "4/12/26".into(),
+        );
+        let mut obj_locked = obj_ok.clone();
+        obj_locked.selectable = false;
+
+        let picked = pick_cad_object(
+            ray,
+            800.0,
+            &cam_state,
+            &disp,
+            &[(e_locked, &obj_locked, &gtf, &cube_topo), (e_hit, &obj_ok, &gtf, &cube_topo)],
+        );
+        assert_eq!(picked, Some(e_hit));
+
+        obj_ok.visible = false;
+        let picked_hidden = pick_cad_object(
+            ray,
+            800.0,
+            &cam_state,
+            &disp,
+            &[(e_hit, &obj_ok, &gtf, &cube_topo)],
+        );
+        assert_eq!(picked_hidden, None);
     }
 }
