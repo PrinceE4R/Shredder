@@ -9,6 +9,7 @@ use bevy_egui::{
 use egui_phosphor::fill as icons;
 
 use crate::backdrop_blur::BlurBackdropTarget;
+use crate::hdri::{GlobalHdriState, HdriAction, HdriActionQueue, HdriPreviewTextures, HdriToastQueue};
 use crate::svg::rasterize_svg_to_image;
 use crate::ui::{
     ColorPickerOutcome, ExpandMode, GlobalColorPickerState, ShredderAccent, ShredderButton,
@@ -16,7 +17,7 @@ use crate::ui::{
     apply_theme_state, metrics, palette, save_theme_settings, show_global_color_picker_dialog,
     show_menu_popup, text_font, theme::vertical_gradient_shape,
 };
-use crate::view_cube::render_viewport_toolbar;
+use crate::view_cube::{HdriToolbarContext, render_viewport_toolbar};
 use crate::viewport::{ViewPreset, ViewportCameraState, ViewportDisplayState, ViewportInputGate};
 
 const LOGO_SVG: &str = include_str!("../assets/logos/ShredderLogo.svg");
@@ -64,6 +65,7 @@ pub struct WindowChromeState {
     pub color_picker_prev_override: Option<Option<[u8; 3]>>,
     pub workspace_mode: usize,
     pub global_mat_search: String,
+    pub global_hdri_search: String,
     pub directory_search: String,
     pub renaming_entity: Option<Entity>,
     pub rename_buf: String,
@@ -155,6 +157,21 @@ pub struct UiFrameCache {
     last_theme: Option<ShredderThemeState>,
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct UiTextureParams<'w> {
+    brand: Option<Res<'w, BrandTextures>>,
+    mat_previews: Option<Res<'w, MaterialPreviewTextures>>,
+    blur_target: Option<Res<'w, BlurBackdropTarget>>,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct HdriUiParams<'w> {
+    state: Option<Res<'w, GlobalHdriState>>,
+    previews: Option<Res<'w, HdriPreviewTextures>>,
+    actions: Option<ResMut<'w, HdriActionQueue>>,
+    toasts: Option<ResMut<'w, HdriToastQueue>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn viewport_ui_system(
     mut contexts: EguiContexts,
@@ -162,9 +179,8 @@ pub fn viewport_ui_system(
     mut chrome: ResMut<WindowChromeState>,
     mut theme: ResMut<ShredderThemeState>,
     mut ui_cache: Local<UiFrameCache>,
-    brand: Option<Res<BrandTextures>>,
-    mat_previews: Option<Res<MaterialPreviewTextures>>,
-    blur_target: Option<Res<BlurBackdropTarget>>,
+    tex_params: UiTextureParams,
+    mut hdri_params: HdriUiParams,
     mut cam_state: ResMut<ViewportCameraState>,
     mut display_state: ResMut<ViewportDisplayState>,
     mut global_material: ResMut<GlobalMaterialState>,
@@ -174,6 +190,9 @@ pub fn viewport_ui_system(
     mut gate: ResMut<ViewportInputGate>,
     mut app_exit: MessageWriter<AppExit>,
 ) -> Result {
+    let brand = tex_params.brand;
+    let mat_previews = tex_params.mat_previews;
+    let blur_target = tex_params.blur_target;
     let ctx = contexts.ctx_mut()?;
     gate.pointer_over_ui = false;
     let mut theme_copy = *theme;
@@ -400,6 +419,7 @@ pub fn viewport_ui_system(
     let cube_d = (vp_h * 0.098).clamp(72.0, 90.0);
     let strip_top = top_h + (margin * 0.85).max(8.0);
     let chrome_ref = &mut *chrome;
+    let mut pending_hdri_actions: Vec<HdriAction> = Vec::new();
     let [mode_rect, right_controls_rect] = render_viewport_toolbar(
         ctx,
         pos2(vp.left(), strip_top),
@@ -413,10 +433,21 @@ pub fn viewport_ui_system(
         &mut mat_copy,
         mat_previews.as_deref(),
         &mut chrome_ref.global_mat_search,
+        HdriToolbarContext {
+            state: hdri_params.state.as_deref(),
+            previews: hdri_params.previews.as_deref(),
+            actions: Some(&mut pending_hdri_actions),
+            search: &mut chrome_ref.global_hdri_search,
+        },
         &mut cam_copy,
         &mut disp_copy,
         &mut gate,
     );
+    if !pending_hdri_actions.is_empty()
+        && let Some(ref mut q) = hdri_params.actions
+    {
+        q.pending.extend(pending_hdri_actions);
+    }
     ui_rects.push(mode_rect);
     ui_rects.push(right_controls_rect);
 
@@ -687,6 +718,16 @@ pub fn viewport_ui_system(
                 chrome.color_picker_target = ColorPickerTarget::ThemePrimary;
                 chrome.color_picker_prev_override = None;
             }
+        }
+    }
+    if hdri_params
+        .toasts
+        .as_ref()
+        .is_some_and(|t| !t.items.is_empty())
+        && let Some(ref mut tq) = hdri_params.toasts
+    {
+        for (msg, acc) in tq.items.drain(..) {
+            chrome.toasts.push(ctx, icons::IMAGE, msg, acc);
         }
     }
     chrome.toasts.show(ctx);

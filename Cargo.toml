@@ -7,4 +7,7 @@ edition = "2024"
 bevy = "0.20"
 bevy_egui = "0.43"
 egui-phosphor = { version = "0.14", default-features = false, features = ["fill"] }
+half = "2"
+image = { version = "0.25", default-features = false, features = ["exr", "hdr"] }
+rfd = { version = "0.17", default-features = false }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

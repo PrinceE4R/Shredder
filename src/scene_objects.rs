@@ -187,7 +187,7 @@ impl CadSceneObject {
             self.created_time_24h,
             self.created_date_short,
             mat.name(),
-            mat.short_name(),
+            mat.search_keywords(),
             vis_word,
             sel_word,
             extra_words

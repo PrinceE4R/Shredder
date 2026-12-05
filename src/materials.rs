@@ -22,7 +22,7 @@ const CAD_SURFACE_WGSL: &str = include_str!("../assets/shaders/cad_surface.wgsl"
 pub const CAD_SURFACE_SHADER_HANDLE: Handle<Shader> =
     bevy::asset::uuid_handle!("4c8a1f3d-27b9-4e11-b86d-50a2c7e3190f");
 
-/// All surface & analysis materials listed in `guide_res/Materials.txt`.
+/// All surface & analysis materials available in SHREDDER.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum CadMaterialKind {
@@ -40,13 +40,15 @@ pub enum CadMaterialKind {
     CheckNormalMatcap = 10,
     GaussianK = 11,
     MeanH = 12,
+    ReflectivePolycarbonate = 13,
 }
 
 impl CadMaterialKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Default,
         Self::SculptClay,
         Self::AluminiumSteel,
+        Self::ReflectivePolycarbonate,
         Self::BronzeGold,
         Self::RainbowMetalLight,
         Self::RainbowMetalDark,
@@ -68,35 +70,42 @@ impl CadMaterialKind {
         match self {
             Self::Default => "Default",
             Self::SculptClay => "Sculpt Clay",
-            Self::AluminiumSteel => "Solid metallic/ Aluminium Steel",
-            Self::BronzeGold => "Bronze-Gold",
-            Self::RainbowMetalLight => "Rainbow Metal Light (Iridescent SilverMetal)",
-            Self::RainbowMetalDark => "Rainbow Metal Dark (Iridescent DarkSilverMetal)",
-            Self::GreenPlastic => "Green plastic",
-            Self::DarkRubber => "Dark Rubber",
-            Self::RainbowGlass => "Rainbow Glass (Dispersion)",
-            Self::ZebraStripes => "Zebra Stripes/Surface Analyser",
-            Self::CheckNormalMatcap => "Check Normal Matcap",
+            Self::AluminiumSteel => "Brushed Steel",
+            Self::ReflectivePolycarbonate => "Reflective Poly",
+            Self::BronzeGold => "Bronze Gold",
+            Self::RainbowMetalLight => "Prism Silver",
+            Self::RainbowMetalDark => "Prism Obsidian",
+            Self::GreenPlastic => "Emerald Gloss",
+            Self::DarkRubber => "Matte Rubber",
+            Self::RainbowGlass => "Prism Glass",
+            Self::ZebraStripes => "Zebra Iso",
+            Self::CheckNormalMatcap => "Normal Map",
             Self::GaussianK => "Gaussian K",
             Self::MeanH => "Mean H",
         }
     }
 
     pub const fn short_name(self) -> &'static str {
+        self.name()
+    }
+
+    /// Extra keywords matched by material & object search bars alongside [`Self::name`].
+    pub const fn search_keywords(self) -> &'static str {
         match self {
-            Self::Default => "Default",
-            Self::SculptClay => "Sculpt Clay",
-            Self::AluminiumSteel => "Aluminium Steel",
-            Self::BronzeGold => "Bronze-Gold",
-            Self::RainbowMetalLight => "Rainbow Metal Light",
-            Self::RainbowMetalDark => "Rainbow Metal Dark",
-            Self::GreenPlastic => "Green plastic",
-            Self::DarkRubber => "Dark Rubber",
-            Self::RainbowGlass => "Rainbow Glass",
-            Self::ZebraStripes => "Zebra Stripes",
-            Self::CheckNormalMatcap => "Check Normal Matcap",
-            Self::GaussianK => "Gaussian K",
-            Self::MeanH => "Mean H",
+            Self::Default => "studio matte grey",
+            Self::SculptClay => "terracotta clay sculpt",
+            Self::AluminiumSteel => "solid metallic aluminium steel brushed",
+            Self::ReflectivePolycarbonate => "reflective polycarbonate metallic chrome mirror hdri",
+            Self::BronzeGold => "bronze gold brass metallic",
+            Self::RainbowMetalLight => "rainbow metal light iridescent silver",
+            Self::RainbowMetalDark => "rainbow metal dark iridescent obsidian",
+            Self::GreenPlastic => "green plastic emerald gloss polymer",
+            Self::DarkRubber => "dark rubber matte black",
+            Self::RainbowGlass => "rainbow glass dispersion clearcoat crystal",
+            Self::ZebraStripes => "zebra stripes surface analyser curvature",
+            Self::CheckNormalMatcap => "check normal matcap normals",
+            Self::GaussianK => "gaussian curvature k heatmap",
+            Self::MeanH => "mean curvature h heatmap",
         }
     }
 
@@ -114,8 +123,10 @@ pub struct CadMatUniform {
     pub cam_fwd_kind: Vec4,
     /// `(cam_right.xyz, selected_highlight)`
     pub cam_right_sel: Vec4,
-    /// `(cam_up.xyz, 1.0)`
+    /// `(cam_up.xyz, env_max_mip)`
     pub cam_up_pad: Vec4,
+    /// `(env_intensity, env_rotation_rad, env_exposure, has_env)`
+    pub env_params: Vec4,
 }
 
 impl Default for CadMatUniform {
@@ -124,7 +135,8 @@ impl Default for CadMatUniform {
             cam_pos_ortho: Vec4::new(3.0, -3.0, 4.0, 1.0),
             cam_fwd_kind: Vec4::new(-0.5, 0.5, -0.7, 0.0),
             cam_right_sel: Vec4::new(0.7, 0.7, 0.0, 0.0),
-            cam_up_pad: Vec4::new(-0.5, 0.5, 0.7, 1.0),
+            cam_up_pad: Vec4::new(-0.5, 0.5, 0.7, 8.0),
+            env_params: Vec4::new(1.0, 0.0, 1.0, 0.0),
         }
     }
 }
@@ -133,6 +145,9 @@ impl Default for CadMatUniform {
 pub struct CadSurfaceMaterial {
     #[uniform(0)]
     pub uniform: CadMatUniform,
+    #[texture(1)]
+    #[sampler(2)]
+    pub env_texture: Handle<Image>,
 }
 
 impl Material for CadSurfaceMaterial {
@@ -182,15 +197,16 @@ pub fn setup_material_previews(
     mut images: ResMut<Assets<Image>>,
     mut egui_user_textures: ResMut<EguiUserTextures>,
 ) {
-    let mut handles = Vec::with_capacity(CadMaterialKind::ALL.len());
-    let mut egui_ids = Vec::with_capacity(CadMaterialKind::ALL.len());
+    let count = CadMaterialKind::ALL.len();
+    let mut handles = vec![Handle::default(); count];
+    let mut egui_ids = vec![TextureId::default(); count];
 
     for kind in CadMaterialKind::ALL {
         let img = rasterize_material_sphere_preview(kind, 96);
         let handle = images.add(img);
         let tid = egui_user_textures.add_image(EguiTextureHandle::Strong(handle.clone()));
-        handles.push(handle);
-        egui_ids.push(tid);
+        handles[kind.index()] = handle;
+        egui_ids[kind.index()] = tid;
     }
 
     commands.insert_resource(MaterialPreviewTextures { handles, egui_ids });
@@ -387,6 +403,18 @@ fn shade_preview_sample(
             let s = spec_with(24.0, 0.14);
             (c * (0.64 + 0.40 * diff) + Vec3::splat(s * 0.5), 1.0)
         }
+        CadMaterialKind::ReflectivePolycarbonate => {
+            let s = spec_with(84.0, 0.72);
+            let r = (-v).reflect(n);
+            let sky_band = (0.5 + 0.5 * (r.z * 0.8 + r.y * 0.35)).clamp(0.0, 1.0);
+            let softbox = (r.x + 0.25).abs() * 0.6 + (r.z - 0.55).abs() * 1.4;
+            let env_col = Vec3::new(0.14, 0.16, 0.20)
+                .lerp(Vec3::new(0.62, 0.69, 0.78), sky_band.powf(1.4))
+                + Vec3::splat((1.0 - softbox.clamp(0.0, 1.0)).powf(3.0) * 0.36);
+            let base = Vec3::new(0.16, 0.175, 0.20) * (0.42 + 0.52 * diff);
+            let refl = env_col * (0.34 + 0.52 * fres);
+            (base.lerp(refl, 0.72) + Vec3::splat(s * 0.85), 1.0)
+        }
     }
 }
 
@@ -416,6 +444,7 @@ pub fn paint_material_sphere_preview(
             CadMaterialKind::BronzeGold => Color32::from_rgb(194, 146, 68),
             CadMaterialKind::GreenPlastic => Color32::from_rgb(24, 158, 72),
             CadMaterialKind::DarkRubber => Color32::from_rgb(36, 38, 42),
+            CadMaterialKind::ReflectivePolycarbonate => Color32::from_rgb(84, 92, 104),
             _ => Color32::from_rgb(148, 150, 156),
         };
         ui.painter().circle_filled(center, radius, fallback);
@@ -458,7 +487,7 @@ pub fn render_material_picker_list(
                 let name = kind.name();
                 if !q.is_empty()
                     && !name.to_lowercase().contains(&q)
-                    && !kind.short_name().to_lowercase().contains(&q)
+                    && !kind.search_keywords().contains(&q)
                 {
                     continue;
                 }
@@ -539,4 +568,33 @@ pub fn register_cad_surface_shader(app: &mut App) {
     );
     app.add_plugins(MaterialPlugin::<CadSurfaceMaterial>::default())
         .add_systems(Startup, setup_material_previews);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_materials_have_short_distinct_names_and_reflective_poly_exists() {
+        assert_eq!(CadMaterialKind::ALL.len(), 14);
+        let mut names = std::collections::HashSet::new();
+        let mut indices = std::collections::HashSet::new();
+        for kind in CadMaterialKind::ALL {
+            assert!(
+                kind.name().len() <= 16,
+                "material name '{}' should be concise",
+                kind.name()
+            );
+            assert!(names.insert(kind.name()));
+            assert!(indices.insert(kind.index()));
+            let preview = rasterize_material_sphere_preview(kind, 32);
+            assert_eq!(preview.width(), 32);
+            assert_eq!(preview.height(), 32);
+        }
+        assert!(
+            CadMaterialKind::ReflectivePolycarbonate
+                .search_keywords()
+                .contains("polycarbonate")
+        );
+    }
 }

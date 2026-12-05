@@ -1,5 +1,6 @@
 pub mod app_ui;
 pub mod backdrop_blur;
+pub mod hdri;
 pub mod materials;
 pub mod scene_objects;
 pub mod svg;

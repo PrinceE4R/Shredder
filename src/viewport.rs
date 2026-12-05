@@ -18,6 +18,9 @@ use bevy::{
 use bevy_egui::{EguiContexts, EguiStartupSet, egui::Pos2};
 
 use crate::{
+    hdri::{
+        self, GlobalHdriState, HdriBackdropMaterial, HdriBackdropUniform,
+    },
     materials::{self, CadMatUniform, CadSurfaceMaterial},
     scene_objects::{
         CadObjectAction, CadObjectActionQueue, CadObjectKind, CadObjectOverlays, CadObjectSequence,
@@ -43,6 +46,7 @@ impl Plugin for ShredderViewportPlugin {
         );
 
         materials::register_cad_surface_shader(app);
+        hdri::register_hdri_plugin(app);
 
         app.add_plugins(MaterialPlugin::<ThinGridMaterial>::default())
             .init_resource::<ViewportCameraState>()
@@ -55,7 +59,9 @@ impl Plugin for ShredderViewportPlugin {
             .init_resource::<ViewportDragSession>()
             .add_systems(
                 PreStartup,
-                setup_viewport_scene.before(EguiStartupSet::InitContexts),
+                setup_viewport_scene
+                    .after(hdri::setup_hdri_resources)
+                    .before(EguiStartupSet::InitContexts),
             )
             .add_systems(
                 Update,
@@ -681,13 +687,19 @@ pub fn orientation_for_view_dir(dir: Vec3) -> Quat {
 #[derive(Component)]
 pub struct MainViewportCamera;
 
+#[derive(Component)]
+struct HdriBackdropTag;
+
+#[allow(clippy::too_many_arguments)]
 fn setup_viewport_scene(
     mut commands: Commands,
     theme: Option<Res<ShredderThemeState>>,
+    hdri: Option<Res<GlobalHdriState>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut std_materials: ResMut<Assets<StandardMaterial>>,
     mut cad_materials: ResMut<Assets<CadSurfaceMaterial>>,
     mut grid_materials: ResMut<Assets<ThinGridMaterial>>,
+    mut backdrop_materials: ResMut<Assets<HdriBackdropMaterial>>,
     mut gizmo_store: ResMut<GizmoConfigStore>,
     mut seq: ResMut<CadObjectSequence>,
 ) {
@@ -741,6 +753,12 @@ fn setup_viewport_scene(
     };
     commands.insert_resource(shared.clone());
 
+    let env_tex = hdri
+        .as_ref()
+        .map(|h| h.env_texture.clone())
+        .unwrap_or_default();
+    let full_env = hdri.as_ref().is_some_and(|h| h.full_viewport_env);
+
     // Initial startup object: exact creation timestamp captured at app open
     let cube_mesh = Mesh::from(Cuboid::new(1.8, 1.8, 1.8));
     let cube_obj = CadSceneObject::new("Cube", CadObjectKind::PackedSolid, seq.next());
@@ -753,6 +771,7 @@ fn setup_viewport_scene(
         cube_obj,
         cube_mesh,
         Transform::IDENTITY,
+        env_tex.clone(),
     );
 
     // Infinite dynamically-resizing XY ground grid + X/Y axes (Z-up: rotate XZ plane into XY plane)
@@ -762,6 +781,23 @@ fn setup_viewport_scene(
         Mesh3d(meshes.add(Plane3d::default().mesh().size(1.0, 1.0))),
         MeshMaterial3d(grid_materials.add(ThinGridMaterial::default())),
         Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)).with_scale(Vec3::new(88.0, 1.0, 88.0)),
+    ));
+
+    // Full-viewport 360 HDRI sky backdrop quad (active when full_viewport_env is enabled)
+    commands.spawn((
+        HdriBackdropTag,
+        NoFrustumCulling,
+        Mesh3d(meshes.add(Mesh::from(Rectangle::new(1.0, 1.0)))),
+        MeshMaterial3d(backdrop_materials.add(HdriBackdropMaterial {
+            uniform: HdriBackdropUniform::default(),
+            env_texture: env_tex,
+        })),
+        Transform::from_xyz(0.0, 50.0, 0.0),
+        if full_env {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        },
     ));
 
     // Main 3D camera (also carries PrimaryEguiContext automatically), defaulting to Orthographic
@@ -981,7 +1017,10 @@ fn animate_viewport_camera(
 
     if animating {
         redraw.write(RequestRedraw);
-    } else {
+    } else if cam_state.orientation != cam_state.target_orientation
+        || cam_state.pivot != cam_state.target_pivot
+        || cam_state.distance != cam_state.target_distance
+    {
         cam_state.orientation = cam_state.target_orientation;
         cam_state.pivot = cam_state.target_pivot;
         cam_state.distance = cam_state.target_distance;
@@ -1018,25 +1057,121 @@ fn animate_viewport_camera(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_infinite_grid_and_theme(
     mut did_init: Local<bool>,
     cam_state: Res<ViewportCameraState>,
     theme: Res<ShredderThemeState>,
+    hdri: Option<Res<GlobalHdriState>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut clear_color: ResMut<ClearColor>,
-    mut cameras: Query<&mut Camera, With<MainViewportCamera>>,
-    mut grid_query: Query<(&mut Transform, &MeshMaterial3d<ThinGridMaterial>), With<InfiniteGridPlane>>,
+    mut cameras: Query<
+        (&mut Camera, &Transform),
+        (
+            With<MainViewportCamera>,
+            Without<InfiniteGridPlane>,
+            Without<HdriBackdropTag>,
+        ),
+    >,
+    mut grid_query: Query<
+        (&mut Transform, &MeshMaterial3d<ThinGridMaterial>),
+        (With<InfiniteGridPlane>, Without<HdriBackdropTag>),
+    >,
+    mut backdrop_query: Query<
+        (&mut Transform, &MeshMaterial3d<HdriBackdropMaterial>, &mut Visibility),
+        (With<HdriBackdropTag>, Without<InfiniteGridPlane>),
+    >,
     mut grid_materials: ResMut<Assets<ThinGridMaterial>>,
+    mut backdrop_materials: ResMut<Assets<HdriBackdropMaterial>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let pal = ShredderPalette::for_theme_state(&theme);
-    if !*did_init || theme.is_changed() {
+    let full_env = hdri.as_ref().is_some_and(|h| h.full_viewport_env);
+    let hdri_changed = hdri.as_ref().is_some_and(|h| h.is_changed());
+
+    if !*did_init || theme.is_changed() || hdri_changed {
         *did_init = true;
         let bg = color32_to_srgba(pal.canvas_bg, 1.0);
         clear_color.0 = bg;
-        if let Ok(mut cam) = cameras.single_mut() {
+        if let Ok((mut cam, _)) = cameras.single_mut() {
             cam.clear_color = ClearColorConfig::Custom(bg);
         }
         redraw.write(RequestRedraw);
+    }
+
+    let (phys_w, phys_h) = windows
+        .single()
+        .map(|w| (w.physical_width().max(1) as f32, w.physical_height().max(1) as f32))
+        .unwrap_or((1440.0, 900.0));
+    let aspect = (phys_w / phys_h).max(0.1);
+
+    let (cam_pos, cam_rot) = cameras
+        .single()
+        .map(|(_, tf)| (tf.translation, tf.rotation))
+        .unwrap_or_else(|_| {
+            (
+                cam_state.pivot + (cam_state.orientation * Vec3::Z) * cam_state.distance,
+                cam_state.orientation,
+            )
+        });
+    let cam_fwd = cam_rot * Vec3::NEG_Z;
+    let cam_right = cam_rot * Vec3::X;
+    let cam_up = cam_rot * Vec3::Y;
+
+    for (mut bd_tf, bd_mat_h, mut bd_vis) in &mut backdrop_query {
+        let target_vis = if full_env {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+        if *bd_vis != target_vis {
+            *bd_vis = target_vis;
+        }
+        if !full_env {
+            continue;
+        }
+
+        let (sky_dist, tan_half, half_h) = if cam_state.orthographic {
+            let ortho = ortho_for_distance(cam_state.distance);
+            let dist = ortho.far * 0.72;
+            let hh = (cam_state.distance * 0.85).max(1e-4) * 0.5;
+            (dist, 0.43_f32, hh)
+        } else {
+            let persp = perspective_for_distance(cam_state.distance);
+            let dist = persp.far * 0.72;
+            let th = (persp.fov * 0.5).tan();
+            (dist, th, th * dist)
+        };
+        let half_w = half_h * aspect;
+        let next_bd_trans = cam_pos + cam_fwd * sky_dist;
+        let next_bd_scale = Vec3::new(half_w * 2.4, half_h * 2.4, 1.0);
+        if bd_tf.translation != next_bd_trans {
+            bd_tf.translation = next_bd_trans;
+        }
+        if bd_tf.rotation != cam_rot {
+            bd_tf.rotation = cam_rot;
+        }
+        if bd_tf.scale != next_bd_scale {
+            bd_tf.scale = next_bd_scale;
+        }
+
+        if let Some(h) = hdri.as_ref() {
+            let next_bd_u = HdriBackdropUniform {
+                right_aspect: cam_right.extend(aspect),
+                up_tan_fov: cam_up.extend(tan_half),
+                fwd_exposure: cam_fwd.extend(h.env_exposure),
+                screen_params: Vec4::new(phys_w, phys_h, h.env_rotation_rad, h.max_mip_level),
+            };
+            let needs_bd_write = backdrop_materials.get(&bd_mat_h.0).is_some_and(|cur| {
+                cur.uniform != next_bd_u || cur.env_texture != h.env_texture
+            });
+            if needs_bd_write && let Some(mut mat) = backdrop_materials.get_mut(&bd_mat_h.0) {
+                mat.uniform = next_bd_u;
+                if mat.env_texture != h.env_texture {
+                    mat.env_texture = h.env_texture.clone();
+                }
+            }
+        }
     }
 
     let view_scale = (cam_state.distance + cam_state.pivot.z.abs() * 0.25).max(MIN_ZOOM_DISTANCE);
@@ -1045,18 +1180,39 @@ fn sync_infinite_grid_and_theme(
     let focus_x = cam_state.pivot.x;
     let focus_y = cam_state.pivot.y;
     let next_grid_params = Vec4::new(focus_x, focus_y, fade_radius, view_scale);
-    let next_color_params = if theme.light_mode {
-        Vec4::new(1.0, 0.055, 0.118, 0.65)
+    let (next_color_params, next_grid_rgb) = if full_env {
+        let bright_env = hdri.as_ref().is_some_and(|h| h.active_mean_luma >= 0.36);
+        if bright_env {
+            (
+                Vec4::new(1.0, 0.085, 0.18, 0.72),
+                Vec4::new(0.14, 0.16, 0.19, 1.0),
+            )
+        } else {
+            (
+                Vec4::new(0.0, 0.070, 0.155, 0.68),
+                Vec4::new(0.84, 0.88, 0.94, 1.0),
+            )
+        }
     } else {
-        Vec4::new(0.0, 0.048, 0.11, 0.65)
-    };
-    let next_grid_rgb = if theme.accented_mode {
-        let g = lerp_color(pal.text_subtle, pal.text_muted, 0.5);
-        Vec4::new(g.r() as f32 / 255.0, g.g() as f32 / 255.0, g.b() as f32 / 255.0, 1.0)
-    } else if theme.light_mode {
-        Vec4::new(0.32, 0.35, 0.40, 1.0)
-    } else {
-        Vec4::new(0.36, 0.36, 0.38, 1.0)
+        let cp = if theme.light_mode {
+            Vec4::new(1.0, 0.055, 0.118, 0.65)
+        } else {
+            Vec4::new(0.0, 0.048, 0.11, 0.65)
+        };
+        let rgb = if theme.accented_mode {
+            let g = lerp_color(pal.text_subtle, pal.text_muted, 0.5);
+            Vec4::new(
+                g.r() as f32 / 255.0,
+                g.g() as f32 / 255.0,
+                g.b() as f32 / 255.0,
+                1.0,
+            )
+        } else if theme.light_mode {
+            Vec4::new(0.32, 0.35, 0.40, 1.0)
+        } else {
+            Vec4::new(0.36, 0.36, 0.38, 1.0)
+        };
+        (cp, rgb)
     };
 
     for (mut tf, mat_handle) in &mut grid_query {
@@ -1087,12 +1243,19 @@ fn draw_z_axis_gizmo(
     mut gizmos: Gizmos,
     cam_state: Res<ViewportCameraState>,
     theme: Res<ShredderThemeState>,
+    hdri: Option<Res<GlobalHdriState>>,
 ) {
     let view_scale = (cam_state.distance + cam_state.pivot.z.abs() * 0.25).max(MIN_ZOOM_DISTANCE);
     let z_half = (view_scale * 4.5).max(0.002);
     let z_center = cam_state.pivot.z;
 
-    let (blue_strong, blue_fade) = if theme.light_mode {
+    let full_env = hdri.as_ref().is_some_and(|h| h.full_viewport_env);
+    let bright_bg = if full_env {
+        hdri.as_ref().is_some_and(|h| h.active_mean_luma >= 0.36)
+    } else {
+        theme.light_mode
+    };
+    let (blue_strong, blue_fade) = if bright_bg {
         (
             Color::srgba(0.14, 0.44, 0.80, 0.65),
             Color::srgba(0.14, 0.44, 0.80, 0.0),
@@ -1133,13 +1296,17 @@ pub fn spawn_cad_object(
     scene_obj: CadSceneObject,
     mut mesh: Mesh,
     transform: Transform,
+    env_texture: Handle<Image>,
 ) -> Entity {
     let mut topo = CadTopology::from_mesh(&mesh);
     topo.apply_curvature_uvs(&mut mesh);
     topo.source_mesh = Some(mesh.clone());
 
     let surface_mesh_h = meshes.add(mesh);
-    let cad_mat_h = cad_materials.add(CadSurfaceMaterial::default());
+    let cad_mat_h = cad_materials.add(CadSurfaceMaterial {
+        uniform: CadMatUniform::default(),
+        env_texture,
+    });
 
     let wireframe_mesh_h = meshes.add(build_edge_quad_mesh(topo.wireframe_edges.len()));
     let wireframe_mat_h = std_materials.add(StandardMaterial {
@@ -1327,12 +1494,14 @@ fn make_unique_copy_name(base: &str, existing: &[String]) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn handle_cad_object_actions(
     mut commands: Commands,
     mut queue: ResMut<CadObjectActionQueue>,
     mut seq: ResMut<CadObjectSequence>,
     mut cam_state: ResMut<ViewportCameraState>,
     shared: Option<Res<CadSharedPrimitives>>,
+    hdri: Option<Res<GlobalHdriState>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut std_materials: ResMut<Assets<StandardMaterial>>,
     mut cad_materials: ResMut<Assets<CadSurfaceMaterial>>,
@@ -1403,6 +1572,7 @@ fn handle_cad_object_actions(
                         dup,
                         src_mesh,
                         new_tf,
+                        hdri.as_ref().map(|h| h.env_texture.clone()).unwrap_or_default(),
                     );
                     redraw.write(RequestRedraw);
                 }
@@ -1711,6 +1881,7 @@ fn sync_cad_objects_and_overlays(
     global_mat: Res<GlobalMaterialState>,
     cam_state: Res<ViewportCameraState>,
     theme: Res<ShredderThemeState>,
+    hdri: Option<Res<GlobalHdriState>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     cam_query: Query<&Transform, (With<MainViewportCamera>, Without<CadVertexBallTag>)>,
     mut obj_query: Query<(
@@ -1785,6 +1956,16 @@ fn sync_cad_objects_and_overlays(
         }
 
         let mat_kind = obj.effective_material(global_mat.active);
+        let (max_mip, env_rot, env_exp, has_env, active_env_tex) = match hdri.as_ref() {
+            Some(h) => (
+                h.max_mip_level,
+                h.env_rotation_rad,
+                h.env_exposure,
+                1.0_f32,
+                Some(h.env_texture.clone()),
+            ),
+            None => (8.0, 0.0, 1.0, 0.0, None),
+        };
         let next_u = CadMatUniform {
             cam_pos_ortho: Vec4::new(
                 cam_pos.x,
@@ -1799,16 +1980,24 @@ fn sync_cad_objects_and_overlays(
                 cam_right.z,
                 if obj.selected { 1.0 } else { 0.0 },
             ),
-            cam_up_pad: Vec4::new(cam_up.x, cam_up.y, cam_up.z, 1.0),
+            cam_up_pad: Vec4::new(cam_up.x, cam_up.y, cam_up.z, max_mip),
+            env_params: Vec4::new(1.0, env_rot, env_exp, has_env),
         };
         let needs_mat_write = cad_materials.get(&cad_mat_h.0).is_some_and(|cur| {
             cur.uniform.cam_pos_ortho != next_u.cam_pos_ortho
                 || cur.uniform.cam_fwd_kind != next_u.cam_fwd_kind
                 || cur.uniform.cam_right_sel != next_u.cam_right_sel
                 || cur.uniform.cam_up_pad != next_u.cam_up_pad
+                || cur.uniform.env_params != next_u.env_params
+                || active_env_tex
+                    .as_ref()
+                    .is_some_and(|t| cur.env_texture != *t)
         });
         if needs_mat_write && let Some(mut mat) = cad_materials.get_mut(&cad_mat_h.0) {
             mat.uniform = next_u;
+            if let Some(t) = active_env_tex {
+                mat.env_texture = t;
+            }
         }
 
         let model = gtf.to_matrix();

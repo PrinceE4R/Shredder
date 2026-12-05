@@ -7,6 +7,10 @@ use bevy_egui::egui::{
 };
 use egui_phosphor::fill as icons;
 
+use crate::hdri::{
+    GlobalHdriState, HdriAction, HdriPreviewTextures, paint_hdri_sphere_preview,
+    render_hdri_picker_list,
+};
 use crate::materials::{
     CadMaterialKind, MaterialPreviewTextures, paint_material_sphere_preview,
     render_material_picker_list,
@@ -160,15 +164,22 @@ fn build_chamfer_facets() -> Vec<ViewCubeFacet> {
     facets
 }
 
+pub struct HdriToolbarContext<'a> {
+    pub state: Option<&'a GlobalHdriState>,
+    pub previews: Option<&'a HdriPreviewTextures>,
+    pub actions: Option<&'a mut Vec<HdriAction>>,
+    pub search: &'a mut String,
+}
+
 /// Renders the viewport toolbar strip directly below the top bar:
-/// - Left: Workspace mode selector (`Model Mode` dropdown).
+/// - Left: Workspace mode selector (`Model Mode` dropdown) + Global Material button + HDRI button.
 /// - Right: `3D Cube` vertically centered on the far right, with a 5x2 grid immediately to its
 ///   left:
 ///   - Top row: `Front`, `Top`, `Side`, `Flip`, `Anticlockwise`
 ///   - Bottom row: `Vertices`, `Boundary Edges`, `Wireframe Edges`, `Show Surfaces`, `Clockwise`
 /// All morph buttons use `ExpandMode::FromCenter` and the top bar's button size/spacing so
 /// icons unfold in place without moving neighbors.
-/// Returns `[mode_and_material_rect, right_controls_rect]` for viewport pointer gating.
+/// Returns `[left_controls_rect, right_controls_rect]` for viewport pointer gating.
 #[allow(clippy::too_many_arguments)]
 pub fn render_viewport_toolbar(
     ctx: &egui::Context,
@@ -183,6 +194,7 @@ pub fn render_viewport_toolbar(
     global_material: &mut CadMaterialKind,
     mat_previews: Option<&MaterialPreviewTextures>,
     mat_search: &mut String,
+    hdri: HdriToolbarContext<'_>,
     cam_state: &mut ViewportCameraState,
     display: &mut ViewportDisplayState,
     gate: &mut ViewportInputGate,
@@ -196,9 +208,19 @@ pub fn render_viewport_toolbar(
     let mode_w = (full_width * 0.14).clamp(128.0, 156.0);
     let mat_btn_d = metrics::DROPDOWN_HEIGHT;
     let mat_gap = 10.0;
+    let hdri_btn_d = metrics::DROPDOWN_HEIGHT;
+    let hdri_gap = 10.0;
     let center_gap = 20.0;
-    let avail_right =
-        (full_width - left_pad - mode_w - mat_gap - mat_btn_d - center_gap - right_pad).max(160.0);
+    let avail_right = (full_width
+        - left_pad
+        - mode_w
+        - mat_gap
+        - mat_btn_d
+        - hdri_gap
+        - hdri_btn_d
+        - center_gap
+        - right_pad)
+        .max(160.0);
     let eff_spacing = ((avail_right - 5.0 * btn_h - actual_cube_d) / 5.0).clamp(8.0, btn_spacing);
     let grid_w = 5.0 * btn_h + 4.0 * eff_spacing;
     let active_preset = cam_state.nearest_preset();
@@ -209,13 +231,21 @@ pub fn render_viewport_toolbar(
     let mut max_right_x = bar_rect.right() - right_pad;
     let pal = active_palette(ctx);
     let mat_popup_id = egui::Id::new("viewport_global_material_popup");
+    let hdri_popup_id = egui::Id::new("viewport_hdri_popup");
 
-    let left_cluster_w = mode_w + mat_gap + mat_btn_d;
+    let left_cluster_w = mode_w + mat_gap + mat_btn_d + hdri_gap + hdri_btn_d;
     let left_cluster_h = metrics::DROPDOWN_HEIGHT;
     let left_origin = pos2(
         bar_rect.left() + left_pad,
         bar_rect.center().y - left_cluster_h * 0.5,
     );
+
+    let HdriToolbarContext {
+        state: hdri_state,
+        previews: hdri_previews,
+        actions: mut hdri_actions,
+        search: hdri_search,
+    } = hdri;
 
     egui::Area::new("shredder_viewport_toolbar_left".into())
         .order(egui::Order::Middle)
@@ -282,7 +312,7 @@ pub fn render_viewport_toolbar(
                         .gap(8.0)
                         .width(mat_popup_w)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .frame(mat_menu_frame)
+                        .frame(mat_menu_frame.clone())
                         .show(|ui| {
                             ui.label(
                                 egui::RichText::new("GLOBAL MATERIAL")
@@ -308,7 +338,106 @@ pub fn render_viewport_toolbar(
                         }
                     }
 
-                    left_controls_rect = mode_resp.rect.union(mat_rect);
+                    ui.add_space(hdri_gap);
+
+                    // HDRI Environment selector circle right beside Global Material
+                    let hdri_is_open = egui::Popup::is_id_open(ui.ctx(), hdri_popup_id);
+                    let (hdri_rect, hdri_resp) =
+                        ui.allocate_exact_size(vec2(hdri_btn_d, hdri_btn_d), Sense::click());
+                    if hdri_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let full_env_active = hdri_state
+                        .is_some_and(|h| h.full_viewport_env);
+                    let hdri_hover_t = ui.ctx().animate_bool_with_time(
+                        hdri_popup_id.with("hover_ring"),
+                        hdri_resp.hovered() || hdri_is_open,
+                        0.16,
+                    );
+                    let hdri_circle_bg = lerp_color(pal.surface, pal.surface_hover, hdri_hover_t);
+                    ui.painter().circle_filled(
+                        hdri_rect.center(),
+                        hdri_btn_d * 0.5,
+                        hdri_circle_bg,
+                    );
+                    let ring_alpha = if hdri_hover_t > 0.01 {
+                        hdri_hover_t
+                    } else if full_env_active {
+                        0.72
+                    } else {
+                        0.0
+                    };
+                    if ring_alpha > 0.01 {
+                        ui.painter().circle_stroke(
+                            hdri_rect.center(),
+                            hdri_btn_d * 0.5 - 1.0,
+                            Stroke::new(2.0, pal.accent_primary.gamma_multiply(ring_alpha)),
+                        );
+                    }
+                    let (active_hdri_id, fallback_col, active_name) = match hdri_state {
+                        Some(h) => (
+                            h.active_id.as_str(),
+                            h.active_fallback_color(),
+                            h.active_display_name().to_owned(),
+                        ),
+                        None => (
+                            "builtin:brown_photostudio_02_1k.exr",
+                            Color32::from_rgb(138, 146, 158),
+                            "Studio".to_owned(),
+                        ),
+                    };
+                    paint_hdri_sphere_preview(
+                        ui,
+                        hdri_rect.center(),
+                        hdri_btn_d * 0.38,
+                        active_hdri_id,
+                        fallback_col,
+                        hdri_previews,
+                    );
+
+                    let mode_tag = if full_env_active {
+                        "Full Viewport"
+                    } else {
+                        "Only Reflections"
+                    };
+                    let hdri_resp = hdri_resp.on_hover_text(format!(
+                        "HDRI Environment: {active_name} ({mode_tag})"
+                    ));
+
+                    let hdri_popup_w = 276.0;
+                    if let Some(h_state) = hdri_state
+                        && let Some(pop_resp) = egui::Popup::menu(&hdri_resp)
+                            .id(hdri_popup_id)
+                            .align(egui::RectAlign::BOTTOM_START)
+                            .gap(8.0)
+                            .width(hdri_popup_w)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .frame(mat_menu_frame)
+                            .show(|ui| {
+                                let mut fallback_vec = Vec::new();
+                                let act_vec = hdri_actions.as_deref_mut().unwrap_or(&mut fallback_vec);
+                                if !h_state.thumbs_requested {
+                                    act_vec.push(HdriAction::EnsureThumbnails);
+                                }
+                                if render_hdri_picker_list(
+                                    ui,
+                                    h_state,
+                                    act_vec,
+                                    hdri_previews,
+                                    hdri_search,
+                                    hdri_popup_w - 16.0,
+                                    270.0,
+                                ) {
+                                    ui.close();
+                                }
+                            })
+                    {
+                        if pop_resp.response.hovered() || ui.ctx().is_pointer_over_egui() {
+                            gate.pointer_over_ui = true;
+                        }
+                    }
+
+                    left_controls_rect = mode_resp.rect.union(mat_rect).union(hdri_rect);
                 },
             );
         });
@@ -725,6 +854,7 @@ mod tests {
         let mut mode = 0usize;
         let mut mat_kind = CadMaterialKind::Default;
         let mut mat_search = String::new();
+        let mut hdri_search = String::new();
         let mut cam = ViewportCameraState::default();
         let mut display = ViewportDisplayState::default();
         let mut gate = ViewportInputGate::default();
@@ -753,6 +883,12 @@ mod tests {
                     &mut mat_kind,
                     None,
                     &mut mat_search,
+                    HdriToolbarContext {
+                        state: None,
+                        previews: None,
+                        actions: None,
+                        search: &mut hdri_search,
+                    },
                     &mut cam,
                     &mut display,
                     &mut gate,
@@ -773,6 +909,7 @@ mod tests {
         let mut mode = 0usize;
         let mut mat_kind = CadMaterialKind::Default;
         let mut mat_search = String::new();
+        let mut hdri_search = String::new();
         let mut cam = ViewportCameraState::default();
         let mut display = ViewportDisplayState::default();
         let mut gate = ViewportInputGate::default();
@@ -784,6 +921,7 @@ mod tests {
                          mode: &mut usize,
                          mat_kind: &mut CadMaterialKind,
                          mat_search: &mut String,
+                         hdri_search: &mut String,
                          gate: &mut ViewportInputGate| {
             let mut rects = [Rect::NOTHING; 2];
             let mut out = ctx.run_ui(
@@ -809,6 +947,12 @@ mod tests {
                         mat_kind,
                         None,
                         mat_search,
+                        HdriToolbarContext {
+                            state: None,
+                            previews: None,
+                            actions: None,
+                            search: hdri_search,
+                        },
                         cam,
                         display,
                         gate,
@@ -827,6 +971,7 @@ mod tests {
             &mut mode,
             &mut mat_kind,
             &mut mat_search,
+            &mut hdri_search,
             &mut gate,
         );
         assert!(
@@ -847,6 +992,7 @@ mod tests {
             &mut mode,
             &mut mat_kind,
             &mut mat_search,
+            &mut hdri_search,
             &mut gate,
         );
         assert!((idle_rects[0].left() - hover_rects[0].left()).abs() < 0.1);
@@ -863,6 +1009,7 @@ mod tests {
         let mut mode = 0usize;
         let mut mat_kind = CadMaterialKind::Default;
         let mut mat_search = String::new();
+        let mut hdri_search = String::new();
         let mut cam = ViewportCameraState::default();
         let mut display = ViewportDisplayState::default();
         let mut gate = ViewportInputGate::default();
@@ -889,6 +1036,12 @@ mod tests {
                     &mut mat_kind,
                     None,
                     &mut mat_search,
+                    HdriToolbarContext {
+                        state: None,
+                        previews: None,
+                        actions: None,
+                        search: &mut hdri_search,
+                    },
                     &mut cam,
                     &mut display,
                     &mut gate,
@@ -949,6 +1102,7 @@ mod tests {
         let mut mode = 0usize;
         let mut mat_kind = CadMaterialKind::Default;
         let mut mat_search = String::new();
+        let mut hdri_search = String::new();
         let mut cam = ViewportCameraState::default();
         let mut display = ViewportDisplayState::default();
         let mut gate = ViewportInputGate::default();
@@ -975,6 +1129,12 @@ mod tests {
                     &mut mat_kind,
                     None,
                     &mut mat_search,
+                    HdriToolbarContext {
+                        state: None,
+                        previews: None,
+                        actions: None,
+                        search: &mut hdri_search,
+                    },
                     &mut cam,
                     &mut display,
                     &mut gate,
@@ -1007,6 +1167,12 @@ mod tests {
                     &mut mat_kind,
                     None,
                     &mut mat_search,
+                    HdriToolbarContext {
+                        state: None,
+                        previews: None,
+                        actions: None,
+                        search: &mut hdri_search,
+                    },
                     &mut cam,
                     &mut display,
                     &mut gate,
