@@ -130,18 +130,6 @@ impl<'a> ShredderSlider<'a> {
                 }
             }
 
-            if response.hovered() {
-                let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-                if scroll.abs() > 0.1 {
-                    let delta = (scroll / 240.0) * (max - min) * 0.05;
-                    let new_val = (*self.value + delta).clamp(min.min(max), min.max(max));
-                    if (new_val - *self.value).abs() > f32::EPSILON {
-                        *self.value = new_val;
-                        response.mark_changed();
-                    }
-                }
-            }
-
             if response.has_focus() {
                 let step = (max - min) * 0.02;
                 let left = ui.ctx().input(|i| i.key_pressed(Key::ArrowLeft));
@@ -220,5 +208,60 @@ impl<'a> ShredderSlider<'a> {
         }
 
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::setup_shredder_ui;
+
+    #[test]
+    fn mouse_wheel_scroll_over_hovered_slider_never_alters_value() {
+        let ctx = egui::Context::default();
+        setup_shredder_ui(&ctx);
+        let mut val = 4.25_f32;
+        let mut slider_center = Pos2::ZERO;
+
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let resp = ShredderSlider::new(&mut val, 0.0..=10.0)
+                    .width(240.0)
+                    .show(ui);
+                slider_center = resp.rect.center();
+            },
+        );
+        out1.textures_delta.clear();
+
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(slider_center),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, 120.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                ShredderSlider::new(&mut val, 0.0..=10.0)
+                    .width(240.0)
+                    .show(ui);
+            },
+        );
+        out2.textures_delta.clear();
+
+        assert!(
+            (val - 4.25).abs() < 1e-6,
+            "scrolling over hovered slider changed value to {val}"
+        );
     }
 }

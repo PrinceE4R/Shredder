@@ -1,13 +1,17 @@
 [package]
 name = "shredder"
-version = "0.1.0"
+version = "27.1.0"
 edition = "2024"
 
 [dependencies]
 bevy = "0.20"
 bevy_egui = "0.43"
+crc32fast = "1"
 egui-phosphor = { version = "0.14", default-features = false, features = ["fill"] }
+flate2 = "1"
 half = "2"
 image = { version = "0.25", default-features = false, features = ["exr", "hdr"] }
 rfd = { version = "0.17", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

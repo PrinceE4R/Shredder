@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
 use bevy::{app::AppExit, math::CompassOctant, prelude::*};
 use bevy_egui::{
     EguiContexts, EguiTextureHandle, EguiUserTextures,
@@ -10,12 +13,17 @@ use egui_phosphor::fill as icons;
 
 use crate::backdrop_blur::BlurBackdropTarget;
 use crate::hdri::{GlobalHdriState, HdriAction, HdriActionQueue, HdriPreviewTextures, HdriToastQueue};
+use crate::project_file::{
+    ProjectDialogChannel, ProjectDialogResult, ShredderProjectArchive, ShredderProjectFile,
+    load_project_archive, save_project_archive,
+};
 use crate::svg::rasterize_svg_to_image;
 use crate::ui::{
-    ColorPickerOutcome, ExpandMode, GlobalColorPickerState, ShredderAccent, ShredderButton,
-    ShredderDialog, ShredderMenuEntry, ShredderThemeState, ShredderToastQueue, active_palette,
-    apply_theme_state, metrics, palette, save_theme_settings, show_global_color_picker_dialog,
-    show_menu_popup, text_font, theme::vertical_gradient_shape,
+    ColorPickerOutcome, ExpandMode, GlobalColorPickerState, ShredderAccent, ShredderBadge,
+    ShredderButton, ShredderColorPicker, ShredderDialog, ShredderMenuEntry, ShredderThemeState,
+    ShredderToastQueue, active_palette, apply_theme_state, metrics, palette, save_theme_settings,
+    show_global_color_picker_dialog, show_menu_popup, shredder_divider, text_font,
+    theme::vertical_gradient_shape,
 };
 use crate::view_cube::{HdriToolbarContext, render_viewport_toolbar};
 use crate::viewport::{ViewPreset, ViewportCameraState, ViewportDisplayState, ViewportInputGate};
@@ -28,12 +36,11 @@ pub struct ShredderAppUiPlugin;
 impl Plugin for ShredderAppUiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<WindowChromeState>()
+            .init_resource::<ProjectDialogChannel>()
             .add_systems(Startup, setup_brand_textures)
             .add_systems(Update, handle_borderless_window_resize);
     }
 }
-
-use std::collections::HashMap;
 
 use crate::materials::{
     CadMaterialKind, MaterialPreviewTextures, paint_material_sphere_preview,
@@ -51,7 +58,7 @@ use bevy_egui::egui::Stroke;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorPickerTarget {
     #[default]
-    ThemePrimary,
+    None,
     ObjectEdge(Entity),
     ObjectVertex(Entity),
 }
@@ -64,6 +71,8 @@ pub struct WindowChromeState {
     pub color_picker_target: ColorPickerTarget,
     pub color_picker_prev_override: Option<Option<[u8; 3]>>,
     pub workspace_mode: usize,
+    pub current_project_path: Option<PathBuf>,
+    pub project_assets: BTreeMap<String, Vec<u8>>,
     pub global_mat_search: String,
     pub global_hdri_search: String,
     pub directory_search: String,
@@ -172,6 +181,21 @@ pub struct HdriUiParams<'w> {
     toasts: Option<ResMut<'w, HdriToastQueue>>,
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct AppUiMiscParams<'w> {
+    app_exit: MessageWriter<'w, AppExit>,
+    project_dialogs: Option<ResMut<'w, ProjectDialogChannel>>,
+    redraw: Option<MessageWriter<'w, bevy::window::RequestRedraw>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectFileAction {
+    NewScene,
+    OpenDialog,
+    Save,
+    SaveAsDialog,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn viewport_ui_system(
     mut contexts: EguiContexts,
@@ -181,6 +205,7 @@ pub fn viewport_ui_system(
     mut ui_cache: Local<UiFrameCache>,
     tex_params: UiTextureParams,
     mut hdri_params: HdriUiParams,
+    mut misc_params: AppUiMiscParams,
     mut cam_state: ResMut<ViewportCameraState>,
     mut display_state: ResMut<ViewportDisplayState>,
     mut global_material: ResMut<GlobalMaterialState>,
@@ -188,7 +213,6 @@ pub fn viewport_ui_system(
     mut cad_actions: ResMut<CadObjectActionQueue>,
     mut pick_state: ResMut<ViewportObjectPickState>,
     mut gate: ResMut<ViewportInputGate>,
-    mut app_exit: MessageWriter<AppExit>,
 ) -> Result {
     let brand = tex_params.brand;
     let mat_previews = tex_params.mat_previews;
@@ -220,21 +244,18 @@ pub fn viewport_ui_system(
     let mut ui_rects: Vec<Rect> = Vec::with_capacity(6);
 
     // -------------------------------------------------------------------------
-    // 1. TOP BAR (100% opaque, borderless, rounded bottom corners)
+    // 1. TOP BAR (100% opaque, borderless, sharp corners)
     // -------------------------------------------------------------------------
     let top_rect = Rect::from_min_size(vp.min, vec2(vp_w, top_h));
     ui_rects.push(top_rect);
+
+    let mut pending_file_action: Option<ProjectFileAction> = None;
 
     egui::Area::new("shredder_top_bar".into())
         .order(egui::Order::Middle)
         .fixed_pos(top_rect.min)
         .show(ctx, |ui| {
-            let rounding = CornerRadius {
-                nw: 0,
-                ne: 0,
-                sw: 60,
-                se: 60,
-            };
+            let rounding = CornerRadius::ZERO;
             ui.painter().add(vertical_gradient_shape(
                 ctx,
                 top_rect,
@@ -245,8 +266,9 @@ pub fn viewport_ui_system(
 
             let expand_half = btn_h * 0.625;
             let controls_reserve =
-                btn_h * 6.0 + btn_spacing * 5.0 + right_pad + expand_half + 14.0;
+                btn_h * 4.0 + btn_spacing * 3.0 + right_pad + expand_half + 14.0;
             let mut left_cluster_end_x = top_rect.left() + left_pad;
+            let mut theme_btn_resp: Option<egui::Response> = None;
 
             ui.allocate_ui_with_layout(
                 top_rect.size(),
@@ -293,7 +315,8 @@ pub fn viewport_ui_system(
                             &mut cam_copy,
                             &mut theme_copy,
                             &mut chrome,
-                            &mut app_exit,
+                            &mut misc_params.app_exit,
+                            &mut pending_file_action,
                         );
                     } else {
                         left_cluster_end_x = logo_end_x + 14.0;
@@ -311,7 +334,7 @@ pub fn viewport_ui_system(
                             .show(ui)
                             .clicked()
                         {
-                            app_exit.write(AppExit::Success);
+                            misc_params.app_exit.write(AppExit::Success);
                         }
 
                         let max_label = if chrome.maximized { "Restore" } else { "Maximize" };
@@ -336,61 +359,23 @@ pub fn viewport_ui_system(
                             window.set_minimized(true);
                         }
 
-                        let (theme_icon, theme_label) = if theme_copy.light_mode {
-                            (icons::MOON, "Dark")
-                        } else {
-                            (icons::SUN, "Light")
-                        };
-                        if ShredderButton::new(theme_icon, theme_label)
+                        let theme_popup_id = Id::new(("shredder_top_bar", "theme_popup"));
+                        let theme_open = Popup::is_id_open(ctx, theme_popup_id);
+                        let resp = ShredderButton::new(icons::PALETTE, "Theme")
                             .accent(ShredderAccent::Blue)
                             .height(btn_h)
                             .expand_mode(ExpandMode::FromCenter)
-                            .show(ui)
-                            .clicked()
-                        {
-                            theme_copy.light_mode = !theme_copy.light_mode;
-                            let _ = save_theme_settings(&theme_copy);
-                        }
-
-                        if ShredderButton::new(icons::PALETTE, "Accented")
-                            .accent(ShredderAccent::Blue)
-                            .active(theme_copy.accented_mode)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .tooltip("Toggle Tonal Accented Theme")
-                            .show(ui)
-                            .clicked()
-                        {
-                            theme_copy.accented_mode = !theme_copy.accented_mode;
-                            let _ = save_theme_settings(&theme_copy);
-                        }
-
-                        if ShredderButton::new(icons::EYEDROPPER, "Color")
-                            .accent(ShredderAccent::Blue)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .selected(
-                                chrome.color_picker.open
-                                    && chrome.color_picker_target == ColorPickerTarget::ThemePrimary,
-                            )
-                            .tooltip("Primary Theme Color")
-                            .show(ui)
-                            .clicked()
-                        {
-                            if chrome.color_picker.open
-                                && chrome.color_picker_target == ColorPickerTarget::ThemePrimary
-                            {
-                                theme_copy.primary_color = chrome.color_picker.original_color;
-                                chrome.color_picker.open = false;
-                            } else {
-                                chrome.color_picker_target = ColorPickerTarget::ThemePrimary;
-                                chrome.color_picker_prev_override = None;
-                                chrome.color_picker.open_with(theme_copy.primary_color);
-                            }
-                        }
+                            .selected(theme_open)
+                            .tooltip("Theme, Accent & Primary Color")
+                            .show(ui);
+                        theme_btn_resp = Some(resp);
                     });
                 },
             );
+
+            if let Some(ref theme_resp) = theme_btn_resp {
+                render_top_bar_theme_popup(ctx, theme_resp, top_rect.bottom(), &mut theme_copy);
+            }
 
             let drag_end_x = vp.right() - controls_reserve;
             if drag_end_x > left_cluster_end_x + 24.0 {
@@ -456,7 +441,7 @@ pub fn viewport_ui_system(
     let dock_bottom = vp.bottom() - margin;
     let show_side_bars = vp_w >= 540.0 && dock_bottom - dock_top >= 110.0;
     let side_w = if show_side_bars {
-        (vp_w * 0.205).clamp(210.0, 296.0)
+        (vp_w * 0.21).clamp(232.0, 304.0)
     } else {
         0.0
     };
@@ -468,34 +453,33 @@ pub fn viewport_ui_system(
         chrome.context_menu_mat_search.clear();
     }
 
-    // Left bar: docked flush against the left edge below the toolbar strip (60px right corners)
+    // Floating Left ("Scene Objects") & empty Right card matching UI_DESIGN_SPEC.txt:
+    // 22px rounded corners, borderless frosted gradient, uniform viewport margin inset.
     let mut left_edge = vp.left() + margin;
+    let mut right_edge = vp.right() - margin;
     if show_side_bars {
+        let card_rounding = CornerRadius::from(metrics::CARD_RADIUS);
+
         let left_rect = Rect::from_min_max(
-            pos2(vp.left(), dock_top),
-            pos2(vp.left() + side_w, dock_bottom),
+            pos2(vp.left() + margin, dock_top),
+            pos2(vp.left() + margin + side_w, dock_bottom),
         );
         left_edge = left_rect.right();
-        let hit_left = Rect::from_min_max(
-            pos2(left_rect.left() + 6.0, left_rect.top()),
-            pos2(left_rect.right(), left_rect.bottom()),
+        ui_rects.push(left_rect);
+        draw_frosted_bar(ctx, "shredder_left_bar", left_rect, card_rounding, blur_tex);
+
+        let right_rect = Rect::from_min_max(
+            pos2(vp.right() - margin - side_w, dock_top),
+            pos2(vp.right() - margin, dock_bottom),
         );
-        ui_rects.push(hit_left);
-        draw_frosted_bar(
-            ctx,
-            "shredder_left_bar",
-            left_rect,
-            CornerRadius {
-                nw: 0,
-                ne: 60,
-                sw: 0,
-                se: 60,
-            },
-            blur_tex,
-        );
+        right_edge = right_rect.left();
+        ui_rects.push(right_rect);
+        draw_frosted_bar(ctx, "shredder_right_bar", right_rect, card_rounding, blur_tex);
+
         let mut pairs: Vec<(Entity, Mut<'_, CadSceneObject>)> = cad_objects.iter_mut().collect();
         let mut obj_slices: Vec<(Entity, &mut CadSceneObject)> =
             pairs.iter_mut().map(|(e, o)| (*e, &mut **o)).collect();
+
         render_scene_objects_directory_items(
             ctx,
             left_rect,
@@ -503,33 +487,6 @@ pub fn viewport_ui_system(
             mat_copy,
             &mut obj_slices,
             &mut cad_actions,
-        );
-    }
-
-    // Right bar: docked flush against the right edge aligned with the left bar (60px left corners)
-    let mut right_edge = vp.right() - margin;
-    if show_side_bars {
-        let right_rect = Rect::from_min_max(
-            pos2(vp.right() - side_w, dock_top),
-            pos2(vp.right(), dock_bottom),
-        );
-        right_edge = right_rect.left();
-        let hit_right = Rect::from_min_max(
-            pos2(right_rect.left(), right_rect.top()),
-            pos2(right_rect.right() - 6.0, right_rect.bottom()),
-        );
-        ui_rects.push(hit_right);
-        draw_frosted_bar(
-            ctx,
-            "shredder_right_bar",
-            right_rect,
-            CornerRadius {
-                nw: 60,
-                ne: 0,
-                sw: 60,
-                se: 0,
-            },
-            blur_tex,
         );
     }
 
@@ -611,26 +568,7 @@ pub fn viewport_ui_system(
     render_navigation_help_dialog(ctx, &mut chrome);
 
     match chrome.color_picker_target {
-        ColorPickerTarget::ThemePrimary => {
-            match show_global_color_picker_dialog(
-                ctx,
-                &mut chrome.color_picker,
-                &mut theme_copy.primary_color,
-                palette::ACCENT_BLUE,
-                "Primary Theme Color",
-            ) {
-                ColorPickerOutcome::Applied => {
-                    let _ = save_theme_settings(&theme_copy);
-                    chrome.toasts.push(
-                        ctx,
-                        icons::EYEDROPPER,
-                        "Primary theme color saved",
-                        ShredderAccent::Green,
-                    );
-                }
-                ColorPickerOutcome::Cancelled | ColorPickerOutcome::None => {}
-            }
-        }
+        ColorPickerTarget::None => {}
         ColorPickerTarget::ObjectEdge(target_e) => {
             if let Ok((_, mut obj)) = cad_objects.get_mut(target_e) {
                 let default_edge_col = if theme_copy.light_mode {
@@ -654,14 +592,14 @@ pub fn viewport_ui_system(
                 ) {
                     ColorPickerOutcome::Applied => {
                         obj.edge_color_override = Some([live.r(), live.g(), live.b()]);
-                        chrome.color_picker_target = ColorPickerTarget::ThemePrimary;
+                        chrome.color_picker_target = ColorPickerTarget::None;
                         chrome.color_picker_prev_override = None;
                     }
                     ColorPickerOutcome::Cancelled => {
                         if let Some(prev) = chrome.color_picker_prev_override.take() {
                             obj.edge_color_override = prev;
                         }
-                        chrome.color_picker_target = ColorPickerTarget::ThemePrimary;
+                        chrome.color_picker_target = ColorPickerTarget::None;
                     }
                     ColorPickerOutcome::None => {
                         if chrome.color_picker.open {
@@ -671,7 +609,7 @@ pub fn viewport_ui_system(
                 }
             } else {
                 chrome.color_picker.open = false;
-                chrome.color_picker_target = ColorPickerTarget::ThemePrimary;
+                chrome.color_picker_target = ColorPickerTarget::None;
                 chrome.color_picker_prev_override = None;
             }
         }
@@ -698,14 +636,14 @@ pub fn viewport_ui_system(
                 ) {
                     ColorPickerOutcome::Applied => {
                         obj.vertex_color_override = Some([live.r(), live.g(), live.b()]);
-                        chrome.color_picker_target = ColorPickerTarget::ThemePrimary;
+                        chrome.color_picker_target = ColorPickerTarget::None;
                         chrome.color_picker_prev_override = None;
                     }
                     ColorPickerOutcome::Cancelled => {
                         if let Some(prev) = chrome.color_picker_prev_override.take() {
                             obj.vertex_color_override = prev;
                         }
-                        chrome.color_picker_target = ColorPickerTarget::ThemePrimary;
+                        chrome.color_picker_target = ColorPickerTarget::None;
                     }
                     ColorPickerOutcome::None => {
                         if chrome.color_picker.open {
@@ -715,11 +653,181 @@ pub fn viewport_ui_system(
                 }
             } else {
                 chrome.color_picker.open = false;
-                chrome.color_picker_target = ColorPickerTarget::ThemePrimary;
+                chrome.color_picker_target = ColorPickerTarget::None;
                 chrome.color_picker_prev_override = None;
             }
         }
     }
+    if pending_file_action.is_none() && !ctx.egui_wants_keyboard_input() {
+        pending_file_action = ctx.input(|i| {
+            if !i.modifiers.command || i.modifiers.alt {
+                return None;
+            }
+            if i.modifiers.shift && i.key_pressed(egui::Key::S) {
+                Some(ProjectFileAction::SaveAsDialog)
+            } else if !i.modifiers.shift && i.key_pressed(egui::Key::S) {
+                Some(ProjectFileAction::Save)
+            } else if !i.modifiers.shift && i.key_pressed(egui::Key::O) {
+                Some(ProjectFileAction::OpenDialog)
+            } else if !i.modifiers.shift && i.key_pressed(egui::Key::N) {
+                Some(ProjectFileAction::NewScene)
+            } else {
+                None
+            }
+        });
+    }
+
+    if let Some(action) = pending_file_action {
+        let capture_archive = |chrome_ref: &WindowChromeState| ShredderProjectArchive {
+            project: ShredderProjectFile::capture(
+                &theme_copy,
+                mat_copy,
+                hdri_params.state.as_deref(),
+                chrome_ref.workspace_mode,
+                &cam_copy,
+                &disp_copy,
+            ),
+            assets: chrome_ref.project_assets.clone(),
+        };
+        match action {
+            ProjectFileAction::NewScene => {
+                chrome.current_project_path = None;
+                chrome.project_assets.clear();
+                chrome.workspace_mode = 0;
+                cam_copy = ViewportCameraState::default();
+                disp_copy = ViewportDisplayState::default();
+                mat_copy = CadMaterialKind::Default;
+                cad_actions.push(CadObjectAction::ShowAll);
+                chrome.toasts.push(
+                    ctx,
+                    icons::FILE,
+                    "New .shred workspace ready",
+                    ShredderAccent::Blue,
+                );
+            }
+            ProjectFileAction::OpenDialog => {
+                if let Some(ref mut dlg) = misc_params.project_dialogs {
+                    let dir = chrome
+                        .current_project_path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(PathBuf::from));
+                    dlg.trigger_open(dir);
+                }
+            }
+            ProjectFileAction::Save => {
+                let archive = capture_archive(&chrome);
+                if let Some(path) = chrome.current_project_path.clone() {
+                    match save_project_archive(&path, &archive) {
+                        Ok(saved) => {
+                            let name = saved
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("project.shred");
+                            chrome.current_project_path = Some(saved.clone());
+                            chrome.toasts.push(
+                                ctx,
+                                icons::FLOPPY_DISK,
+                                format!("Saved {name}"),
+                                ShredderAccent::Green,
+                            );
+                        }
+                        Err(e) => {
+                            chrome.toasts.push(
+                                ctx,
+                                icons::FLOPPY_DISK,
+                                format!("Save failed: {e}"),
+                                ShredderAccent::Red,
+                            );
+                        }
+                    }
+                } else if let Some(ref mut dlg) = misc_params.project_dialogs {
+                    dlg.trigger_save_as(None, archive);
+                }
+            }
+            ProjectFileAction::SaveAsDialog => {
+                let archive = capture_archive(&chrome);
+                if let Some(ref mut dlg) = misc_params.project_dialogs {
+                    dlg.trigger_save_as(chrome.current_project_path.as_deref(), archive);
+                }
+            }
+        }
+    }
+
+    if let (Some(dlg), Some(redraw)) = (
+        misc_params.project_dialogs.as_mut(),
+        misc_params.redraw.as_mut(),
+    ) {
+        for result in dlg.poll(redraw) {
+            match result {
+                ProjectDialogResult::OpenPicked(Some(path)) => match load_project_archive(&path) {
+                    Ok(archive) => {
+                        let chrome_ref = &mut *chrome;
+                        let hdri_action = archive.project.apply_to(
+                            &mut theme_copy,
+                            &mut mat_copy,
+                            &mut chrome_ref.workspace_mode,
+                            &mut cam_copy,
+                            &mut disp_copy,
+                        );
+                        if let Some(ref mut hq) = hdri_params.actions {
+                            hq.pending.push(hdri_action);
+                        }
+                        let _ = save_theme_settings(&theme_copy);
+                        apply_theme_state(ctx, &theme_copy);
+                        chrome.current_project_path = Some(path.clone());
+                        chrome.project_assets = archive.assets;
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("project.shred");
+                        chrome.toasts.push(
+                            ctx,
+                            icons::FOLDER_OPEN,
+                            format!("Opened {name}"),
+                            ShredderAccent::Green,
+                        );
+                    }
+                    Err(e) => {
+                        chrome.toasts.push(
+                            ctx,
+                            icons::FOLDER_OPEN,
+                            format!("Open failed: {e}"),
+                            ShredderAccent::Red,
+                        );
+                    }
+                },
+                ProjectDialogResult::SavePicked {
+                    path: Some(path),
+                    archive,
+                } => match save_project_archive(&path, &archive) {
+                    Ok(saved) => {
+                        let name = saved
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("project.shred");
+                        chrome.current_project_path = Some(saved.clone());
+                        chrome.toasts.push(
+                            ctx,
+                            icons::FLOPPY_DISK,
+                            format!("Saved {name}"),
+                            ShredderAccent::Green,
+                        );
+                    }
+                    Err(e) => {
+                        chrome.toasts.push(
+                            ctx,
+                            icons::FLOPPY_DISK,
+                            format!("Save failed: {e}"),
+                            ShredderAccent::Red,
+                        );
+                    }
+                },
+                ProjectDialogResult::OpenPicked(None)
+                | ProjectDialogResult::SavePicked { path: None, .. } => {}
+            }
+        }
+    }
+
     if hdri_params
         .toasts
         .as_ref()
@@ -747,6 +855,7 @@ pub fn viewport_ui_system(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_top_bar_menus(
     ui: &mut egui::Ui,
     top_bar_bottom: f32,
@@ -756,6 +865,7 @@ fn render_top_bar_menus(
     theme: &mut ShredderThemeState,
     chrome: &mut WindowChromeState,
     app_exit: &mut MessageWriter<AppExit>,
+    pending_file_action: &mut Option<ProjectFileAction>,
 ) -> f32 {
     let ctx = ui.ctx().clone();
     let prev_spacing = ui.spacing().item_spacing.x;
@@ -773,6 +883,8 @@ fn render_top_bar_menus(
         ShredderMenuEntry::action("new", icons::PLUS, "New Scene").with_shortcut("Ctrl+N"),
         ShredderMenuEntry::action("open", icons::FOLDER_OPEN, "Open...").with_shortcut("Ctrl+O"),
         ShredderMenuEntry::action("save", icons::FLOPPY_DISK, "Save").with_shortcut("Ctrl+S"),
+        ShredderMenuEntry::action("save_as", icons::FLOPPY_DISK, "Save As...")
+            .with_shortcut("Ctrl+Shift+S"),
         ShredderMenuEntry::action("export", icons::EXPORT, "Export...").with_shortcut("Ctrl+E"),
         ShredderMenuEntry::Divider,
         ShredderMenuEntry::action("exit", icons::X_CIRCLE, "Exit")
@@ -784,20 +896,14 @@ fn render_top_bar_menus(
         &file_resp,
         "file",
         &file_entries,
-        208.0,
+        216.0,
         popup_gap(&file_resp),
     ) {
         match action {
-            "new" => {
-                cam_state.frame_cube();
-                chrome.toasts.push(&ctx, icons::FILE, "New workspace ready", ShredderAccent::Blue);
-            }
-            "open" => {
-                chrome.toasts.push(&ctx, icons::FOLDER_OPEN, "Open dialog coming soon", ShredderAccent::Blue);
-            }
-            "save" => {
-                chrome.toasts.push(&ctx, icons::FLOPPY_DISK, "Scene saved", ShredderAccent::Green);
-            }
+            "new" => *pending_file_action = Some(ProjectFileAction::NewScene),
+            "open" => *pending_file_action = Some(ProjectFileAction::OpenDialog),
+            "save" => *pending_file_action = Some(ProjectFileAction::Save),
+            "save_as" => *pending_file_action = Some(ProjectFileAction::SaveAsDialog),
             "export" => {
                 chrome.toasts.push(&ctx, icons::EXPORT, "Export pipeline coming soon", ShredderAccent::Blue);
             }
@@ -934,7 +1040,7 @@ fn render_top_bar_menus(
                 chrome.toasts.push(
                     &ctx,
                     icons::INFO,
-                    "SHREDDER Surface CAD · v0.1",
+                    "SHREDDER Surface CAD · v27.1",
                     ShredderAccent::Blue,
                 );
             }
@@ -1000,6 +1106,102 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
     chrome.show_controls_help = open && !should_close;
 }
 
+fn render_top_bar_theme_popup(
+    ctx: &egui::Context,
+    trigger_resp: &egui::Response,
+    top_bar_bottom: f32,
+    theme: &mut ShredderThemeState,
+) {
+    let pal = active_palette(ctx);
+    let popup_id = Id::new(("shredder_top_bar", "theme_popup"));
+    let gap = (top_bar_bottom - trigger_resp.rect.bottom()).max(0.0) + 8.0;
+    let prev_theme = *theme;
+
+    Popup::menu(trigger_resp)
+        .id(popup_id)
+        .align(egui::RectAlign::BOTTOM_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .gap(gap)
+        .frame(egui::Frame::NONE)
+        .show(|ui| {
+            crate::ui::ShredderCard::new("topbar_theme_card")
+                .padding(egui::Margin::same(22))
+                .min_width(316.0)
+                .max_width(316.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.label(
+                        egui::RichText::new("APPEARANCE")
+                            .font(text_font(11.5))
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Light Mode")
+                                .font(text_font(13.5))
+                                .color(pal.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ShredderSwitch::new(&mut theme.light_mode)
+                                .size(26.0)
+                                .show(ui);
+                        });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Accented UI")
+                                .font(text_font(13.5))
+                                .color(pal.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ShredderSwitch::new(&mut theme.accented_mode)
+                                .size(26.0)
+                                .show(ui);
+                        });
+                    });
+
+                    ui.add_space(2.0);
+                    shredder_divider(ui);
+                    ui.add_space(2.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("PRIMARY COLOR")
+                                .font(text_font(11.5))
+                                .strong()
+                                .color(pal.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let is_custom = theme.primary_color != palette::ACCENT_BLUE;
+                            if ShredderPillButton::new("Reset")
+                                .accent(ShredderAccent::Blue)
+                                .height(26.0)
+                                .enabled(is_custom)
+                                .show(ui)
+                                .clicked()
+                            {
+                                theme.primary_color = palette::ACCENT_BLUE;
+                            }
+                        });
+                    });
+
+                    ShredderColorPicker::new("topbar_theme_primary", &mut theme.primary_color)
+                        .width(ui.available_width())
+                        .show_alpha(false)
+                        .show_presets(true)
+                        .show(ui);
+                });
+        });
+
+    if *theme != prev_theme {
+        let _ = save_theme_settings(theme);
+        apply_theme_state(ctx, theme);
+    }
+}
+
 fn draw_frosted_bar(
     ctx: &egui::Context,
     id: &str,
@@ -1040,6 +1242,21 @@ fn draw_frosted_bar(
         });
 }
 
+const FLOATING_CARD_PAD: f32 = 22.0;
+
+fn floating_card_inner_rect(card_rect: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(
+            card_rect.left() + FLOATING_CARD_PAD,
+            card_rect.top() + FLOATING_CARD_PAD,
+        ),
+        pos2(
+            card_rect.right() - FLOATING_CARD_PAD,
+            card_rect.bottom() - FLOATING_CARD_PAD,
+        ),
+    )
+}
+
 fn render_scene_objects_directory_items(
     ctx: &egui::Context,
     left_rect: Rect,
@@ -1049,10 +1266,7 @@ fn render_scene_objects_directory_items(
     cad_actions: &mut CadObjectActionQueue,
 ) -> Option<(Rect, Rect)> {
     let pal = active_palette(ctx);
-    let inner = Rect::from_min_max(
-        pos2(left_rect.left() + 14.0, left_rect.top() + 24.0),
-        pos2(left_rect.right() - 20.0, left_rect.bottom() - 28.0),
-    );
+    let inner = floating_card_inner_rect(left_rect);
     if inner.width() < 80.0 || inner.height() < 90.0 {
         return None;
     }
@@ -1070,77 +1284,79 @@ fn render_scene_objects_directory_items(
 
     let search_h = metrics::FIELD_HEIGHT;
     let search_rect = Rect::from_min_max(
-        pos2(inner.left(), (inner.bottom() - search_h).max(inner.top() + 36.0)),
+        pos2(inner.left(), (inner.bottom() - search_h).max(inner.top() + 56.0)),
         inner.max,
     );
     let mut actual_search_rect = Rect::NOTHING;
 
     let area_resp = egui::Area::new(egui::Id::new("shredder_scene_objects_dir"))
         .order(egui::Order::Middle)
-        .fixed_pos(inner.min)
+        .fixed_pos(left_rect.min)
         .constrain_to(left_rect)
         .show(ctx, |ui| {
-            ui.set_min_size(inner.size());
-            ui.set_max_size(inner.size());
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.set_min_size(left_rect.size());
+            ui.set_max_size(left_rect.size());
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("SCENE OBJECTS")
-                        .font(text_font(12.0))
-                        .strong()
-                        .color(pal.text_muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let count_str = if chrome.directory_search.trim().is_empty() {
-                        format!("{total_count}")
-                    } else {
-                        format!("{matched_count}/{total_count}")
-                    };
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.set_min_size(inner.size());
+                ui.set_max_size(inner.size());
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(count_str)
-                            .font(text_font(11.0))
-                            .color(pal.text_muted),
+                        egui::RichText::new("Scene Objects")
+                            .font(text_font(14.5))
+                            .strong()
+                            .color(pal.text_primary),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let count_str = if chrome.directory_search.trim().is_empty() {
+                            format!("{total_count}")
+                        } else {
+                            format!("{matched_count}/{total_count}")
+                        };
+                        ShredderBadge::new(&count_str)
+                            .accent(ShredderAccent::Blue)
+                            .show(ui);
+                    });
                 });
-            });
 
-            ui.add_space(2.0);
-            crate::ui::shredder_divider(ui);
-            ui.add_space(4.0);
+                ui.add_space(2.0);
+                shredder_divider(ui);
+                ui.add_space(2.0);
 
-            let list_top = ui.cursor().top();
-            let list_bottom = (search_rect.top() - 8.0).max(list_top + 20.0);
-            let list_rect = Rect::from_min_max(
-                pos2(inner.left(), list_top),
-                pos2(inner.right(), list_bottom),
-            );
+                let list_top = ui.cursor().top();
+                let list_bottom = (search_rect.top() - 12.0).max(list_top + 20.0);
+                let list_rect = Rect::from_min_max(
+                    pos2(inner.left(), list_top),
+                    pos2(inner.right(), list_bottom),
+                );
 
-            ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-                ui.set_clip_rect(list_rect);
-                egui::ScrollArea::vertical()
-                    .id_salt("scene_dir_rows_scroll")
-                    .max_height(list_rect.height())
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0;
-                        if matched_indices.is_empty() {
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new(if total_count == 0 {
-                                    "Scene is empty"
-                                } else {
-                                    "No matching objects"
-                                })
-                                .font(text_font(12.5))
-                                .color(pal.text_muted),
-                            );
-                        }
+                ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+                    ui.set_clip_rect(list_rect);
+                    egui::ScrollArea::vertical()
+                        .id_salt("scene_dir_rows_scroll")
+                        .max_height(list_rect.height())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            if matched_indices.is_empty() {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(if total_count == 0 {
+                                        "Scene is empty"
+                                    } else {
+                                        "No matching objects"
+                                    })
+                                    .font(text_font(12.5))
+                                    .color(pal.text_muted),
+                                );
+                            }
 
-                        for idx in matched_indices {
-                            let (entity, ref mut obj) = items[idx];
-                            let row_w = ui.available_width();
-                            let row_h = 46.0;
+                            for idx in matched_indices {
+                                let (entity, ref mut obj) = items[idx];
+                                let row_w = ui.available_width();
+                                let row_h = 48.0;
                             let (row_rect, _) =
                                 ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
 
@@ -1439,22 +1655,399 @@ fn render_scene_objects_directory_items(
                             }
                         }
                     });
-            });
+                });
 
-            let search_resp = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(search_rect), |ui| {
-                    ShredderTextField::new(&mut chrome.directory_search)
-                        .icon(icons::MAGNIFYING_GLASS)
-                        .placeholder("Search objects...")
-                        .width(search_rect.width())
-                        .height(search_h)
-                        .show(ui)
-                })
-                .inner;
-            actual_search_rect = search_resp.rect;
+                let search_resp = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(search_rect), |ui| {
+                        ShredderTextField::new(&mut chrome.directory_search)
+                            .icon(icons::MAGNIFYING_GLASS)
+                            .placeholder("Search objects...")
+                            .width(search_rect.width())
+                            .height(search_h)
+                            .show(ui)
+                    })
+                    .inner;
+                actual_search_rect = search_resp.rect;
+            });
         });
 
     Some((area_resp.response.rect, actual_search_rect))
+}
+
+struct PropertyPickerHost<'a> {
+    color_picker: &'a mut GlobalColorPickerState,
+    color_picker_target: &'a mut ColorPickerTarget,
+    color_picker_prev_override: &'a mut Option<Option<[u8; 3]>>,
+    mat_expanded: &'a mut bool,
+    mat_search: &'a mut String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_object_property_sections(
+    ui: &mut egui::Ui,
+    id_prefix: &str,
+    target_entity: Entity,
+    obj: &mut CadSceneObject,
+    display: &ViewportDisplayState,
+    global_material: CadMaterialKind,
+    mat_previews: Option<&MaterialPreviewTextures>,
+    host: &mut PropertyPickerHost<'_>,
+) {
+    let ctx = ui.ctx().clone();
+    let pal = active_palette(&ctx);
+
+    // 1. Material Override (Default / Custom + 13-material selector)
+    let mut mat_custom = obj.material_override.is_some();
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Material")
+                .font(text_font(12.5))
+                .strong()
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if default_custom_switch(
+                ui,
+                &pal,
+                ui.make_persistent_id((id_prefix, "sw_mat")),
+                &mut mat_custom,
+            ) {
+                if mat_custom {
+                    obj.material_override = Some(global_material);
+                    *host.mat_expanded = true;
+                } else {
+                    obj.material_override = None;
+                    *host.mat_expanded = false;
+                }
+            }
+        });
+    });
+
+    let eff_mat = obj.effective_material(global_material);
+    let (mat_row_rect, mat_row_resp) = ui.allocate_exact_size(
+        vec2(ui.available_width(), metrics::DROPDOWN_HEIGHT),
+        Sense::click(),
+    );
+    if mat_row_resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let m_bg = if mat_row_resp.hovered() || *host.mat_expanded {
+        pal.surface_hover
+    } else {
+        pal.surface_pressed
+    };
+    ui.painter()
+        .rect_filled(mat_row_rect, CornerRadius::from(metrics::ITEM_RADIUS), m_bg);
+    paint_material_sphere_preview(
+        ui,
+        pos2(mat_row_rect.left() + 18.0, mat_row_rect.center().y),
+        11.5,
+        eff_mat,
+        mat_previews,
+    );
+    let suffix = if mat_custom { "Local" } else { "Global" };
+    let mat_label = format!("{} ({suffix})", eff_mat.name());
+    let mg = ui
+        .painter()
+        .layout_no_wrap(mat_label, text_font(12.5), pal.text_primary);
+    let m_clip = Rect::from_min_max(
+        pos2(mat_row_rect.left() + 36.0, mat_row_rect.top()),
+        pos2(mat_row_rect.right() - 26.0, mat_row_rect.bottom()),
+    );
+    ui.painter().with_clip_rect(m_clip).galley(
+        pos2(
+            mat_row_rect.left() + 36.0,
+            mat_row_rect.center().y - mg.size().y * 0.5,
+        ),
+        mg,
+        pal.text_primary,
+    );
+    let chev = if *host.mat_expanded {
+        icons::CARET_UP
+    } else {
+        icons::CARET_DOWN
+    };
+    let cg = ui
+        .painter()
+        .layout_no_wrap(chev.to_owned(), icon_font(12.0), pal.text_muted);
+    ui.painter().galley(
+        pos2(
+            mat_row_rect.right() - 18.0,
+            mat_row_rect.center().y - cg.size().y * 0.5,
+        ),
+        cg,
+        pal.text_muted,
+    );
+    if mat_row_resp.clicked() {
+        *host.mat_expanded = !*host.mat_expanded;
+    }
+
+    if *host.mat_expanded {
+        let mut picked_mat = eff_mat;
+        if render_material_picker_list(
+            ui,
+            &mut picked_mat,
+            mat_previews,
+            host.mat_search,
+            (id_prefix, "mat_list", target_entity),
+            ui.available_width(),
+            186.0,
+        ) {
+            obj.material_override = Some(picked_mat);
+            *host.mat_expanded = false;
+        }
+    }
+
+    // 2. View Modes Override (Default / Custom + 4 toggles)
+    let mut vm_custom = obj.view_mode_override.is_some();
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("View Modes")
+                .font(text_font(12.5))
+                .strong()
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if default_custom_switch(
+                ui,
+                &pal,
+                ui.make_persistent_id((id_prefix, "sw_vm")),
+                &mut vm_custom,
+            ) {
+                obj.view_mode_override = if vm_custom {
+                    Some(LocalViewModes {
+                        show_surfaces: display.show_surfaces,
+                        show_wireframe_edges: display.show_wireframe_edges,
+                        show_boundary_edges: display.show_boundary_edges,
+                        show_vertices: display.show_vertices,
+                    })
+                } else {
+                    None
+                };
+            }
+        });
+    });
+    let mut vm = obj.view_mode_override.unwrap_or(LocalViewModes {
+        show_surfaces: display.show_surfaces,
+        show_wireframe_edges: display.show_wireframe_edges,
+        show_boundary_edges: display.show_boundary_edges,
+        show_vertices: display.show_vertices,
+    });
+    let mut vm_clicked = false;
+    let vm_btn_h = 30.0;
+    let vm_gap = ((ui.available_width() - 4.0 * vm_btn_h - 28.0) / 3.0).clamp(10.0, 44.0);
+    let vm_lead = ((ui.available_width() - (4.0 * vm_btn_h + 3.0 * vm_gap)) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(vm_lead);
+        ui.spacing_mut().item_spacing.x = vm_gap;
+        if ShredderButton::new(icons::CUBE, "Surfaces")
+            .accent(ShredderAccent::Blue)
+            .active(vm.show_surfaces)
+            .height(vm_btn_h)
+            .expand_mode(ExpandMode::FromCenter)
+            .tooltip("Local: Show Surfaces")
+            .show(ui)
+            .clicked()
+        {
+            vm.show_surfaces = !vm.show_surfaces;
+            vm_clicked = true;
+        }
+        if ShredderButton::new(icons::GRID_FOUR, "Wireframe")
+            .accent(ShredderAccent::Blue)
+            .active(vm.show_wireframe_edges)
+            .height(vm_btn_h)
+            .expand_mode(ExpandMode::FromCenter)
+            .tooltip("Local: Wireframe Edges")
+            .show(ui)
+            .clicked()
+        {
+            vm.show_wireframe_edges = !vm.show_wireframe_edges;
+            vm_clicked = true;
+        }
+        if ShredderButton::new(icons::CIRCLE_DASHED, "Boundary")
+            .accent(ShredderAccent::Blue)
+            .active(vm.show_boundary_edges)
+            .height(vm_btn_h)
+            .expand_mode(ExpandMode::FromCenter)
+            .tooltip("Local: Boundary Edges")
+            .show(ui)
+            .clicked()
+        {
+            vm.show_boundary_edges = !vm.show_boundary_edges;
+            vm_clicked = true;
+        }
+        if ShredderButton::new(icons::DOTS_NINE, "Vertices")
+            .accent(ShredderAccent::Blue)
+            .active(vm.show_vertices)
+            .height(vm_btn_h)
+            .expand_mode(ExpandMode::FromCenter)
+            .tooltip("Local: Vertices")
+            .show(ui)
+            .clicked()
+        {
+            vm.show_vertices = !vm.show_vertices;
+            vm_clicked = true;
+        }
+    });
+    if vm_clicked {
+        obj.view_mode_override = Some(vm);
+    }
+
+    shredder_divider(ui);
+
+    // 3. Edge Color (Default / Custom + Swatch ColorPicker)
+    let mut edge_col_custom = obj.edge_color_override.is_some();
+    let def_edge_c = pal.accent_primary;
+    let eff_edge_c = obj
+        .edge_color_override
+        .map_or(def_edge_c, |[r, g, b]| Color32::from_rgb(r, g, b));
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Edge Color")
+                .font(text_font(12.5))
+                .color(pal.text_primary),
+        );
+        if render_color_swatch_button(
+            ui,
+            &pal,
+            (id_prefix, "edge_sw", target_entity),
+            eff_edge_c,
+            edge_col_custom,
+        )
+        .on_hover_text("Pick custom edge color")
+        .clicked()
+        {
+            *host.color_picker_prev_override = Some(obj.edge_color_override);
+            *host.color_picker_target = ColorPickerTarget::ObjectEdge(target_entity);
+            obj.edge_color_override = Some([eff_edge_c.r(), eff_edge_c.g(), eff_edge_c.b()]);
+            host.color_picker.open_with(eff_edge_c);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if default_custom_switch(
+                ui,
+                &pal,
+                ui.make_persistent_id((id_prefix, "sw_ecol")),
+                &mut edge_col_custom,
+            ) {
+                obj.edge_color_override = if edge_col_custom {
+                    Some([def_edge_c.r(), def_edge_c.g(), def_edge_c.b()])
+                } else {
+                    None
+                };
+            }
+        });
+    });
+
+    // 4. Edge Width (Default / Custom switch + direct slider)
+    let mut ew_custom = obj.edge_width_override.is_some();
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Edge Width")
+                .font(text_font(12.5))
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if default_custom_switch(
+                ui,
+                &pal,
+                ui.make_persistent_id((id_prefix, "sw_ew")),
+                &mut ew_custom,
+            ) {
+                obj.edge_width_override = if ew_custom {
+                    Some(obj.effective_edge_width())
+                } else {
+                    None
+                };
+            }
+        });
+    });
+    let mut ew_val = obj.effective_edge_width();
+    let prev_ew = ew_val;
+    ShredderSlider::new(&mut ew_val, 0.6..=8.0)
+        .width(ui.available_width())
+        .show_value_readouts(true)
+        .unit("px")
+        .show(ui);
+    if (ew_val - prev_ew).abs() > 1e-4 {
+        obj.edge_width_override = Some(ew_val);
+    }
+
+    // 5. Point Color (Default / Custom + Swatch ColorPicker)
+    let mut vert_col_custom = obj.vertex_color_override.is_some();
+    let def_vert_c = pal.accent_secondary;
+    let eff_vert_c = obj
+        .vertex_color_override
+        .map_or(def_vert_c, |[r, g, b]| Color32::from_rgb(r, g, b));
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Point Color")
+                .font(text_font(12.5))
+                .color(pal.text_primary),
+        );
+        if render_color_swatch_button(
+            ui,
+            &pal,
+            (id_prefix, "vert_sw", target_entity),
+            eff_vert_c,
+            vert_col_custom,
+        )
+        .on_hover_text("Pick custom vertex point color")
+        .clicked()
+        {
+            *host.color_picker_prev_override = Some(obj.vertex_color_override);
+            *host.color_picker_target = ColorPickerTarget::ObjectVertex(target_entity);
+            obj.vertex_color_override = Some([eff_vert_c.r(), eff_vert_c.g(), eff_vert_c.b()]);
+            host.color_picker.open_with(eff_vert_c);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if default_custom_switch(
+                ui,
+                &pal,
+                ui.make_persistent_id((id_prefix, "sw_vcol")),
+                &mut vert_col_custom,
+            ) {
+                obj.vertex_color_override = if vert_col_custom {
+                    Some([def_vert_c.r(), def_vert_c.g(), def_vert_c.b()])
+                } else {
+                    None
+                };
+            }
+        });
+    });
+
+    // 6. Vertex Radius (Default / Custom switch + direct slider)
+    let mut vr_custom = obj.vertex_radius_override.is_some();
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Vertex Radius")
+                .font(text_font(12.5))
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if default_custom_switch(
+                ui,
+                &pal,
+                ui.make_persistent_id((id_prefix, "sw_vr")),
+                &mut vr_custom,
+            ) {
+                obj.vertex_radius_override = if vr_custom {
+                    Some(obj.effective_vertex_radius())
+                } else {
+                    None
+                };
+            }
+        });
+    });
+    let mut vr_val = obj.effective_vertex_radius();
+    let prev_vr = vr_val;
+    ShredderSlider::new(&mut vr_val, 1.5..=14.0)
+        .width(ui.available_width())
+        .show_value_readouts(true)
+        .unit("px")
+        .show(ui);
+    if (vr_val - prev_vr).abs() > 1e-4 {
+        obj.vertex_radius_override = Some(vr_val);
+    }
 }
 
 fn default_custom_switch(
@@ -1738,385 +2331,23 @@ fn render_object_context_menu(
 
                         crate::ui::shredder_divider(ui);
 
-                        // 1. Material Override (Default / Custom + 13-material selector)
-                        let mut mat_custom = obj.material_override.is_some();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Material")
-                                    .font(text_font(12.5))
-                                    .strong()
-                                    .color(pal.text_primary),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if default_custom_switch(
-                                        ui,
-                                        &pal,
-                                        ui.make_persistent_id("ctx_sw_mat"),
-                                        &mut mat_custom,
-                                    ) {
-                                        if mat_custom {
-                                            obj.material_override = Some(global_material);
-                                            chrome.context_menu_mat_expanded = true;
-                                        } else {
-                                            obj.material_override = None;
-                                            chrome.context_menu_mat_expanded = false;
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        let eff_mat = obj.effective_material(global_material);
-                        let (mat_row_rect, mat_row_resp) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), metrics::DROPDOWN_HEIGHT),
-                            Sense::click(),
-                        );
-                        if mat_row_resp.hovered() {
-                            ctx.set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        let m_bg = if mat_row_resp.hovered() || chrome.context_menu_mat_expanded {
-                            pal.surface_hover
-                        } else {
-                            pal.surface_pressed
+                        let mut host = PropertyPickerHost {
+                            color_picker: &mut chrome.color_picker,
+                            color_picker_target: &mut chrome.color_picker_target,
+                            color_picker_prev_override: &mut chrome.color_picker_prev_override,
+                            mat_expanded: &mut chrome.context_menu_mat_expanded,
+                            mat_search: &mut chrome.context_menu_mat_search,
                         };
-                        ui.painter().rect_filled(
-                            mat_row_rect,
-                            CornerRadius::from(metrics::ITEM_RADIUS),
-                            m_bg,
-                        );
-                        paint_material_sphere_preview(
+                        render_object_property_sections(
                             ui,
-                            pos2(mat_row_rect.left() + 18.0, mat_row_rect.center().y),
-                            11.5,
-                            eff_mat,
+                            "ctx",
+                            target_entity,
+                            &mut obj,
+                            display,
+                            global_material,
                             mat_previews,
+                            &mut host,
                         );
-                        let suffix = if mat_custom { "Local" } else { "Global" };
-                        let mat_label = format!("{} ({suffix})", eff_mat.name());
-                        let mg = ui.painter().layout_no_wrap(
-                            mat_label,
-                            text_font(12.5),
-                            pal.text_primary,
-                        );
-                        let m_clip = Rect::from_min_max(
-                            pos2(mat_row_rect.left() + 36.0, mat_row_rect.top()),
-                            pos2(mat_row_rect.right() - 26.0, mat_row_rect.bottom()),
-                        );
-                        ui.painter().with_clip_rect(m_clip).galley(
-                            pos2(mat_row_rect.left() + 36.0, mat_row_rect.center().y - mg.size().y * 0.5),
-                            mg,
-                            pal.text_primary,
-                        );
-                        let chev = if chrome.context_menu_mat_expanded {
-                            icons::CARET_UP
-                        } else {
-                            icons::CARET_DOWN
-                        };
-                        let cg = ui.painter().layout_no_wrap(
-                            chev.to_owned(),
-                            icon_font(12.0),
-                            pal.text_muted,
-                        );
-                        ui.painter().galley(
-                            pos2(mat_row_rect.right() - 18.0, mat_row_rect.center().y - cg.size().y * 0.5),
-                            cg,
-                            pal.text_muted,
-                        );
-                        if mat_row_resp.clicked() {
-                            chrome.context_menu_mat_expanded = !chrome.context_menu_mat_expanded;
-                        }
-
-                        if chrome.context_menu_mat_expanded {
-                            let mut picked_mat = eff_mat;
-                            if render_material_picker_list(
-                                ui,
-                                &mut picked_mat,
-                                mat_previews,
-                                &mut chrome.context_menu_mat_search,
-                                ("ctx_mat_list", target_entity),
-                                ui.available_width(),
-                                186.0,
-                            ) {
-                                obj.material_override = Some(picked_mat);
-                                chrome.context_menu_mat_expanded = false;
-                            }
-                        }
-
-                        // 2. View Modes Override (Default / Custom + 4 toggles)
-                        let mut vm_custom = obj.view_mode_override.is_some();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("View Modes")
-                                    .font(text_font(12.5))
-                                    .strong()
-                                    .color(pal.text_primary),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if default_custom_switch(
-                                        ui,
-                                        &pal,
-                                        ui.make_persistent_id("ctx_sw_vm"),
-                                        &mut vm_custom,
-                                    ) {
-                                        obj.view_mode_override = if vm_custom {
-                                            Some(LocalViewModes {
-                                                show_surfaces: display.show_surfaces,
-                                                show_wireframe_edges: display.show_wireframe_edges,
-                                                show_boundary_edges: display.show_boundary_edges,
-                                                show_vertices: display.show_vertices,
-                                            })
-                                        } else {
-                                            None
-                                        };
-                                    }
-                                },
-                            );
-                        });
-                        let mut vm = obj.view_mode_override.unwrap_or(LocalViewModes {
-                            show_surfaces: display.show_surfaces,
-                            show_wireframe_edges: display.show_wireframe_edges,
-                            show_boundary_edges: display.show_boundary_edges,
-                            show_vertices: display.show_vertices,
-                        });
-                        let mut vm_clicked = false;
-                        ui.horizontal(|ui| {
-                            ui.add_space(20.0);
-                            ui.spacing_mut().item_spacing.x = 48.0;
-                            if ShredderButton::new(icons::CUBE, "Surfaces")
-                                .accent(ShredderAccent::Blue)
-                                .active(vm.show_surfaces)
-                                .height(30.0)
-                                .expand_mode(ExpandMode::FromCenter)
-                                .tooltip("Local: Show Surfaces")
-                                .show(ui)
-                                .clicked()
-                            {
-                                vm.show_surfaces = !vm.show_surfaces;
-                                vm_clicked = true;
-                            }
-                            if ShredderButton::new(icons::GRID_FOUR, "Wireframe")
-                                .accent(ShredderAccent::Blue)
-                                .active(vm.show_wireframe_edges)
-                                .height(30.0)
-                                .expand_mode(ExpandMode::FromCenter)
-                                .tooltip("Local: Wireframe Edges")
-                                .show(ui)
-                                .clicked()
-                            {
-                                vm.show_wireframe_edges = !vm.show_wireframe_edges;
-                                vm_clicked = true;
-                            }
-                            if ShredderButton::new(icons::CIRCLE_DASHED, "Boundary")
-                                .accent(ShredderAccent::Blue)
-                                .active(vm.show_boundary_edges)
-                                .height(30.0)
-                                .expand_mode(ExpandMode::FromCenter)
-                                .tooltip("Local: Boundary Edges")
-                                .show(ui)
-                                .clicked()
-                            {
-                                vm.show_boundary_edges = !vm.show_boundary_edges;
-                                vm_clicked = true;
-                            }
-                            if ShredderButton::new(icons::DOTS_NINE, "Vertices")
-                                .accent(ShredderAccent::Blue)
-                                .active(vm.show_vertices)
-                                .height(30.0)
-                                .expand_mode(ExpandMode::FromCenter)
-                                .tooltip("Local: Vertices")
-                                .show(ui)
-                                .clicked()
-                            {
-                                vm.show_vertices = !vm.show_vertices;
-                                vm_clicked = true;
-                            }
-                        });
-                        if vm_clicked {
-                            obj.view_mode_override = Some(vm);
-                        }
-
-                        crate::ui::shredder_divider(ui);
-
-                        // 3. Edge Color (Default / Custom + Swatch ColorPicker)
-                        let mut edge_col_custom = obj.edge_color_override.is_some();
-                        let def_edge_c = pal.accent_primary;
-                        let eff_edge_c = obj.edge_color_override.map_or(def_edge_c, |[r, g, b]| {
-                            Color32::from_rgb(r, g, b)
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Edge Color")
-                                    .font(text_font(12.5))
-                                    .color(pal.text_primary),
-                            );
-                            if render_color_swatch_button(
-                                ui,
-                                &pal,
-                                ("ctx_edge_sw", target_entity),
-                                eff_edge_c,
-                                edge_col_custom,
-                            )
-                            .on_hover_text("Pick custom edge color")
-                            .clicked()
-                            {
-                                chrome.color_picker_prev_override = Some(obj.edge_color_override);
-                                chrome.color_picker_target =
-                                    ColorPickerTarget::ObjectEdge(target_entity);
-                                obj.edge_color_override =
-                                    Some([eff_edge_c.r(), eff_edge_c.g(), eff_edge_c.b()]);
-                                chrome.color_picker.open_with(eff_edge_c);
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if default_custom_switch(
-                                        ui,
-                                        &pal,
-                                        ui.make_persistent_id("ctx_sw_ecol"),
-                                        &mut edge_col_custom,
-                                    ) {
-                                        if edge_col_custom {
-                                            obj.edge_color_override = Some([
-                                                def_edge_c.r(),
-                                                def_edge_c.g(),
-                                                def_edge_c.b(),
-                                            ]);
-                                        } else {
-                                            obj.edge_color_override = None;
-                                        }
-                                    }
-                                },
-                            );
-                        });
-
-                        // 4. Edge Width (Default / Custom switch + direct slider in menu)
-                        let mut ew_custom = obj.edge_width_override.is_some();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Edge Width")
-                                    .font(text_font(12.5))
-                                    .color(pal.text_primary),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if default_custom_switch(
-                                        ui,
-                                        &pal,
-                                        ui.make_persistent_id("ctx_sw_ew"),
-                                        &mut ew_custom,
-                                    ) {
-                                        obj.edge_width_override = if ew_custom {
-                                            Some(obj.effective_edge_width())
-                                        } else {
-                                            None
-                                        };
-                                    }
-                                },
-                            );
-                        });
-                        let mut ew_val = obj.effective_edge_width();
-                        let prev_ew = ew_val;
-                        ShredderSlider::new(&mut ew_val, 0.6..=8.0)
-                            .width(ui.available_width())
-                            .show_value_readouts(true)
-                            .unit("px")
-                            .show(ui);
-                        if (ew_val - prev_ew).abs() > 1e-4 {
-                            obj.edge_width_override = Some(ew_val);
-                        }
-
-                        // 5. Point Color (Default / Custom + Swatch ColorPicker)
-                        let mut vert_col_custom = obj.vertex_color_override.is_some();
-                        let def_vert_c = pal.accent_secondary;
-                        let eff_vert_c = obj.vertex_color_override.map_or(def_vert_c, |[r, g, b]| {
-                            Color32::from_rgb(r, g, b)
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Point Color")
-                                    .font(text_font(12.5))
-                                    .color(pal.text_primary),
-                            );
-                            if render_color_swatch_button(
-                                ui,
-                                &pal,
-                                ("ctx_vert_sw", target_entity),
-                                eff_vert_c,
-                                vert_col_custom,
-                            )
-                            .on_hover_text("Pick custom vertex point color")
-                            .clicked()
-                            {
-                                chrome.color_picker_prev_override = Some(obj.vertex_color_override);
-                                chrome.color_picker_target =
-                                    ColorPickerTarget::ObjectVertex(target_entity);
-                                obj.vertex_color_override =
-                                    Some([eff_vert_c.r(), eff_vert_c.g(), eff_vert_c.b()]);
-                                chrome.color_picker.open_with(eff_vert_c);
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if default_custom_switch(
-                                        ui,
-                                        &pal,
-                                        ui.make_persistent_id("ctx_sw_vcol"),
-                                        &mut vert_col_custom,
-                                    ) {
-                                        if vert_col_custom {
-                                            obj.vertex_color_override = Some([
-                                                def_vert_c.r(),
-                                                def_vert_c.g(),
-                                                def_vert_c.b(),
-                                            ]);
-                                        } else {
-                                            obj.vertex_color_override = None;
-                                        }
-                                    }
-                                },
-                            );
-                        });
-
-                        // 6. Vertex Radius (Default / Custom switch + direct slider in menu)
-                        let mut vr_custom = obj.vertex_radius_override.is_some();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Vertex Radius")
-                                    .font(text_font(12.5))
-                                    .color(pal.text_primary),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if default_custom_switch(
-                                        ui,
-                                        &pal,
-                                        ui.make_persistent_id("ctx_sw_vr"),
-                                        &mut vr_custom,
-                                    ) {
-                                        obj.vertex_radius_override = if vr_custom {
-                                            Some(obj.effective_vertex_radius())
-                                        } else {
-                                            None
-                                        };
-                                    }
-                                },
-                            );
-                        });
-                        let mut vr_val = obj.effective_vertex_radius();
-                        let prev_vr = vr_val;
-                        ShredderSlider::new(&mut vr_val, 1.5..=14.0)
-                            .width(ui.available_width())
-                            .show_value_readouts(true)
-                            .unit("px")
-                            .show(ui);
-                        if (vr_val - prev_vr).abs() > 1e-4 {
-                            obj.vertex_radius_override = Some(vr_val);
-                        }
                         });
                     });
             });
@@ -2152,8 +2383,10 @@ mod tests {
         let mut actions = CadObjectActionQueue::default();
 
         for (vw, vh, count) in [(1440.0_f32, 900.0_f32, 1), (800.0, 600.0, 25), (1920.0, 1080.0, 0)] {
-            let side_w = (vw * 0.205).clamp(210.0, 296.0);
-            let left_rect = Rect::from_min_max(pos2(0.0, 140.0), pos2(side_w, vh - 16.0));
+            let margin = (vh * 0.015).clamp(10.0, 16.0);
+            let side_w = (vw * 0.21).clamp(232.0, 304.0);
+            let left_rect =
+                Rect::from_min_max(pos2(margin, 140.0), pos2(margin + side_w, vh - margin));
             let mut objs: Vec<CadSceneObject> = (0..count)
                 .map(|i| {
                     CadSceneObject::with_timestamp(
@@ -2188,11 +2421,11 @@ mod tests {
                     );
                     let (area_rect, search_rect) = res.expect("directory rendered");
                     assert!(
-                        search_rect.left() >= left_rect.left()
-                            && search_rect.right() <= left_rect.right()
-                            && search_rect.top() >= left_rect.top()
+                        search_rect.left() >= left_rect.left() + 20.0
+                            && search_rect.right() <= left_rect.right() - 20.0
+                            && search_rect.top() >= left_rect.top() + 50.0
                             && search_rect.bottom() <= left_rect.bottom() - 20.0,
-                        "search_rect {search_rect:?} escaped left_rect {left_rect:?}"
+                        "search_rect {search_rect:?} lacked margins inside left_rect {left_rect:?}"
                     );
                     assert!(
                         area_rect.bottom() <= left_rect.bottom(),
@@ -2202,5 +2435,35 @@ mod tests {
             );
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn navigation_help_dialog_renders_without_handle_pill() {
+        let ctx = egui::Context::default();
+        setup_shredder_ui(&ctx);
+        let mut chrome = WindowChromeState::default();
+        chrome.show_controls_help = true;
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                render_navigation_help_dialog(ui.ctx(), &mut chrome);
+            },
+        );
+        // No 26x4 handle pill should be emitted inside any dialog shape.
+        for clipped in &out.shapes {
+            if let Shape::Rect(rs) = &clipped.shape {
+                let sz = rs.rect.size();
+                assert!(
+                    !((sz.x - 26.0).abs() < 0.2 && (sz.y - 4.0).abs() < 0.2),
+                    "unexpected collapse pill shape found in help dialog: {:?}",
+                    rs.rect
+                );
+            }
+        }
+        out.textures_delta.clear();
     }
 }

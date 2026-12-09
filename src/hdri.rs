@@ -63,12 +63,19 @@ pub struct HdriSettings {
     pub external_path: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HdriAction {
     Select(String),
     SetFullViewportEnv(bool),
     PickExternal,
     EnsureThumbnails,
+    ApplyProjectSettings {
+        active_id: String,
+        full_viewport_env: bool,
+        external_path: Option<PathBuf>,
+        rotation_rad: f32,
+        exposure: f32,
+    },
 }
 
 #[derive(Resource, Default)]
@@ -567,6 +574,49 @@ fn poll_hdri_workers_and_fallback(
                             });
                         }
                     }
+                }
+                HdriAction::ApplyProjectSettings {
+                    active_id,
+                    full_viewport_env,
+                    external_path,
+                    rotation_rad,
+                    exposure,
+                } => {
+                    state.full_viewport_env = full_viewport_env;
+                    state.env_rotation_rad = rotation_rad;
+                    state.env_exposure = exposure;
+
+                    state.entries.retain(|e| !e.is_external);
+                    state.external_path = None;
+                    if let Some(ext) = external_path {
+                        if ext.is_file() && is_supported_hdri_path(&ext) {
+                            state.external_path = Some(ext.clone());
+                            state.entries.insert(0, make_external_entry(&ext));
+                        } else if active_id == EXTERNAL_ENTRY_ID {
+                            toasts.items.push((
+                                "Project's external HDRI not found — using default".to_owned(),
+                                ShredderAccent::Red,
+                            ));
+                        }
+                    }
+
+                    let target_id = if !active_id.is_empty()
+                        && state
+                            .entries
+                            .iter()
+                            .any(|e| e.id == active_id && e.path.is_file())
+                    {
+                        active_id
+                    } else {
+                        if !active_id.is_empty() && active_id != EXTERNAL_ENTRY_ID {
+                            toasts.items.push((
+                                "Project HDRI unavailable — using default".to_owned(),
+                                ShredderAccent::Red,
+                            ));
+                        }
+                        state.default_id.clone()
+                    };
+                    select_hdri_entry(&mut state, &channels, &mut toasts, &target_id);
                 }
             }
         }

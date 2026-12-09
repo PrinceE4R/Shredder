@@ -157,7 +157,6 @@ G. Checkbox & Radio (ShredderCheckbox & ShredderRadioGroup)
 
 H. Containers, Dialogues & Complementary Controls
    - Card / Dialog Radius     : 22 px, borderless, 22-28 px padding
-   - Optional Top-Right Pill  : 26 x 4 px capsule bar at (right - 26, top + 16)
    - Selection List Box       : borderless #202020, 16 px radius, 30 px rows
    - Segmented Control        : 32 px capsule track, 3 px inset sliding pill
    - Tab Bar (ShredderTabBar) : 34 px wrapping capsule pills, 8 px gap
