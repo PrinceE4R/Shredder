@@ -36,6 +36,9 @@ const THIN_GRID_SHADER_HANDLE: Handle<Shader> =
 pub const MIN_ZOOM_DISTANCE: f32 = 1e-4;
 pub const MAX_ZOOM_DISTANCE: f32 = 1e6;
 
+#[derive(Default, Reflect, GizmoConfigGroup)]
+pub struct SketchDraftGizmoGroup;
+
 pub struct ShredderViewportPlugin;
 
 impl Plugin for ShredderViewportPlugin {
@@ -49,6 +52,7 @@ impl Plugin for ShredderViewportPlugin {
         hdri::register_hdri_plugin(app);
 
         app.add_plugins(MaterialPlugin::<ThinGridMaterial>::default())
+            .init_gizmo_group::<SketchDraftGizmoGroup>()
             .init_resource::<ViewportCameraState>()
             .init_resource::<ViewportDisplayState>()
             .init_resource::<GlobalMaterialState>()
@@ -57,6 +61,11 @@ impl Plugin for ShredderViewportPlugin {
             .init_resource::<ViewportObjectPickState>()
             .init_resource::<ViewportInputGate>()
             .init_resource::<ViewportDragSession>()
+            .init_resource::<crate::cad_tools::ActiveToolState>()
+            .init_resource::<crate::cad_tools::SceneHistory>()
+            .init_resource::<crate::cad_tools::SceneClipboard>()
+            .init_resource::<crate::cad_tools::PendingProjectLoad>()
+            .init_resource::<OverlaySyncCacheReset>()
             .add_systems(
                 PreStartup,
                 setup_viewport_scene
@@ -66,14 +75,29 @@ impl Plugin for ShredderViewportPlugin {
             .add_systems(
                 Update,
                 (
-                    handle_cad_object_actions,
-                    ApplyDeferred,
-                    handle_viewport_navigation,
-                    handle_cad_viewport_picking,
-                    animate_viewport_camera,
-                    sync_infinite_grid_and_theme,
-                    draw_z_axis_gizmo,
-                    sync_cad_objects_and_overlays,
+                    (
+                        crate::cad_tools::handle_project_load_queue,
+                        crate::cad_tools::handle_tool_mode_and_draft_requests,
+                        ApplyDeferred,
+                        crate::cad_tools::handle_tool_hotkeys_and_clipboard,
+                        ApplyDeferred,
+                        handle_cad_object_actions,
+                        ApplyDeferred,
+                    )
+                        .chain(),
+                    (
+                        handle_viewport_navigation,
+                        crate::cad_tools::handle_cad_gizmo_box_sketch_plane_interaction,
+                        handle_cad_viewport_picking,
+                        animate_viewport_camera,
+                        sync_infinite_grid_and_theme,
+                        draw_z_axis_gizmo,
+                        crate::cad_tools::sync_draft_gizmo_config,
+                        crate::cad_tools::draw_active_tool_overlays_and_gizmos,
+                        sync_cad_objects_and_overlays,
+                        crate::cad_tools::sync_datum_plane_fill_visuals,
+                    )
+                        .chain(),
                 )
                     .chain(),
             );
@@ -100,7 +124,7 @@ impl Default for GridUniform {
     }
 }
 
-fn color32_to_srgba(c: bevy_egui::egui::Color32, alpha: f32) -> Color {
+pub fn color32_to_srgba(c: bevy_egui::egui::Color32, alpha: f32) -> Color {
     Color::srgba(
         c.r() as f32 / 255.0,
         c.g() as f32 / 255.0,
@@ -524,16 +548,16 @@ impl CadTopology {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ViewportDragKind {
+pub enum ViewportDragKind {
     Orbit,
     Pan,
     Zoom,
 }
 
 #[derive(Resource, Default)]
-struct ViewportDragSession {
-    kind: Option<ViewportDragKind>,
-    via_alt_lmb: bool,
+pub struct ViewportDragSession {
+    pub kind: Option<ViewportDragKind>,
+    pub via_alt_lmb: bool,
 }
 
 /// Z-up Blender-style camera rig driving the 3D viewport camera smoothly.
@@ -704,9 +728,13 @@ fn setup_viewport_scene(
     mut seq: ResMut<CadObjectSequence>,
 ) {
 
-    // Subtle thin Z-axis line configuration
+    // Smooth anti-aliased gizmo lines with rounded joints
     let (config, _) = gizmo_store.config_mut::<DefaultGizmoConfigGroup>();
-    config.line.width = 1.25;
+    config.line.width = 1.6;
+    config.line.joints = GizmoLineJoint::Round(6);
+    let (draft_cfg, _) = gizmo_store.config_mut::<SketchDraftGizmoGroup>();
+    draft_cfg.line.width = 1.6;
+    draft_cfg.line.joints = GizmoLineJoint::Round(6);
 
     // Soft studio ambient light
     commands.insert_resource(GlobalAmbientLight {
@@ -810,6 +838,7 @@ fn setup_viewport_scene(
     commands.spawn((
         MainViewportCamera,
         Camera3d::default(),
+        Msaa::Sample4,
         Projection::Orthographic(ortho_for_distance(state.distance)),
         Camera {
             clear_color: ClearColorConfig::Custom(color32_to_srgba(init_pal.canvas_bg, 1.0)),
@@ -846,6 +875,7 @@ fn handle_viewport_navigation(
     mut cursor_msgs: MessageReader<CursorMoved>,
     mut motion_msgs: MessageReader<MouseMotion>,
     mut wheel_msgs: MessageReader<MouseWheel>,
+    tool: Option<Res<crate::cad_tools::ActiveToolState>>,
     mut cam_state: ResMut<ViewportCameraState>,
     mut drag_session: ResMut<ViewportDragSession>,
     gate: Res<ViewportInputGate>,
@@ -930,8 +960,12 @@ fn handle_viewport_navigation(
     }
 
     if !gate.pointer_over_ui && !gate.is_dragging_view_cube {
+        let handle_override = tool
+            .as_ref()
+            .is_some_and(|t| t.pointer_on_bezier_handle || t.handle_drag.is_some());
         let started_mmb = mouse_buttons.just_pressed(MouseButton::Middle);
-        let started_alt_lmb = alt && mouse_buttons.just_pressed(MouseButton::Left);
+        let started_alt_lmb =
+            alt && mouse_buttons.just_pressed(MouseButton::Left) && !handle_override;
         if started_mmb || started_alt_lmb {
             drag_session.via_alt_lmb = started_alt_lmb && !started_mmb;
             let kind = if shift {
@@ -1287,27 +1321,19 @@ struct CadEdgeOverlayTag;
 struct CadVertexBallTag;
 
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_cad_object(
+/// Forces [`sync_cad_objects_and_overlays`] to clear its geometry cache on next run.
+#[derive(Resource, Default)]
+pub struct OverlaySyncCacheReset(pub bool);
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_cad_overlays(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     std_materials: &mut Assets<StandardMaterial>,
-    cad_materials: &mut Assets<CadSurfaceMaterial>,
     shared: &CadSharedPrimitives,
-    scene_obj: CadSceneObject,
-    mut mesh: Mesh,
+    topo: &CadTopology,
     transform: Transform,
-    env_texture: Handle<Image>,
-) -> Entity {
-    let mut topo = CadTopology::from_mesh(&mesh);
-    topo.apply_curvature_uvs(&mut mesh);
-    topo.source_mesh = Some(mesh.clone());
-
-    let surface_mesh_h = meshes.add(mesh);
-    let cad_mat_h = cad_materials.add(CadSurfaceMaterial {
-        uniform: CadMatUniform::default(),
-        env_texture,
-    });
-
+) -> CadObjectOverlays {
     let wireframe_mesh_h = meshes.add(build_edge_quad_mesh(topo.wireframe_edges.len()));
     let wireframe_mat_h = std_materials.add(StandardMaterial {
         base_color: Color::WHITE,
@@ -1367,11 +1393,35 @@ pub fn spawn_cad_object(
         vertex_balls.push(ball);
     }
 
-    let overlays = CadObjectOverlays {
+    CadObjectOverlays {
         wireframe_edge_entity,
         boundary_edge_entity,
         vertex_balls,
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_cad_object(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    std_materials: &mut Assets<StandardMaterial>,
+    cad_materials: &mut Assets<CadSurfaceMaterial>,
+    shared: &CadSharedPrimitives,
+    scene_obj: CadSceneObject,
+    mut mesh: Mesh,
+    transform: Transform,
+    env_texture: Handle<Image>,
+) -> Entity {
+    let mut topo = CadTopology::from_mesh(&mesh);
+    topo.apply_curvature_uvs(&mut mesh);
+    topo.source_mesh = Some(mesh.clone());
+
+    let surface_mesh_h = meshes.add(mesh);
+    let cad_mat_h = cad_materials.add(CadSurfaceMaterial {
+        uniform: CadMatUniform::default(),
+        env_texture,
+    });
+    let overlays = spawn_cad_overlays(commands, meshes, std_materials, shared, &topo, transform);
 
     commands
         .spawn((
@@ -1387,7 +1437,7 @@ pub fn spawn_cad_object(
         .id()
 }
 
-fn build_edge_quad_mesh(edge_count: usize) -> Mesh {
+pub fn build_edge_quad_mesh(edge_count: usize) -> Mesh {
     let vert_count = edge_count * 4;
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0_f32, 0.0, 0.0]; vert_count]);
@@ -1403,7 +1453,7 @@ fn build_edge_quad_mesh(edge_count: usize) -> Mesh {
     mesh
 }
 
-fn world_per_pixel_at(
+pub fn world_per_pixel_at(
     point: Vec3,
     cam_pos: Vec3,
     cam_fwd: Vec3,
@@ -1436,6 +1486,13 @@ fn update_edge_quad_mesh(
     normal_bias_px: f32,
     view_bias_px: f32,
 ) {
+    let realloc_needed = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+        Some(VertexAttributeValues::Float32x3(pos)) => pos.len() != edges.len() * 4,
+        _ => true,
+    };
+    if realloc_needed {
+        *mesh = build_edge_quad_mesh(edges.len());
+    }
     let Some(VertexAttributeValues::Float32x3(positions)) =
         mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
     else {
@@ -1472,7 +1529,7 @@ fn update_edge_quad_mesh(
     }
 }
 
-fn make_unique_copy_name(base: &str, existing: &[String]) -> String {
+pub fn make_unique_copy_name(base: &str, existing: &[String]) -> String {
     let trimmed = base.trim();
     let stem = trimmed
         .rsplit_once(" (")
@@ -1494,17 +1551,9 @@ fn make_unique_copy_name(base: &str, existing: &[String]) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn handle_cad_object_actions(
-    mut commands: Commands,
     mut queue: ResMut<CadObjectActionQueue>,
-    mut seq: ResMut<CadObjectSequence>,
     mut cam_state: ResMut<ViewportCameraState>,
-    shared: Option<Res<CadSharedPrimitives>>,
-    hdri: Option<Res<GlobalHdriState>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut std_materials: ResMut<Assets<StandardMaterial>>,
-    mut cad_materials: ResMut<Assets<CadSurfaceMaterial>>,
     mut obj_query: Query<(
         Entity,
         &mut CadSceneObject,
@@ -1528,63 +1577,6 @@ fn handle_cad_object_actions(
                     let world_center = gtf.to_matrix().transform_point3(topo.bounds_center);
                     let max_s = scale.x.abs().max(scale.y.abs()).max(scale.z.abs()).max(0.1);
                     cam_state.frame_bounds(world_center, topo.bounds_radius * max_s);
-                    redraw.write(RequestRedraw);
-                }
-            }
-            CadObjectAction::Duplicate(source) => {
-                let Some(shared) = shared.as_ref() else {
-                    continue;
-                };
-                let existing_names: Vec<String> =
-                    obj_query.iter().map(|(_, o, _, _, _, _)| o.name.clone()).collect();
-                let snapshot = obj_query.get(source).ok().map(|(_, o, topo, _, tf, _)| {
-                    (o.clone(), topo.clone(), *tf)
-                });
-                if let Some((src_obj, src_topo, src_tf)) = snapshot
-                    && let Some(src_mesh) = src_topo.source_mesh
-                {
-                    let new_name = make_unique_copy_name(&src_obj.name, &existing_names);
-                    let mut dup = CadSceneObject::new(new_name, src_obj.kind, seq.next());
-                    dup.selectable = src_obj.selectable;
-                    dup.visible = src_obj.visible;
-                    dup.selected = true;
-                    dup.material_override = src_obj.material_override;
-                    dup.view_mode_override = src_obj.view_mode_override;
-                    dup.edge_color_override = src_obj.edge_color_override;
-                    dup.edge_width_override = src_obj.edge_width_override;
-                    dup.vertex_color_override = src_obj.vertex_color_override;
-                    dup.vertex_radius_override = src_obj.vertex_radius_override;
-
-                    for (_, mut existing_obj, _, _, _, _) in &mut obj_query {
-                        existing_obj.selected = false;
-                    }
-
-                    let offset_x = (src_topo.bounds_radius * 1.45).max(2.2);
-                    let mut new_tf = src_tf;
-                    new_tf.translation.x += offset_x;
-
-                    spawn_cad_object(
-                        &mut commands,
-                        &mut meshes,
-                        &mut std_materials,
-                        &mut cad_materials,
-                        shared,
-                        dup,
-                        src_mesh,
-                        new_tf,
-                        hdri.as_ref().map(|h| h.env_texture.clone()).unwrap_or_default(),
-                    );
-                    redraw.write(RequestRedraw);
-                }
-            }
-            CadObjectAction::Delete(target) => {
-                if let Ok((_, _, _, overlays, _, _)) = obj_query.get(target) {
-                    commands.entity(overlays.wireframe_edge_entity).despawn();
-                    commands.entity(overlays.boundary_edge_entity).despawn();
-                    for &b in &overlays.vertex_balls {
-                        commands.entity(b).despawn();
-                    }
-                    commands.entity(target).despawn();
                     redraw.write(RequestRedraw);
                 }
             }
@@ -1618,11 +1610,12 @@ fn handle_cad_object_actions(
                     redraw.write(RequestRedraw);
                 }
             }
+            _ => {}
         }
     }
 }
 
-fn ray_triangle_intersect(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
+pub fn ray_triangle_intersect(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
     let e1 = v1 - v0;
     let e2 = v2 - v0;
     let h = dir.cross(e2);
@@ -1645,7 +1638,7 @@ fn ray_triangle_intersect(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3)
     if t > 1e-4 { Some(t) } else { None }
 }
 
-fn ray_segment_closest(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3) -> (f32, f32) {
+pub fn ray_segment_closest(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3) -> (f32, f32) {
     let u = dir;
     let v = b - a;
     let w = origin - a;
@@ -1669,13 +1662,13 @@ fn ray_segment_closest(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3) -> (f32, f32) 
     (sc, (p_ray - p_seg).length())
 }
 
-fn ray_point_distance(origin: Vec3, dir: Vec3, pt: Vec3) -> (f32, f32) {
+pub fn ray_point_distance(origin: Vec3, dir: Vec3, pt: Vec3) -> (f32, f32) {
     let t = (pt - origin).dot(dir).max(0.0);
     let closest = origin + dir * t;
     (t, (pt - closest).length())
 }
 
-fn pick_cad_object(
+pub fn pick_cad_object(
     ray: Ray3d,
     window_h: f32,
     cam_state: &ViewportCameraState,
@@ -1784,6 +1777,7 @@ fn handle_cad_viewport_picking(
     display: Res<ViewportDisplayState>,
     gate: Res<ViewportInputGate>,
     drag_session: Res<ViewportDragSession>,
+    tool: Option<Res<crate::cad_tools::ActiveToolState>>,
     mut pick_state: ResMut<ViewportObjectPickState>,
     mut obj_query: Query<(Entity, &mut CadSceneObject, &GlobalTransform, &CadTopology)>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -1796,6 +1790,15 @@ fn handle_cad_viewport_picking(
     let left_click = !alt && mouse_buttons.just_pressed(MouseButton::Left);
     let right_click = mouse_buttons.just_pressed(MouseButton::Right);
     if !left_click && !right_click {
+        return;
+    }
+
+    if tool.as_ref().is_some_and(|t| {
+        t.mode != crate::cad_tools::BottomToolMode::Select
+            || t.modal.is_some()
+            || t.gizmo_drag.is_some()
+            || (left_click && (t.gizmo_hover.is_some() || t.box_select.is_some()))
+    }) {
         return;
     }
 
@@ -1818,8 +1821,12 @@ fn handle_cad_viewport_picking(
         return;
     };
 
-    let candidates: Vec<(Entity, &CadSceneObject, &GlobalTransform, &CadTopology)> =
-        obj_query.iter().map(|(e, o, g, t)| (e, o, g, t)).collect();
+    let in_edit = tool.as_ref().is_some_and(|t| t.in_edit_workspace());
+    let candidates: Vec<(Entity, &CadSceneObject, &GlobalTransform, &CadTopology)> = obj_query
+        .iter()
+        .filter(|(_, o, _, _)| o.kind != CadObjectKind::Plane || in_edit)
+        .map(|(e, o, g, t)| (e, o, g, t))
+        .collect();
     let hit = pick_cad_object(ray, window.height(), &cam_state, &display, &candidates);
 
     if right_click {
@@ -1872,11 +1879,15 @@ struct OverlaySyncKey {
     show_wire: bool,
     show_bound: bool,
     show_verts: bool,
+    sketch_px_bucket: i32,
+    in_edit: bool,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_cad_objects_and_overlays(
     mut sync_cache: Local<HashMap<Entity, OverlaySyncKey>>,
+    mut cache_reset: Option<ResMut<OverlaySyncCacheReset>>,
+    tool: Option<Res<crate::cad_tools::ActiveToolState>>,
     display: Res<ViewportDisplayState>,
     global_mat: Res<GlobalMaterialState>,
     cam_state: Res<ViewportCameraState>,
@@ -1887,7 +1898,8 @@ fn sync_cad_objects_and_overlays(
     mut obj_query: Query<(
         Entity,
         &CadSceneObject,
-        &CadTopology,
+        &mut CadTopology,
+        Option<&crate::cad_sketch::SketchData>,
         &CadObjectOverlays,
         &GlobalTransform,
         &MeshMaterial3d<CadSurfaceMaterial>,
@@ -1913,6 +1925,12 @@ fn sync_cad_objects_and_overlays(
     mut std_materials: ResMut<Assets<StandardMaterial>>,
     mut cad_materials: ResMut<Assets<CadSurfaceMaterial>>,
 ) {
+    if let Some(ref mut reset) = cache_reset
+        && reset.0
+    {
+        sync_cache.clear();
+        reset.0 = false;
+    }
     let win_h = windows.single().map(|w| w.height()).unwrap_or(800.0);
     let (cam_pos, cam_fwd, cam_right, cam_up) = if let Ok(cam_tf) = cam_query.single() {
         (
@@ -1943,9 +1961,27 @@ fn sync_cad_objects_and_overlays(
         pal.text_primary
     };
 
-    for (entity, obj, topo, overlays, gtf, cad_mat_h, mut surf_vis) in &mut obj_query {
+    let cam_px_w = world_per_pixel_at(
+        cam_state.pivot,
+        cam_pos,
+        cam_fwd,
+        cam_state.orthographic,
+        cam_state.distance,
+        win_h,
+    );
+    let sketch_px_bucket = (cam_px_w.max(1e-6).log2() * 6.0).round() as i32;
+    let in_edit = tool.as_ref().is_some_and(|t| t.in_edit_workspace());
+
+    for (entity, obj, mut topo, sk_opt, overlays, gtf, cad_mat_h, mut surf_vis) in &mut obj_query {
+        let being_edited = tool.as_ref().is_some_and(|t| t.is_editing_entity(entity));
+        let hidden_out_of_edit = obj.kind == CadObjectKind::Plane && !in_edit;
         let modes = effective_view_modes(obj, &display);
-        let show_surf = obj.visible && modes.show_surfaces;
+        let is_non_solid_surface = matches!(obj.kind, CadObjectKind::Plane | CadObjectKind::Sketch);
+        let show_surf = !being_edited
+            && !hidden_out_of_edit
+            && !is_non_solid_surface
+            && obj.visible
+            && modes.show_surfaces;
         let next_surf_vis = if show_surf {
             Visibility::Visible
         } else {
@@ -1953,6 +1989,15 @@ fn sync_cad_objects_and_overlays(
         };
         if *surf_vis != next_surf_vis {
             *surf_vis = next_surf_vis;
+        }
+
+        if let Some(sk) = sk_opt
+            && !being_edited
+            && sync_cache
+                .get(&entity)
+                .is_none_or(|prev| prev.sketch_px_bucket != sketch_px_bucket)
+        {
+            *topo = sk.build_topology_with_options(Vec3::Z, cam_px_w, false);
         }
 
         let mat_kind = obj.effective_material(global_mat.active);
@@ -2004,9 +2049,23 @@ fn sync_cad_objects_and_overlays(
         let (_, rot, _) = gtf.to_scale_rotation_translation();
         let edge_width_px = obj.effective_edge_width();
         let vert_radius_px = obj.effective_vertex_radius();
-        let show_wire = obj.visible && modes.show_wireframe_edges && !topo.wireframe_edges.is_empty();
-        let show_bound = obj.visible && modes.show_boundary_edges && !topo.boundary_edges.is_empty();
-        let show_verts = obj.visible && modes.show_vertices && !overlays.vertex_balls.is_empty();
+        let show_wire = !being_edited
+            && !hidden_out_of_edit
+            && obj.visible
+            && modes.show_wireframe_edges
+            && !topo.wireframe_edges.is_empty();
+        let show_bound = !being_edited
+            && !hidden_out_of_edit
+            && obj.visible
+            && modes.show_boundary_edges
+            && !topo.boundary_edges.is_empty();
+        let show_verts = !being_edited
+            && !hidden_out_of_edit
+            && obj.visible
+            && !overlays.vertex_balls.is_empty()
+            && (modes.show_vertices
+                || (obj.kind == CadObjectKind::Sketch
+                    && (obj.selected || topo.boundary_edges.is_empty())));
 
         let next_key = OverlaySyncKey {
             model,
@@ -2020,6 +2079,8 @@ fn sync_cad_objects_and_overlays(
             show_wire,
             show_bound,
             show_verts,
+            sketch_px_bucket,
+            in_edit,
         };
         let geom_dirty = sync_cache.get(&entity).is_none_or(|prev| prev != &next_key);
         if geom_dirty {

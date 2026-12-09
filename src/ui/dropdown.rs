@@ -30,6 +30,7 @@ pub struct ShredderDropdown<'a> {
     height: f32,
     placement: DropdownPlacement,
     enabled: bool,
+    enabled_options: Option<&'a [bool]>,
 }
 
 impl<'a> ShredderDropdown<'a> {
@@ -43,7 +44,13 @@ impl<'a> ShredderDropdown<'a> {
             height: metrics::DROPDOWN_HEIGHT,
             placement: DropdownPlacement::Below,
             enabled: true,
+            enabled_options: None,
         }
+    }
+
+    pub fn option_enabled(mut self, mask: &'a [bool]) -> Self {
+        self.enabled_options = Some(mask);
+        self
     }
 
     pub fn label_override(mut self, label: &'a str) -> Self {
@@ -168,16 +175,26 @@ impl<'a> ShredderDropdown<'a> {
                 .show(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for (idx, option) in self.options.iter().enumerate() {
+                        let item_enabled = self
+                            .enabled_options
+                            .and_then(|m| m.get(idx).copied())
+                            .unwrap_or(true);
                         let is_selected = *self.selected == idx;
                         let item_w = ui.available_width().max(self.width - 16.0);
-                        let (item_rect, item_resp) =
-                            ui.allocate_exact_size(vec2(item_w, self.height), Sense::click());
+                        let (item_rect, item_resp) = ui.allocate_exact_size(
+                            vec2(item_w, self.height),
+                            if item_enabled {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
 
-                        if item_resp.hovered() {
+                        if item_enabled && item_resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
 
-                        let highlight = is_selected || item_resp.hovered();
+                        let highlight = item_enabled && (is_selected || item_resp.hovered());
                         let row_t = ui.ctx().animate_bool_with_time(
                             popup_id.with(("row", idx)),
                             highlight,
@@ -190,7 +207,12 @@ impl<'a> ShredderDropdown<'a> {
                             row_bg,
                         );
 
-                        let item_fg = lerp_color(pal.text_primary, pal.accent_fg, row_t);
+                        let base_fg = if item_enabled {
+                            pal.text_primary
+                        } else {
+                            pal.disabled_fg
+                        };
+                        let item_fg = lerp_color(base_fg, pal.accent_fg, row_t);
                         let label_galley = ui.painter().layout_no_wrap(
                             (*option).to_owned(),
                             text_font(font_sz),
@@ -202,7 +224,7 @@ impl<'a> ShredderDropdown<'a> {
                         );
                         ui.painter().galley(pos, label_galley, item_fg);
 
-                        if item_resp.clicked() {
+                        if item_enabled && item_resp.clicked() {
                             if *self.selected != idx {
                                 *self.selected = idx;
                                 response.mark_changed();

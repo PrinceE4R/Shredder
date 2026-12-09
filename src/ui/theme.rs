@@ -370,8 +370,20 @@ pub fn apply_theme_state(ctx: &egui::Context, state: &ShredderThemeState) {
     } else {
         egui::Theme::Dark
     };
-    if prev != pal {
-        configure_theme_visuals(ctx, egui_theme, &pal);
+    let cur_style = ctx.style_of(egui_theme);
+    let visuals_stale = cur_style.visuals.selection.bg_fill != pal.accent_primary
+        || cur_style.visuals.panel_fill != pal.canvas_bg;
+    if prev != pal || visuals_stale {
+        let dark_pal = ShredderPalette::for_theme_state(&ShredderThemeState {
+            light_mode: false,
+            ..*state
+        });
+        let light_pal = ShredderPalette::for_theme_state(&ShredderThemeState {
+            light_mode: true,
+            ..*state
+        });
+        configure_theme_visuals(ctx, egui::Theme::Dark, &dark_pal);
+        configure_theme_visuals(ctx, egui::Theme::Light, &light_pal);
     }
     ctx.set_theme(egui_theme);
 }

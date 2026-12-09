@@ -12,10 +12,16 @@ use bevy_egui::{
 use egui_phosphor::fill as icons;
 
 use crate::backdrop_blur::BlurBackdropTarget;
+use crate::cad_plane::DatumPlaneData;
+use crate::cad_sketch::SketchData;
+use crate::cad_tools::{ActiveToolState, PendingProjectLoad};
+use crate::cad_tools_ui::{
+    render_bottom_tool_bar, render_right_tool_card, render_viewport_tool_overlays,
+};
 use crate::hdri::{GlobalHdriState, HdriAction, HdriActionQueue, HdriPreviewTextures, HdriToastQueue};
 use crate::project_file::{
-    ProjectDialogChannel, ProjectDialogResult, ShredderProjectArchive, ShredderProjectFile,
-    load_project_archive, save_project_archive,
+    ProjectDialogChannel, ProjectDialogResult, SerializedDatumPlane, SerializedSketch,
+    ShredderProjectArchive, ShredderProjectFile, load_project_archive, save_project_archive,
 };
 use crate::svg::rasterize_svg_to_image;
 use crate::ui::{
@@ -25,7 +31,10 @@ use crate::ui::{
     show_global_color_picker_dialog, show_menu_popup, shredder_divider, text_font,
     theme::vertical_gradient_shape,
 };
-use crate::view_cube::{HdriToolbarContext, render_viewport_toolbar};
+use crate::view_cube::{
+    HdriToolbarContext, WORKSPACE_MODE_OBSERVE, WORKSPACE_MODE_SKETCH, normalize_workspace_mode,
+    render_viewport_toolbar,
+};
 use crate::viewport::{ViewPreset, ViewportCameraState, ViewportDisplayState, ViewportInputGate};
 
 const LOGO_SVG: &str = include_str!("../assets/logos/ShredderLogo.svg");
@@ -47,7 +56,8 @@ use crate::materials::{
     render_material_picker_list,
 };
 use crate::scene_objects::{
-    CadObjectAction, CadObjectActionQueue, CadSceneObject, GlobalMaterialState, LocalViewModes,
+    CadObjectAction, CadObjectActionQueue, CadObjectKind, CadSceneObject, GlobalMaterialState,
+    LocalViewModes,
 };
 use crate::ui::{
     ShredderPillButton, ShredderSlider, ShredderSwitch, ShredderTextField, icon_font, lerp_color,
@@ -63,7 +73,7 @@ pub enum ColorPickerTarget {
     ObjectVertex(Entity),
 }
 
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub struct WindowChromeState {
     pub maximized: bool,
     pub show_controls_help: bool,
@@ -85,6 +95,33 @@ pub struct WindowChromeState {
     pub context_menu_mat_search: String,
     pub context_menu_mat_expanded: bool,
     pub toasts: ShredderToastQueue,
+}
+
+impl Default for WindowChromeState {
+    fn default() -> Self {
+        Self {
+            maximized: false,
+            show_controls_help: false,
+            color_picker: GlobalColorPickerState::default(),
+            color_picker_target: ColorPickerTarget::None,
+            color_picker_prev_override: None,
+            workspace_mode: WORKSPACE_MODE_OBSERVE,
+            current_project_path: None,
+            project_assets: BTreeMap::new(),
+            global_mat_search: String::new(),
+            global_hdri_search: String::new(),
+            directory_search: String::new(),
+            renaming_entity: None,
+            rename_buf: String::new(),
+            rename_focus_requested: false,
+            name_scroll_x: HashMap::new(),
+            context_menu_entity: None,
+            context_menu_pos: Pos2::ZERO,
+            context_menu_mat_search: String::new(),
+            context_menu_mat_expanded: false,
+            toasts: ShredderToastQueue::default(),
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -164,6 +201,7 @@ fn handle_borderless_window_resize(
 #[derive(Default)]
 pub struct UiFrameCache {
     last_theme: Option<ShredderThemeState>,
+    last_synced_tool_ws: Option<usize>,
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -188,6 +226,22 @@ pub struct AppUiMiscParams<'w> {
     redraw: Option<MessageWriter<'w, bevy::window::RequestRedraw>>,
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct CadToolsUiParams<'w, 's> {
+    tool: Option<ResMut<'w, ActiveToolState>>,
+    load_queue: Option<ResMut<'w, PendingProjectLoad>>,
+    cad_objects: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static mut CadSceneObject,
+            Option<&'static SketchData>,
+            Option<&'static DatumPlaneData>,
+        ),
+    >,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProjectFileAction {
     NewScene,
@@ -209,7 +263,7 @@ pub fn viewport_ui_system(
     mut cam_state: ResMut<ViewportCameraState>,
     mut display_state: ResMut<ViewportDisplayState>,
     mut global_material: ResMut<GlobalMaterialState>,
-    mut cad_objects: Query<(Entity, &mut CadSceneObject)>,
+    mut tool_params: CadToolsUiParams,
     mut cad_actions: ResMut<CadObjectActionQueue>,
     mut pick_state: ResMut<ViewportObjectPickState>,
     mut gate: ResMut<ViewportInputGate>,
@@ -317,6 +371,7 @@ pub fn viewport_ui_system(
                             &mut chrome,
                             &mut misc_params.app_exit,
                             &mut pending_file_action,
+                            &mut cad_actions,
                         );
                     } else {
                         left_cluster_end_x = logo_end_x + 14.0;
@@ -401,6 +456,16 @@ pub fn viewport_ui_system(
     // -------------------------------------------------------------------------
     // 2. VIEWPORT TOOLBAR STRIP & DOCKED SIDE/BOTTOM BARS (75% / 50 blur)
     // -------------------------------------------------------------------------
+    if let Some(ref tool) = tool_params.tool
+        && ui_cache
+            .last_synced_tool_ws
+            .is_some_and(|prev| prev != tool.workspace_mode)
+    {
+        chrome.workspace_mode = normalize_workspace_mode(tool.workspace_mode);
+    } else {
+        chrome.workspace_mode = normalize_workspace_mode(chrome.workspace_mode);
+    }
+
     let cube_d = (vp_h * 0.098).clamp(72.0, 90.0);
     let strip_top = top_h + (margin * 0.85).max(8.0);
     let chrome_ref = &mut *chrome;
@@ -428,6 +493,11 @@ pub fn viewport_ui_system(
         &mut disp_copy,
         &mut gate,
     );
+    chrome_ref.workspace_mode = normalize_workspace_mode(chrome_ref.workspace_mode);
+    if let Some(ref mut tool) = tool_params.tool {
+        tool.workspace_mode = chrome_ref.workspace_mode;
+        ui_cache.last_synced_tool_ws = Some(chrome_ref.workspace_mode);
+    }
     if !pending_hdri_actions.is_empty()
         && let Some(ref mut q) = hdri_params.actions
     {
@@ -453,7 +523,7 @@ pub fn viewport_ui_system(
         chrome.context_menu_mat_search.clear();
     }
 
-    // Floating Left ("Scene Objects") & empty Right card matching UI_DESIGN_SPEC.txt:
+    // Floating Left ("Scene Objects") & context Right card matching UI_DESIGN_SPEC.txt:
     // 22px rounded corners, borderless frosted gradient, uniform viewport margin inset.
     let mut left_edge = vp.left() + margin;
     let mut right_edge = vp.right() - margin;
@@ -476,30 +546,50 @@ pub fn viewport_ui_system(
         ui_rects.push(right_rect);
         draw_frosted_bar(ctx, "shredder_right_bar", right_rect, card_rounding, blur_tex);
 
-        let mut pairs: Vec<(Entity, Mut<'_, CadSceneObject>)> = cad_objects.iter_mut().collect();
-        let mut obj_slices: Vec<(Entity, &mut CadSceneObject)> =
-            pairs.iter_mut().map(|(e, o)| (*e, &mut **o)).collect();
+        let scene_planes: Vec<(String, DatumPlaneData, bool)> = tool_params
+            .cad_objects
+            .iter()
+            .filter_map(|(_, o, _, pl)| pl.map(|p| (o.name.clone(), p.clone(), o.selected)))
+            .collect();
 
-        render_scene_objects_directory_items(
-            ctx,
-            left_rect,
-            &mut chrome,
-            mat_copy,
-            &mut obj_slices,
-            &mut cad_actions,
-        );
+        {
+            let mut pairs: Vec<(
+                Entity,
+                Mut<'_, CadSceneObject>,
+                Option<&SketchData>,
+                Option<&DatumPlaneData>,
+            )> = tool_params.cad_objects.iter_mut().collect();
+            let mut obj_slices: Vec<(Entity, &mut CadSceneObject)> =
+                pairs.iter_mut().map(|(e, o, _, _)| (*e, &mut **o)).collect();
+
+            render_scene_objects_directory_items(
+                ctx,
+                left_rect,
+                &mut chrome,
+                mat_copy,
+                &mut obj_slices,
+                &mut cad_actions,
+                tool_params.tool.as_deref_mut(),
+            );
+        }
+
+        if let Some(ref mut tool) = tool_params.tool {
+            render_right_tool_card(ctx, right_rect, tool, &scene_planes);
+        }
     }
 
     // Bottom capsule bar centered safely in the open span between Left and Right bars
     let open_span = (right_edge - left_edge - margin * 2.0).max(120.0);
     let bottom_w = open_span.min((vp_w * 0.44).clamp(180.0, 560.0));
     let bottom_h = (vp_h * 0.068).clamp(40.0, 56.0);
+    let mut bottom_top_y = None;
     if vp_h - top_h > bottom_h + margin * 3.0 {
         let center_x = (left_edge + right_edge) * 0.5;
         let bottom_rect = Rect::from_min_max(
             pos2(center_x - bottom_w * 0.5, vp.bottom() - margin - bottom_h),
             pos2(center_x + bottom_w * 0.5, vp.bottom() - margin),
         );
+        bottom_top_y = Some(bottom_rect.top());
         ui_rects.push(bottom_rect);
         draw_frosted_bar(
             ctx,
@@ -508,6 +598,13 @@ pub fn viewport_ui_system(
             metrics::pill_radius(bottom_h),
             blur_tex,
         );
+        if let Some(ref mut tool) = tool_params.tool {
+            render_bottom_tool_bar(ctx, bottom_rect, tool);
+        }
+    }
+
+    if let Some(ref tool) = tool_params.tool {
+        render_viewport_tool_overlays(ctx, tool, bottom_top_y);
     }
 
     if let Some(menu_rect) = render_object_context_menu(
@@ -516,8 +613,9 @@ pub fn viewport_ui_system(
         &disp_copy,
         mat_copy,
         mat_previews.as_deref(),
-        &mut cad_objects,
+        &mut tool_params.cad_objects,
         &mut cad_actions,
+        tool_params.tool.as_deref_mut(),
     ) {
         ui_rects.push(menu_rect);
         gate.context_menu_open = true;
@@ -570,7 +668,7 @@ pub fn viewport_ui_system(
     match chrome.color_picker_target {
         ColorPickerTarget::None => {}
         ColorPickerTarget::ObjectEdge(target_e) => {
-            if let Ok((_, mut obj)) = cad_objects.get_mut(target_e) {
+            if let Ok((_, mut obj, _, _)) = tool_params.cad_objects.get_mut(target_e) {
                 let default_edge_col = if theme_copy.light_mode {
                     pal.accent_primary
                 } else {
@@ -614,7 +712,7 @@ pub fn viewport_ui_system(
             }
         }
         ColorPickerTarget::ObjectVertex(target_e) => {
-            if let Ok((_, mut obj)) = cad_objects.get_mut(target_e) {
+            if let Ok((_, mut obj, _, _)) = tool_params.cad_objects.get_mut(target_e) {
                 let default_vert_col = if theme_copy.light_mode {
                     pal.accent_secondary
                 } else {
@@ -678,26 +776,132 @@ pub fn viewport_ui_system(
     }
 
     if let Some(action) = pending_file_action {
-        let capture_archive = |chrome_ref: &WindowChromeState| ShredderProjectArchive {
-            project: ShredderProjectFile::capture(
-                &theme_copy,
-                mat_copy,
-                hdri_params.state.as_deref(),
-                chrome_ref.workspace_mode,
-                &cam_copy,
-                &disp_copy,
-            ),
-            assets: chrome_ref.project_assets.clone(),
+        let collect_scene_lines_and_planes = || -> (Vec<SerializedSketch>, Vec<SerializedDatumPlane>) {
+            let mut rows: Vec<(
+                u64,
+                Entity,
+                CadSceneObject,
+                Option<SketchData>,
+                Option<DatumPlaneData>,
+            )> = tool_params
+                .cad_objects
+                .iter()
+                .map(|(e, o, sk, pl)| (o.created_order, e, o.clone(), sk.cloned(), pl.cloned()))
+                .collect();
+            rows.sort_by_key(|(ord, _, _, _, _)| *ord);
+
+            let mut lines = Vec::new();
+            let mut planes = Vec::new();
+            let active_sk = tool_params
+                .tool
+                .as_ref()
+                .and_then(|t| t.sketch_draft.as_ref());
+            let active_pl = tool_params
+                .tool
+                .as_ref()
+                .and_then(|t| t.plane_draft.as_ref());
+
+            for (_, e, obj, sk_opt, pl_opt) in rows {
+                if let Some(sk) = sk_opt {
+                    let (name, data) = if let Some(d) = active_sk
+                        && d.editing_entity == Some(e)
+                    {
+                        (d.name.clone(), d.data.clone())
+                    } else {
+                        (obj.name.clone(), sk)
+                    };
+                    lines.push(SerializedSketch {
+                        name,
+                        visible: obj.visible,
+                        selectable: obj.selectable,
+                        selected: obj.selected,
+                        data,
+                        edge_color: obj.edge_color_override,
+                        edge_width: obj.edge_width_override,
+                        vertex_color: obj.vertex_color_override,
+                        vertex_radius: obj.vertex_radius_override,
+                    });
+                } else if let Some(pl) = pl_opt {
+                    let (name, data) = if let Some(d) = active_pl
+                        && d.editing_entity == Some(e)
+                    {
+                        (d.name.clone(), d.data.clone())
+                    } else {
+                        (obj.name.clone(), pl)
+                    };
+                    planes.push(SerializedDatumPlane {
+                        name,
+                        visible: obj.visible,
+                        selectable: obj.selectable,
+                        selected: obj.selected,
+                        data,
+                        edge_color: obj.edge_color_override,
+                        edge_width: obj.edge_width_override,
+                    });
+                }
+            }
+
+            if let Some(d) = active_sk
+                && d.editing_entity.is_none()
+                && !d.data.points.is_empty()
+            {
+                lines.push(SerializedSketch {
+                    name: d.name.clone(),
+                    visible: true,
+                    selectable: true,
+                    selected: true,
+                    data: d.data.clone(),
+                    ..Default::default()
+                });
+            }
+            if let Some(d) = active_pl
+                && d.editing_entity.is_none()
+            {
+                planes.push(SerializedDatumPlane {
+                    name: d.name.clone(),
+                    visible: true,
+                    selectable: true,
+                    selected: true,
+                    data: d.data.clone(),
+                    ..Default::default()
+                });
+            }
+            (lines, planes)
+        };
+
+        let capture_archive = |chrome_ref: &WindowChromeState| {
+            let (lines, planes) = collect_scene_lines_and_planes();
+            ShredderProjectArchive {
+                project: ShredderProjectFile::capture(
+                    &theme_copy,
+                    mat_copy,
+                    hdri_params.state.as_deref(),
+                    chrome_ref.workspace_mode,
+                    &cam_copy,
+                    &disp_copy,
+                    lines,
+                    planes,
+                ),
+                assets: chrome_ref.project_assets.clone(),
+            }
         };
         match action {
             ProjectFileAction::NewScene => {
                 chrome.current_project_path = None;
                 chrome.project_assets.clear();
-                chrome.workspace_mode = 0;
+                chrome.workspace_mode = WORKSPACE_MODE_OBSERVE;
+                if let Some(ref mut tool) = tool_params.tool {
+                    tool.workspace_mode = WORKSPACE_MODE_OBSERVE;
+                }
                 cam_copy = ViewportCameraState::default();
                 disp_copy = ViewportDisplayState::default();
                 mat_copy = CadMaterialKind::Default;
                 cad_actions.push(CadObjectAction::ShowAll);
+                if let Some(ref mut lq) = tool_params.load_queue {
+                    lq.lines.clear();
+                    lq.planes.clear();
+                    lq.replace_scene = true;
+                }
                 chrome.toasts.push(
                     ctx,
                     icons::FILE,
@@ -776,6 +980,11 @@ pub fn viewport_ui_system(
                         apply_theme_state(ctx, &theme_copy);
                         chrome.current_project_path = Some(path.clone());
                         chrome.project_assets = archive.assets;
+                        if let Some(ref mut lq) = tool_params.load_queue {
+                            lq.lines = archive.project.lines.clone();
+                            lq.planes = archive.project.planes.clone();
+                            lq.replace_scene = true;
+                        }
                         let name = path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -838,6 +1047,11 @@ pub fn viewport_ui_system(
             chrome.toasts.push(ctx, icons::IMAGE, msg, acc);
         }
     }
+    if let Some(ref mut tool) = tool_params.tool {
+        for (msg, acc) in tool.status_toasts.drain(..) {
+            chrome.toasts.push(ctx, icons::INFO, msg, acc);
+        }
+    }
     chrome.toasts.show(ctx);
 
     if theme_copy != *theme {
@@ -866,6 +1080,7 @@ fn render_top_bar_menus(
     chrome: &mut WindowChromeState,
     app_exit: &mut MessageWriter<AppExit>,
     pending_file_action: &mut Option<ProjectFileAction>,
+    cad_actions: &mut CadObjectActionQueue,
 ) -> f32 {
     let ctx = ui.ctx().clone();
     let prev_spacing = ui.spacing().item_spacing.x;
@@ -927,6 +1142,15 @@ fn render_top_bar_menus(
         ShredderMenuEntry::action("redo", icons::ARROW_CLOCKWISE, "Redo")
             .with_shortcut("Ctrl+Y"),
         ShredderMenuEntry::Divider,
+        ShredderMenuEntry::action("cut", icons::SCISSORS, "Cut").with_shortcut("Ctrl+X"),
+        ShredderMenuEntry::action("copy", icons::COPY, "Copy").with_shortcut("Ctrl+C"),
+        ShredderMenuEntry::action("paste", icons::CLIPBOARD, "Paste").with_shortcut("Ctrl+V"),
+        ShredderMenuEntry::action("select_all", icons::SELECTION, "Select All")
+            .with_shortcut("Ctrl+A"),
+        ShredderMenuEntry::action("delete", icons::TRASH, "Delete")
+            .with_shortcut("Del")
+            .danger(),
+        ShredderMenuEntry::Divider,
         ShredderMenuEntry::action("reset_pivot", icons::FRAME_CORNERS, "Reset Camera Pivot")
             .with_shortcut("Home"),
         ShredderMenuEntry::action("center_origin", icons::CUBE_FOCUS, "Center Origin"),
@@ -936,16 +1160,17 @@ fn render_top_bar_menus(
         &edit_resp,
         "edit",
         &edit_entries,
-        208.0,
+        216.0,
         popup_gap(&edit_resp),
     ) {
         match action {
-            "undo" => {
-                chrome.toasts.push(&ctx, icons::ARROW_COUNTER_CLOCKWISE, "Nothing to undo", ShredderAccent::Blue);
-            }
-            "redo" => {
-                chrome.toasts.push(&ctx, icons::ARROW_CLOCKWISE, "Nothing to redo", ShredderAccent::Blue);
-            }
+            "undo" => cad_actions.push(CadObjectAction::Undo),
+            "redo" => cad_actions.push(CadObjectAction::Redo),
+            "cut" => cad_actions.push(CadObjectAction::CutSelected),
+            "copy" => cad_actions.push(CadObjectAction::CopySelected),
+            "paste" => cad_actions.push(CadObjectAction::Paste),
+            "select_all" => cad_actions.push(CadObjectAction::SelectAll),
+            "delete" => cad_actions.push(CadObjectAction::DeleteSelected),
             "reset_pivot" => cam_state.frame_cube(),
             "center_origin" => cam_state.target_pivot = Vec3::ZERO,
             _ => {}
@@ -1071,6 +1296,14 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
                 ("Snap Views", "Numpad 1, 3, 7  (+Ctrl Opposite)"),
                 ("Ortho / Persp", "Numpad 5"),
                 ("Frame Cube", "Home"),
+                ("Box Select", "Left Drag in Select Mode (+Shift)"),
+                ("Transform Modal", "G (Grab) · S (Scale) · R (Rotate)"),
+                ("Axis / Plane Lock", "X / Y / Z  (+Shift Plane Lock)"),
+                ("Draw / Select Toggle", "Tab (in Sketch mode)"),
+                ("Open Point / End Draw", "Shift+LMB / Enter or Esc"),
+                ("Group / Chain", "J or Ctrl+G (+Shift Ungroup)"),
+                ("Free Bezier Handle", "Alt + Drag Handle"),
+                ("Edit / Clipboard", "Del · Ctrl+X / C / V / Z / Y / A"),
             ];
             for (action, keys) in rows {
                 ui.horizontal(|ui| {
@@ -1130,6 +1363,37 @@ fn render_top_bar_theme_popup(
                 .max_width(316.0)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("PRIMARY COLOR")
+                                .font(text_font(11.5))
+                                .strong()
+                                .color(pal.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let is_custom = theme.primary_color != palette::ACCENT_BLUE;
+                            if ShredderPillButton::new("Reset")
+                                .accent(ShredderAccent::Blue)
+                                .height(26.0)
+                                .enabled(is_custom)
+                                .show(ui)
+                                .clicked()
+                            {
+                                theme.primary_color = palette::ACCENT_BLUE;
+                            }
+                        });
+                    });
+
+                    ShredderColorPicker::new("topbar_theme_primary", &mut theme.primary_color)
+                        .width(ui.available_width())
+                        .show_alpha(false)
+                        .show_presets(true)
+                        .show(ui);
+
+                    ui.add_space(2.0);
+                    shredder_divider(ui);
+                    ui.add_space(2.0);
+
                     ui.label(
                         egui::RichText::new("APPEARANCE")
                             .font(text_font(11.5))
@@ -1162,37 +1426,6 @@ fn render_top_bar_theme_popup(
                                 .show(ui);
                         });
                     });
-
-                    ui.add_space(2.0);
-                    shredder_divider(ui);
-                    ui.add_space(2.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("PRIMARY COLOR")
-                                .font(text_font(11.5))
-                                .strong()
-                                .color(pal.text_muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let is_custom = theme.primary_color != palette::ACCENT_BLUE;
-                            if ShredderPillButton::new("Reset")
-                                .accent(ShredderAccent::Blue)
-                                .height(26.0)
-                                .enabled(is_custom)
-                                .show(ui)
-                                .clicked()
-                            {
-                                theme.primary_color = palette::ACCENT_BLUE;
-                            }
-                        });
-                    });
-
-                    ShredderColorPicker::new("topbar_theme_primary", &mut theme.primary_color)
-                        .width(ui.available_width())
-                        .show_alpha(false)
-                        .show_presets(true)
-                        .show(ui);
                 });
         });
 
@@ -1264,6 +1497,7 @@ fn render_scene_objects_directory_items(
     global_material: CadMaterialKind,
     items: &mut [(Entity, &mut CadSceneObject)],
     cad_actions: &mut CadObjectActionQueue,
+    mut tool_opt: Option<&mut ActiveToolState>,
 ) -> Option<(Rect, Rect)> {
     let pal = active_palette(ctx);
     let inner = floating_card_inner_rect(left_rect);
@@ -1363,8 +1597,26 @@ fn render_scene_objects_directory_items(
                             let icon_col_w = 24.0;
                             let btn_sz = 22.0;
                             let btn_gap = 4.0;
-                            let right_btns_w = btn_sz * 2.0 + btn_gap + 6.0;
+                            let show_edit_btn =
+                                matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane);
+                            let right_btns_w = if show_edit_btn {
+                                btn_sz * 3.0 + btn_gap * 2.0 + 6.0
+                            } else {
+                                btn_sz * 2.0 + btn_gap + 6.0
+                            };
 
+                            let edit_rect = show_edit_btn.then(|| {
+                                Rect::from_center_size(
+                                    pos2(
+                                        row_rect.right()
+                                            - 8.0
+                                            - (btn_sz + btn_gap) * 2.0
+                                            - btn_sz * 0.5,
+                                        row_rect.center().y,
+                                    ),
+                                    vec2(btn_sz, btn_sz),
+                                )
+                            });
                             let sel_rect = Rect::from_center_size(
                                 pos2(
                                     row_rect.right() - 8.0 - btn_sz - btn_gap - btn_sz * 0.5,
@@ -1377,6 +1629,9 @@ fn render_scene_objects_directory_items(
                                 vec2(btn_sz, btn_sz),
                             );
 
+                            let edit_resp = edit_rect.map(|er| {
+                                ui.interact(er, egui::Id::new(("dir_edit", entity)), Sense::click())
+                            });
                             let sel_resp = ui.interact(
                                 sel_rect,
                                 egui::Id::new(("dir_sel", entity)),
@@ -1398,8 +1653,10 @@ fn render_scene_objects_directory_items(
                                 Sense::click(),
                             );
 
-                            let row_hovered =
-                                body_resp.hovered() || sel_resp.hovered() || eye_resp.hovered();
+                            let row_hovered = body_resp.hovered()
+                                || sel_resp.hovered()
+                                || eye_resp.hovered()
+                                || edit_resp.as_ref().is_some_and(|r| r.hovered());
                             if row_hovered {
                                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                             }
@@ -1466,6 +1723,15 @@ fn render_scene_objects_directory_items(
                             if is_renaming {
                                 let edit_id = egui::Id::new(("dir_rename_input", entity));
                                 ui.scope_builder(egui::UiBuilder::new().max_rect(name_slot), |ui| {
+                                    {
+                                        let v = ui.visuals_mut();
+                                        v.selection.bg_fill = pal.accent_primary;
+                                        v.selection.stroke = Stroke::new(1.5, pal.accent_primary);
+                                        v.text_cursor.stroke = Stroke::new(
+                                            metrics::BORDER_WIDTH,
+                                            pal.text_primary,
+                                        );
+                                    }
                                     let te = egui::TextEdit::singleline(&mut chrome.rename_buf)
                                         .id(edit_id)
                                         .font(text_font(13.0))
@@ -1549,6 +1815,34 @@ fn render_scene_objects_directory_items(
                                 meta_col,
                             );
 
+                            if let (Some(er), Some(eref)) = (edit_rect, &edit_resp) {
+                                let is_cur_edit = tool_opt
+                                    .as_ref()
+                                    .is_some_and(|t| t.is_editing_entity(entity));
+                                let edit_tint = if is_cur_edit || eref.hovered() {
+                                    pal.accent_primary
+                                } else {
+                                    lerp_color(pal.text_muted, pal.text_primary, 0.62)
+                                };
+                                if eref.hovered() || is_cur_edit {
+                                    ui.painter().rect_filled(
+                                        er,
+                                        CornerRadius::from(6.0),
+                                        pal.surface_hover,
+                                    );
+                                }
+                                let edit_g = ui.painter().layout_no_wrap(
+                                    icons::PENCIL_SIMPLE.to_owned(),
+                                    icon_font(13.5),
+                                    edit_tint,
+                                );
+                                ui.painter().galley(
+                                    er.center() - edit_g.size() * 0.5,
+                                    edit_g,
+                                    edit_tint,
+                                );
+                            }
+
                             let sel_icon = if obj.selectable {
                                 icons::SELECTION
                             } else {
@@ -1614,6 +1908,20 @@ fn render_scene_objects_directory_items(
                                 eye_tint,
                             );
 
+                            if let Some(ref eref) = edit_resp {
+                                if eref.clicked() {
+                                    chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                    if let Some(ref mut t) = tool_opt {
+                                        t.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                        t.edit_entity_requested = Some(entity);
+                                    }
+                                }
+                                let _ = eref.clone().on_hover_text(if obj.kind == CadObjectKind::Sketch {
+                                    "Edit Sketch (switches to Sketch Mode)"
+                                } else {
+                                    "Edit Datum Plane (switches to Sketch Mode)"
+                                });
+                            }
                             if sel_resp.clicked() {
                                 obj.selectable = !obj.selectable;
                             }
@@ -2125,11 +2433,17 @@ fn render_object_context_menu(
     display: &ViewportDisplayState,
     global_material: CadMaterialKind,
     mat_previews: Option<&MaterialPreviewTextures>,
-    cad_objects: &mut Query<(Entity, &mut CadSceneObject)>,
+    cad_objects: &mut Query<(
+        Entity,
+        &mut CadSceneObject,
+        Option<&SketchData>,
+        Option<&DatumPlaneData>,
+    )>,
     cad_actions: &mut CadObjectActionQueue,
+    mut tool_opt: Option<&mut ActiveToolState>,
 ) -> Option<Rect> {
     let target_entity = chrome.context_menu_entity?;
-    let Ok((_, mut obj)) = cad_objects.get_mut(target_entity) else {
+    let Ok((_, mut obj, _, _)) = cad_objects.get_mut(target_entity) else {
         chrome.context_menu_entity = None;
         return None;
     };
@@ -2263,8 +2577,31 @@ fn render_object_context_menu(
                         });
 
                         // CAD Quick Actions: two clean non-overlapping pill rows
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            if matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane)
+                                && ShredderPillButton::new(if obj.kind == CadObjectKind::Sketch {
+                                    "Edit Sketch"
+                                } else {
+                                    "Edit Plane"
+                                })
+                                .icon(if obj.kind == CadObjectKind::Sketch {
+                                    icons::BEZIER_CURVE
+                                } else {
+                                    icons::PARALLELOGRAM
+                                })
+                                .accent(ShredderAccent::Green)
+                                .height(28.0)
+                                .show(ui)
+                                .clicked()
+                            {
+                                chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                if let Some(ref mut t) = tool_opt {
+                                    t.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                    t.edit_entity_requested = Some(target_entity);
+                                }
+                                close_menu = true;
+                            }
                             if ShredderPillButton::new("Frame")
                                 .icon(icons::MAGNIFYING_GLASS_PLUS)
                                 .accent(ShredderAccent::Blue)
@@ -2418,6 +2755,7 @@ mod tests {
                         CadMaterialKind::Default,
                         &mut slices,
                         &mut actions,
+                        None,
                     );
                     let (area_rect, search_rect) = res.expect("directory rendered");
                     assert!(

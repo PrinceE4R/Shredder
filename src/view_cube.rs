@@ -21,12 +21,37 @@ use crate::ui::{
 };
 use crate::viewport::{ViewPreset, ViewportCameraState, ViewportDisplayState, ViewportInputGate};
 
-pub const WORKSPACE_MODES: [&str; 4] = [
-    "Model Mode",
+pub const WORKSPACE_MODE_SETUP: usize = 0;
+pub const WORKSPACE_MODE_OBSERVE: usize = 1;
+pub const WORKSPACE_MODE_SKETCH: usize = 2;
+
+pub const WORKSPACE_MODES: [&str; 7] = [
+    "Setup Mode",
+    "Observe Mode",
+    "Sketch Mode",
     "Surface Mode",
-    "Inspect Mode",
+    "Organic Mode",
+    "Export Mode",
     "Render Mode",
 ];
+
+pub const WORKSPACE_MODE_ENABLED: [bool; 7] = [
+    false, // Setup Mode
+    true,  // Observe Mode
+    true,  // Sketch Mode
+    false, // Surface Mode
+    false, // Organic Mode
+    false, // Export Mode
+    false, // Render Mode
+];
+
+pub fn normalize_workspace_mode(raw: usize) -> usize {
+    if matches!(raw, WORKSPACE_MODE_OBSERVE | WORKSPACE_MODE_SKETCH) {
+        raw
+    } else {
+        WORKSPACE_MODE_OBSERVE
+    }
+}
 
 const CHAMFER_M: f32 = 0.72;
 const CHAMFER_T: f32 = 0.44;
@@ -261,6 +286,7 @@ pub fn render_viewport_toolbar(
                         workspace_mode,
                         &WORKSPACE_MODES,
                     )
+                    .option_enabled(&WORKSPACE_MODE_ENABLED)
                     .width(mode_w)
                     .height(metrics::DROPDOWN_HEIGHT)
                     .show(ui);

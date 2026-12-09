@@ -160,6 +160,12 @@ impl<'a> ShredderTextField<'a> {
                     if !self.enabled {
                         ui.disable();
                     }
+                    {
+                        let v = ui.visuals_mut();
+                        v.selection.bg_fill = pal.accent_primary;
+                        v.selection.stroke = Stroke::new(1.5, pal.accent_primary);
+                        v.text_cursor.stroke = Stroke::new(metrics::BORDER_WIDTH, pal.text_primary);
+                    }
                     let te = TextEdit::singleline(self.text)
                         .font(text_font(font_sz))
                         .text_color(text_color)
@@ -225,7 +231,7 @@ impl<'a> ShredderTextField<'a> {
         }
 
         if focus_t > 0.01 {
-            let border_col = lerp_color(Color32::TRANSPARENT, pal.accent_secondary, focus_t);
+            let border_col = lerp_color(Color32::TRANSPARENT, pal.accent_primary, focus_t);
             ui.painter().rect_stroke(
                 pill_rect,
                 rounding,
@@ -290,7 +296,7 @@ impl<'a> ShredderNumberField<'a> {
     }
 
     pub fn width(mut self, width: f32) -> Self {
-        self.width = Some(width.max(80.0));
+        self.width = Some(width.max(52.0));
         self
     }
 
@@ -320,7 +326,7 @@ impl<'a> ShredderNumberField<'a> {
                 .ctx()
                 .data_mut(|d| d.get_temp::<bool>(editing_id).unwrap_or(false));
 
-        let width = self.width.unwrap_or_else(|| ui.available_width().max(110.0));
+        let width = self.width.unwrap_or_else(|| ui.available_width().max(52.0));
         let font_sz = (self.height * 0.41).clamp(11.5, 16.0);
         let rounding = metrics::pill_radius(self.height);
 
@@ -355,6 +361,13 @@ impl<'a> ShredderNumberField<'a> {
                         .max_rect(edit_rect)
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
+                        {
+                            let v = ui.visuals_mut();
+                            v.selection.bg_fill = pal.accent_primary;
+                            v.selection.stroke = Stroke::new(1.5, pal.accent_primary);
+                            v.text_cursor.stroke =
+                                Stroke::new(metrics::BORDER_WIDTH, pal.text_primary);
+                        }
                         let te = TextEdit::singleline(&mut buf)
                             .font(text_font(font_sz))
                             .text_color(pal.text_primary)
@@ -381,7 +394,7 @@ impl<'a> ShredderNumberField<'a> {
             ui.painter().rect_stroke(
                 pill_rect,
                 rounding,
-                Stroke::new(metrics::BORDER_WIDTH, pal.accent_secondary),
+                Stroke::new(metrics::BORDER_WIDTH, pal.accent_primary),
                 StrokeKind::Inside,
             );
 
@@ -457,7 +470,7 @@ impl<'a> ShredderNumberField<'a> {
                 painter.rect_stroke(
                     rect,
                     rounding,
-                    Stroke::new(metrics::BORDER_WIDTH, pal.accent_secondary),
+                    Stroke::new(metrics::BORDER_WIDTH, pal.accent_primary),
                     StrokeKind::Inside,
                 );
             }

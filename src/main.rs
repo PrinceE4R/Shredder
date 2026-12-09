@@ -9,7 +9,7 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 
 use shredder::app_ui::{ShredderAppUiPlugin, viewport_ui_system};
 use shredder::backdrop_blur::BackdropBlurPlugin;
-use shredder::ui::{ShredderPalette, load_theme_settings, setup_shredder_ui};
+use shredder::ui::{ShredderPalette, apply_theme_state, load_theme_settings, setup_shredder_ui};
 use shredder::viewport::ShredderViewportPlugin;
 
 fn main() {
@@ -47,8 +47,12 @@ fn main() {
         .run();
 }
 
-fn configure_egui_system(mut contexts: EguiContexts) -> Result {
+fn configure_egui_system(
+    mut contexts: EguiContexts,
+    saved_theme: Res<shredder::ui::ShredderThemeState>,
+) -> Result {
     let ctx = contexts.ctx_mut()?;
     setup_shredder_ui(ctx);
+    apply_theme_state(ctx, &saved_theme);
     Ok(())
 }

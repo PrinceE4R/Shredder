@@ -1,5 +1,9 @@
 pub mod app_ui;
 pub mod backdrop_blur;
+pub mod cad_plane;
+pub mod cad_sketch;
+pub mod cad_tools;
+pub mod cad_tools_ui;
 pub mod hdri;
 pub mod materials;
 pub mod project_file;

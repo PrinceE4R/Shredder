@@ -10,6 +10,8 @@ use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    cad_plane::DatumPlaneData,
+    cad_sketch::SketchData,
     hdri::{GlobalHdriState, HdriAction},
     materials::CadMaterialKind,
     ui::{ShredderThemeState, format_hex_rgb, palette, parse_hex_rgb},
@@ -103,6 +105,32 @@ impl Default for ProjectViewport {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerializedSketch {
+    pub name: String,
+    pub visible: bool,
+    pub selectable: bool,
+    pub selected: bool,
+    pub data: SketchData,
+    pub edge_color: Option<[u8; 3]>,
+    pub edge_width: Option<f32>,
+    pub vertex_color: Option<[u8; 3]>,
+    pub vertex_radius: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerializedDatumPlane {
+    pub name: String,
+    pub visible: bool,
+    pub selectable: bool,
+    pub selected: bool,
+    pub data: DatumPlaneData,
+    pub edge_color: Option<[u8; 3]>,
+    pub edge_width: Option<f32>,
+}
+
 /// Versioned `.shred` project manifest (`project.json` inside the `.shred` ZIP archive).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -112,7 +140,8 @@ pub struct ShredderProjectFile {
     pub preferences: ProjectPreferences,
     pub workspace: ProjectWorkspace,
     pub viewport: ProjectViewport,
-    pub lines: Vec<serde_json::Value>,
+    pub lines: Vec<SerializedSketch>,
+    pub planes: Vec<SerializedDatumPlane>,
     pub surfaces: Vec<serde_json::Value>,
 }
 
@@ -125,6 +154,7 @@ impl Default for ShredderProjectFile {
             workspace: ProjectWorkspace::default(),
             viewport: ProjectViewport::default(),
             lines: Vec::new(),
+            planes: Vec::new(),
             surfaces: Vec::new(),
         }
     }
@@ -176,6 +206,7 @@ pub fn material_from_key(raw: &str) -> CadMaterialKind {
 }
 
 impl ShredderProjectFile {
+    #[allow(clippy::too_many_arguments)]
     pub fn capture(
         theme: &ShredderThemeState,
         global_material: CadMaterialKind,
@@ -183,6 +214,8 @@ impl ShredderProjectFile {
         workspace_mode: usize,
         cam: &ViewportCameraState,
         display: &ViewportDisplayState,
+        lines: Vec<SerializedSketch>,
+        planes: Vec<SerializedDatumPlane>,
     ) -> Self {
         let (hdri_active_id, hdri_full_viewport_env, hdri_external_path, hdri_rotation_rad, hdri_exposure) =
             match hdri {
@@ -213,7 +246,7 @@ impl ShredderProjectFile {
                 hdri_exposure,
             },
             workspace: ProjectWorkspace {
-                workspace_mode: workspace_mode.min(3),
+                workspace_mode: crate::view_cube::normalize_workspace_mode(workspace_mode),
             },
             viewport: ProjectViewport {
                 orthographic: cam.orthographic,
@@ -228,7 +261,8 @@ impl ShredderProjectFile {
                 show_boundary_edges: display.show_boundary_edges,
                 show_vertices: display.show_vertices,
             },
-            lines: Vec::new(),
+            lines,
+            planes,
             surfaces: Vec::new(),
         }
     }
@@ -247,7 +281,7 @@ impl ShredderProjectFile {
             theme.primary_color = c;
         }
         *global_material = material_from_key(&self.preferences.global_material);
-        *workspace_mode = self.workspace.workspace_mode.min(3);
+        *workspace_mode = crate::view_cube::normalize_workspace_mode(self.workspace.workspace_mode);
 
         cam.orthographic = self.viewport.orthographic;
         if let Some(piv) = finite_vec3(self.viewport.pivot) {
@@ -817,6 +851,38 @@ mod tests {
             load_gen: 1,
         };
 
+        use crate::cad_sketch::{CurvePrimitiveKind, SketchPlaneSupport};
+
+        let mut test_sketch = SketchData {
+            support: SketchPlaneSupport::XY,
+            ..Default::default()
+        };
+        let p0 = test_sketch.add_point(Vec3::ZERO);
+        let p1 = test_sketch.add_point(Vec3::new(1.5, 2.0, 0.0));
+        let p2 = test_sketch.add_point(Vec3::new(3.0, 0.0, 0.0));
+        test_sketch.convert_selection(&[p0, p1, p2], CurvePrimitiveKind::FitPointSpline, false);
+
+        let lines = vec![SerializedSketch {
+            name: "Profile Curve".into(),
+            visible: true,
+            selectable: true,
+            selected: false,
+            data: test_sketch,
+            edge_color: Some([20, 180, 255]),
+            edge_width: Some(2.4),
+            vertex_color: None,
+            vertex_radius: None,
+        }];
+        let planes = vec![SerializedDatumPlane {
+            name: "Datum Plane 1".into(),
+            visible: true,
+            selectable: true,
+            selected: false,
+            data: DatumPlaneData::default(),
+            edge_color: None,
+            edge_width: None,
+        }];
+
         let captured = ShredderProjectFile::capture(
             &theme,
             CadMaterialKind::ReflectivePolycarbonate,
@@ -824,6 +890,8 @@ mod tests {
             2,
             &cam,
             &disp,
+            lines.clone(),
+            planes.clone(),
         );
         let mut assets = BTreeMap::new();
         assets.insert("meshes/patch_01.bin".to_owned(), vec![1u8, 2, 3, 4, 250, 255]);

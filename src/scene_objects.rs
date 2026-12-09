@@ -15,6 +15,7 @@ pub enum CadObjectKind {
     PackedSolid,
     Surface,
     Sketch,
+    Plane,
 }
 
 impl CadObjectKind {
@@ -23,6 +24,7 @@ impl CadObjectKind {
             Self::PackedSolid => icons::CUBE,
             Self::Surface => icons::SQUARES_FOUR,
             Self::Sketch => icons::PENCIL_SIMPLE,
+            Self::Plane => icons::SQUARE,
         }
     }
 
@@ -31,6 +33,7 @@ impl CadObjectKind {
             Self::PackedSolid => "Packed Solid",
             Self::Surface => "Surface",
             Self::Sketch => "Sketch",
+            Self::Plane => "Datum Plane",
         }
     }
 }
@@ -208,12 +211,19 @@ pub struct CadObjectOverlays {
     pub vertex_balls: Vec<Entity>,
 }
 
-/// CAD scene actions queued from the object directory or object right-click menu.
+/// CAD scene actions queued from the object directory, right-click menu, toolbar, or keyboard.
 #[derive(Clone, Debug)]
 pub enum CadObjectAction {
     Frame(Entity),
     Duplicate(Entity),
     Delete(Entity),
+    DeleteSelected,
+    SelectAll,
+    CopySelected,
+    CutSelected,
+    Paste,
+    Undo,
+    Redo,
     Isolate(Entity),
     ShowAll,
     SelectOnly(Option<Entity>),
