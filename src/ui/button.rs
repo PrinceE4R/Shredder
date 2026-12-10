@@ -142,7 +142,10 @@ impl<'a> ShredderButton<'a> {
 
         let (_space_id, alloc_rect) = ui.allocate_space(vec2(alloc_w, h));
         let idle_center = alloc_rect.center();
-        let max_right = ui.ctx().viewport_rect().right() - 8.0;
+        let max_right = ui
+            .clip_rect()
+            .right()
+            .min(ui.ctx().viewport_rect().right() - 8.0);
 
         let clamped_rect = |w: f32| -> Rect {
             let mut cx = idle_center.x;

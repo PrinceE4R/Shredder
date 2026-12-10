@@ -7,7 +7,7 @@ use egui_phosphor::fill as icons;
 
 use crate::cad_plane::{DatumPlaneAttachMode, DatumPlaneData};
 use crate::cad_sketch::{
-    BezierHandleMode, ChainMode, CurvePrimitiveKind, CurveSegment, EdgeTargetRef, HandleTarget,
+    BezierHandleMode, CurvePrimitiveKind, CurveSegment, EdgeTargetRef, HandleTarget,
     SketchPlaneSupport, format_knots_list, parse_knots_str,
 };
 use crate::cad_tools::{
@@ -16,21 +16,44 @@ use crate::cad_tools::{
 };
 use crate::ui::{
     DropdownPlacement, ExpandMode, ShredderAccent, ShredderBadge, ShredderButton,
-    ShredderDropdown, ShredderNumberField, ShredderPillButton, ShredderSwitch, ShredderTextField,
-    active_palette, icon_font, lerp_color, metrics, shredder_divider, text_font,
+    ShredderDropdown, ShredderNumberField, ShredderPillButton, ShredderSlider, ShredderSwitch,
+    ShredderTextField, active_palette, icon_font, lerp_color, metrics, shredder_divider,
+    text_font,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReorderKind {
-    PointInSegment(u64),
-    SegmentInChain(u64),
     OpenPoint(usize),
+    GroupPoint { seg_id: u64, pt_idx: usize },
 }
 
 #[derive(Clone, Copy)]
 struct ReorderDragState {
     kind: ReorderKind,
     from_idx: usize,
+}
+
+#[derive(Clone, Copy)]
+enum PointDropAction {
+    ReorderInGroup {
+        seg_id: u64,
+        from_local: usize,
+        to_local: usize,
+    },
+    InsertIntoGroup {
+        target_seg_id: u64,
+        pt_idx: usize,
+        slot: Option<usize>,
+    },
+    ReplaceInGroup {
+        target_seg_id: u64,
+        target_local: usize,
+        pt_idx: usize,
+    },
+    RemoveFromGroup {
+        seg_id: u64,
+        from_local: usize,
+    },
 }
 
 /// Renders the floating Bottom Capsule Bar:
@@ -96,7 +119,7 @@ pub fn render_bottom_tool_bar(ctx: &egui::Context, bottom_rect: Rect, tool: &mut
                         .active(is_draw_active)
                         .height(btn_h)
                         .expand_mode(ExpandMode::FromCenter)
-                        .tooltip("Place Sketch Points (Click in 3D · Select points & Group with J)")
+                        .tooltip("Draw Sketch Points (Creates Polyline Point Group · Select & J to Group)")
                         .show(ui)
                         .clicked()
                     {
@@ -130,17 +153,63 @@ pub fn render_bottom_tool_bar(ctx: &egui::Context, bottom_rect: Rect, tool: &mut
         });
 }
 
-/// Renders the Right Floating Card context tool panel (`SKETCH` or `DATUM PLANE`).
+/// Renders the Right Floating Card context tool panel (`SKETCH` or `DATUM PLANE`)
+/// and records Undo diffs cleanly for every UI mutation/drag gesture.
 pub fn render_right_tool_card(
     ctx: &egui::Context,
     right_rect: Rect,
     tool: &mut ActiveToolState,
     scene_planes: &[(String, DatumPlaneData, bool)],
 ) {
+    let track_undo = tool.mode != BottomToolMode::Select
+        && (tool.ui_drag_checkpoint.is_some()
+            || ctx.is_pointer_over_egui()
+            || ctx.egui_wants_keyboard_input());
+    let pre_sk_data = if track_undo {
+        tool.sketch_draft.as_ref().map(|s| s.data.clone())
+    } else {
+        None
+    };
+    let pre_pl_data = if track_undo {
+        tool.plane_draft.as_ref().map(|p| p.data.clone())
+    } else {
+        None
+    };
+
     match tool.mode {
         BottomToolMode::Select => {}
         BottomToolMode::Sketch => render_sketch_right_card(ctx, right_rect, tool, scene_planes),
         BottomToolMode::Plane => render_plane_right_card(ctx, right_rect, tool),
+    }
+
+    if !track_undo {
+        return;
+    }
+
+    let post_sk = tool.sketch_draft.as_ref().map(|s| &s.data);
+    let post_pl = tool.plane_draft.as_ref().map(|p| &p.data);
+    let sk_changed = post_sk.is_some() && post_sk != pre_sk_data.as_ref();
+    let pl_changed = post_pl.is_some() && post_pl != pre_pl_data.as_ref();
+    let pointer_down = ctx.input(|i| i.pointer.primary_down());
+
+    if (sk_changed || pl_changed) && tool.ui_drag_checkpoint.is_none() {
+        if pointer_down {
+            tool.ui_drag_checkpoint = Some((pre_sk_data, pre_pl_data));
+        } else {
+            tool.pending_ui_undo_diff.push((
+                sk_changed.then_some(pre_sk_data).flatten(),
+                pl_changed.then_some(pre_pl_data).flatten(),
+            ));
+        }
+    }
+    if !pointer_down
+        && let Some((chk_sk, chk_pl)) = tool.ui_drag_checkpoint.take()
+    {
+        let sk_diff = chk_sk.filter(|prev| tool.sketch_draft.as_ref().is_some_and(|s| &s.data != prev));
+        let pl_diff = chk_pl.filter(|prev| tool.plane_draft.as_ref().is_some_and(|p| &p.data != prev));
+        if sk_diff.is_some() || pl_diff.is_some() {
+            tool.pending_ui_undo_diff.push((sk_diff, pl_diff));
+        }
     }
 }
 
@@ -206,7 +275,20 @@ where
                 ui.set_clip_rect(body_rect);
                 ui.set_min_size(body_rect.size());
                 ui.set_max_size(body_rect.size());
-                build_body(ui, body_rect);
+                let scroll_w = (body_rect.width() - 8.0).max(110.0);
+                egui::ScrollArea::vertical()
+                    .id_salt((id_salt, "body_scroll"))
+                    .max_height(body_rect.height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(scroll_w);
+                        ui.set_max_width(scroll_w);
+                        let inner_rect = Rect::from_min_size(
+                            body_rect.min,
+                            vec2(scroll_w, body_rect.height()),
+                        );
+                        build_body(ui, inner_rect);
+                    });
             });
 
             // Fixed symmetric centers ensure Confirm and Cancel NEVER shift or nudge when hovered
@@ -266,6 +348,7 @@ fn render_sketch_right_card(
     }
 
     let mut snap_enabled = tool.snap_enabled;
+    let mut snap_to_grid = tool.snap_to_grid;
     let mut toast_msg: Option<(String, ShredderAccent)> = None;
 
     let (confirmed, cancelled) = render_card_shell(
@@ -288,7 +371,8 @@ fn render_sketch_right_card(
                 vec2(content_w, 34.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    let drop_w = (content_w - 44.0).max(96.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let drop_w = (content_w - 34.0 - 8.0).max(96.0);
                     ShredderDropdown::new(
                         "sketch_support_plane_drop",
                         &mut drop_idx,
@@ -299,7 +383,6 @@ fn render_sketch_right_card(
                     .placement(DropdownPlacement::Below)
                     .show(ui);
 
-                    ui.add_space(10.0);
                     if ShredderButton::new(icons::EYEDROPPER, "Pick")
                         .accent(ShredderAccent::Blue)
                         .selected(sk.eyedropper_active)
@@ -383,67 +466,28 @@ fn render_sketch_right_card(
                 });
             });
 
+            ui.horizontal(|ui| {
+                ui.set_width(content_w);
+                ui.label(
+                    egui::RichText::new("Snap to Grid")
+                        .font(text_font(12.5))
+                        .color(pal.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ShredderSwitch::new(&mut snap_to_grid).size(24.0).show(ui);
+                });
+            });
+
             shredder_divider(ui);
 
-            // --- MIDDLE SECTION (Biggest Expanded Area): SKETCH ITEMS ---
-            let multi_edge_sel = sk.selected_edge_refs().len() >= 2
-                && sk.selection_focus != SketchSelectionFocus::Points;
-            let ctx_strip_h = if multi_edge_sel {
-                92.0
-            } else {
-                match sk.selection_focus {
-                    SketchSelectionFocus::None => 64.0,
-                    SketchSelectionFocus::Group(gid) => {
-                        match sk
-                            .data
-                            .segments
-                            .iter()
-                            .find(|s| s.id == gid)
-                            .map(|s| s.effective_kind())
-                        {
-                            Some(CurvePrimitiveKind::BSplineNurbs) => 154.0,
-                            Some(CurvePrimitiveKind::BezierNurbs) => 122.0,
-                            _ => 86.0,
-                        }
-                    }
-                    SketchSelectionFocus::Points => {
-                        let has_extra = find_selected_spline_point_context(sk).is_some()
-                            || sk.selected_points.len() >= 2
-                            || (sk.selected_points.len() == 1
-                                && sk
-                                    .data
-                                    .find_common_edge_for_points(&sk.selected_points, Vec3::Z, 0.35)
-                                    .is_some());
-                        if has_extra { 166.0 } else { 126.0 }
-                    }
-                    SketchSelectionFocus::Handle => 156.0,
-                    SketchSelectionFocus::Chain(_) => 158.0,
-                    SketchSelectionFocus::Blend(_) => 152.0,
-                    SketchSelectionFocus::Trim(_) => 128.0,
-                    SketchSelectionFocus::Split(_) | SketchSelectionFocus::SplitPiece { .. } => {
-                        128.0
-                    }
-                }
-            };
+            // --- MIDDLE SECTION: SKETCH ITEMS (Flat Point Groups, Blends, Splits, Open Points) ---
             let open_pts = sk.data.open_point_indices();
-            let top_seg_count = {
-                let chained = sk.data.chained_segment_ids();
-                let split_hosted = sk.data.split_hosted_segments();
-                sk.data
-                    .segments
-                    .iter()
-                    .filter(|s| !chained.contains(&s.id) && !split_hosted.contains(&s.id))
-                    .count()
-            };
-            let item_count = sk.data.chains.len()
-                + sk.data.splits.len()
-                + sk.data.trims.len()
+            let top_seg_count = sk.data.segments.len();
+            let item_count = sk.data.splits.len()
                 + sk.data.blends.len()
                 + top_seg_count
                 + open_pts.len();
-            let can_group = sk.selected_edge_refs().len() >= 2
-                || !sk.selected_points.is_empty();
-            let group_btn_lbl = if multi_edge_sel { "Chain (J)" } else { "Group (J)" };
+            let can_group = !sk.selected_points.is_empty();
 
             ui.horizontal(|ui| {
                 ui.set_width(content_w);
@@ -458,7 +502,7 @@ fn render_sketch_right_card(
                     .show(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if can_group
-                        && ShredderPillButton::new(group_btn_lbl)
+                        && ShredderPillButton::new("Group (J)")
                             .accent(ShredderAccent::Blue)
                             .height(22.0)
                             .show(ui)
@@ -472,7 +516,7 @@ fn render_sketch_right_card(
                 });
             });
 
-            let list_avail_h = (ui.available_height() - ctx_strip_h - 16.0).max(88.0);
+            let list_avail_h = (body_rect.height() * 0.36).clamp(112.0, 230.0);
             Frame::NONE
                 .fill(pal.card_bottom)
                 .corner_radius(CornerRadius::from(14.0))
@@ -495,7 +539,7 @@ fn render_sketch_right_card(
                                 ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Use Draw to click & place points in 3D, then select & Group (J)",
+                                        "Use Draw to click & place points in 3D",
                                     )
                                     .font(text_font(11.0))
                                     .color(pal.text_muted),
@@ -506,13 +550,14 @@ fn render_sketch_right_card(
                         });
                 });
 
-            // --- BOTTOM CONTEXTUAL STRIP (Quiet until clicked) ---
+            // --- BOTTOM CONTEXTUAL STRIP (Natural height inside outer scrollable body; never clipped) ---
             shredder_divider(ui);
-            render_contextual_bottom_strip(ui, content_w, ctx_strip_h - 8.0, sk, &mut toast_msg);
+            render_contextual_bottom_strip(ui, content_w, sk, &mut toast_msg);
         },
     );
 
     tool.snap_enabled = snap_enabled;
+    tool.snap_to_grid = snap_to_grid;
     if let Some((msg, acc)) = toast_msg {
         tool.push_toast(msg, acc);
     }
@@ -536,35 +581,24 @@ fn render_sketch_items_tree(
         .data_mut(|d| d.get_temp::<Option<ReorderDragState>>(drag_mem_id).flatten());
     let primary_down = ui.input(|i| i.pointer.primary_down());
     let ptr_pos = ui.input(|i| i.pointer.interact_pos());
-    let ptr_y = ptr_pos.map(|p| p.y);
     let additive = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl);
 
-    let chain_snapshot = sk.data.chains.clone();
     let split_snapshot = sk.data.splits.clone();
-    let trim_snapshot = sk.data.trims.clone();
     let blend_snapshot = sk.data.blends.clone();
     let seg_snapshot = sk.data.segments.clone();
-    let chained_ids = sk.data.chained_segment_ids();
-    let split_hosted_ids = sk.data.split_hosted_segments();
     let open_pts = sk.data.open_point_indices();
 
-    let mut toggle_chain_expand: Option<u64> = None;
     let mut toggle_split_expand: Option<u64> = None;
     let mut toggle_seg_expand: Option<u64> = None;
-    let mut clicked_chain: Option<u64> = None;
     let mut clicked_split: Option<u64> = None;
     let mut clicked_split_piece: Option<(u64, usize)> = None;
-    let mut clicked_trim: Option<u64> = None;
     let mut clicked_blend: Option<u64> = None;
     let mut clicked_seg: Option<u64> = None;
     let mut clicked_point: Option<usize> = None;
-    let mut ungroup_chain: Option<u64> = None;
     let mut ungroup_split: Option<u64> = None;
-    let mut ungroup_trim: Option<u64> = None;
     let mut ungroup_blend: Option<u64> = None;
     let mut remove_seg: Option<u64> = None;
-    let mut pending_reorder: Option<(ReorderKind, usize, usize)> = None;
-    let mut pending_insert_open: Option<(u64, usize, Option<usize>)> = None;
+    let mut drop_action: Option<PointDropAction> = None;
 
     let open_drag_pt = match drag_state {
         Some(ReorderDragState {
@@ -574,169 +608,19 @@ fn render_sketch_items_tree(
         _ => None,
     };
 
-    // 1. Level-2 Chains (containing Child Curve Groups / Split Pieces)
-    for (ci, ch) in chain_snapshot.iter().enumerate() {
-        let ch_sel = sk.selected_chain_ids.contains(&ch.id)
-            || sk.selection_focus == SketchSelectionFocus::Chain(ch.id);
-        let title = format!("Chain #{} · {}", ci + 1, ch.mode.label());
-        let (exp_clicked, row_resp, rm_clicked, _) = paint_group_header_row(
-            ui,
-            width,
-            ("ch_row", ch.id),
-            ch.expanded,
-            icons::LINK,
-            &title,
-            ch.closed,
-            ch_sel,
-            false,
-        );
-        if exp_clicked {
-            toggle_chain_expand = Some(ch.id);
-        } else if rm_clicked {
-            ungroup_chain = Some(ch.id);
-        } else if row_resp.clicked() {
-            clicked_chain = Some(ch.id);
-        }
-
-        if ch.expanded {
-            let mut member_row_rects: Vec<(usize, Rect)> = Vec::new();
-            let members = ch.effective_members();
-            for (local_si, mref) in members.iter().enumerate() {
-                match *mref {
-                    EdgeTargetRef::Segment(sid) => {
-                        let Some(seg) = seg_snapshot.iter().find(|s| s.id == sid) else {
-                            continue;
-                        };
-                        let (exp_s, resp_s, rm_s, row_r) = paint_child_segment_row(
-                            ui,
-                            width,
-                            ch.id,
-                            seg,
-                            local_si,
-                            sk.selected_group_ids.contains(&seg.id)
-                                || sk.selection_focus == SketchSelectionFocus::Group(seg.id),
-                        );
-                        member_row_rects.push((local_si, row_r));
-                        if resp_s.drag_started() {
-                            drag_state = Some(ReorderDragState {
-                                kind: ReorderKind::SegmentInChain(ch.id),
-                                from_idx: local_si,
-                            });
-                        }
-                        if exp_s {
-                            toggle_seg_expand = Some(seg.id);
-                        } else if rm_s {
-                            remove_seg = Some(seg.id);
-                        } else if resp_s.clicked() {
-                            clicked_seg = Some(seg.id);
-                        }
-
-                        let inserted_in_children = if seg.expanded {
-                            render_group_points_rows(
-                                ui,
-                                width,
-                                seg,
-                                24.0,
-                                sk,
-                                &mut drag_state,
-                                &mut clicked_point,
-                                &mut pending_reorder,
-                                &mut pending_insert_open,
-                                primary_down,
-                                ptr_pos,
-                            )
-                        } else {
-                            false
-                        };
-                        if !inserted_in_children
-                            && pending_insert_open.is_none()
-                            && let Some(pt_idx) = open_drag_pt
-                            && ptr_pos.is_some_and(|p| row_r.contains(p))
-                        {
-                            ui.painter().rect_stroke(
-                                row_r,
-                                CornerRadius::from(7.0),
-                                Stroke::new(1.5, pal.accent_green),
-                                StrokeKind::Inside,
-                            );
-                            if !primary_down {
-                                pending_insert_open = Some((seg.id, pt_idx, None));
-                                drag_state = None;
-                            }
-                        }
-                    }
-                    EdgeTargetRef::SplitPiece {
-                        split_id,
-                        piece_idx,
-                    } => {
-                        let is_sel = sk
-                            .selected_split_pieces
-                            .contains(&(split_id, piece_idx))
-                            || sk.selection_focus
-                                == SketchSelectionFocus::SplitPiece {
-                                    split_id,
-                                    piece_idx,
-                                };
-                        let row_w = (width - 12.0).max(86.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            let (rect, resp) =
-                                ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
-                            member_row_rects.push((local_si, rect));
-                            let bg = if is_sel {
-                                lerp_color(pal.surface_hover, pal.accent_primary, 0.28)
-                            } else if resp.hovered() {
-                                pal.surface_hover
-                            } else {
-                                pal.surface.gamma_multiply(0.5)
-                            };
-                            ui.painter().rect_filled(rect, CornerRadius::from(6.0), bg);
-                            let lg = ui.painter().layout_no_wrap(
-                                format!("{}. Split Pc {}", local_si + 1, piece_idx + 1),
-                                text_font(11.5),
-                                pal.text_primary,
-                            );
-                            ui.painter().galley(
-                                pos2(rect.left() + 12.0, rect.center().y - lg.size().y * 0.5),
-                                lg,
-                                pal.text_primary,
-                            );
-                            if resp.clicked() {
-                                clicked_split_piece = Some((split_id, piece_idx));
-                            }
-                        });
-                    }
-                    EdgeTargetRef::Chain(_) => {}
-                }
-            }
-
-            if let Some(ds) = drag_state
-                && ds.kind == ReorderKind::SegmentInChain(ch.id)
-                && !member_row_rects.is_empty()
-            {
-                let target =
-                    compute_drop_slot_and_paint(ui, &member_row_rects, ptr_y, pal.accent_primary);
-                if !primary_down {
-                    let to_idx =
-                        target_index_after_remove(ds.from_idx, target, member_row_rects.len());
-                    if to_idx != ds.from_idx {
-                        pending_reorder =
-                            Some((ReorderKind::SegmentInChain(ch.id), ds.from_idx, to_idx));
-                    }
-                    drag_state = None;
-                }
-            }
-        }
-    }
-
-    // 1b. Group-of-Groups: Splits, Trims, Blends
+    // 1. Splits (flat top-level items with pieces & marks)
     for (si, sp) in split_snapshot.iter().enumerate() {
         let sp_sel = sk.selection_focus == SketchSelectionFocus::Split(sp.id)
             || matches!(
                 sk.selection_focus,
                 SketchSelectionFocus::SplitPiece { split_id, .. } if split_id == sp.id
             );
-        let piece_cnt = sp.split_points.len() + 1;
+        let mark_cnt = if !sp.marks.is_empty() {
+            sp.marks.len()
+        } else {
+            sp.split_points.len()
+        };
+        let piece_cnt = mark_cnt + 1;
         let title = format!("Split #{} · {} pcs", si + 1, piece_cnt);
         let (exp_clicked, row_resp, rm_clicked, _) = paint_group_header_row(
             ui,
@@ -782,7 +666,7 @@ fn render_sketch_items_tree(
                     };
                     ui.painter().rect_filled(rect, CornerRadius::from(6.0), bg);
                     let lbl = if is_dot {
-                        format!("Piece {} (Dotted)", p_i + 1)
+                        format!("Piece {} · Dotted (X)", p_i + 1)
                     } else {
                         format!("Piece {}", p_i + 1)
                     };
@@ -799,69 +683,85 @@ fn render_sketch_items_tree(
                     }
                 });
             }
-            for &pi in &sp.split_points {
-                let t_val = sk.data.point_pins.get(&pi).map(|p| p.t).unwrap_or(0.5);
-                let row_w = (width - 14.0).max(80.0);
-                let pt_sel = sk.selected_points.contains(&pi)
-                    && sk.selection_focus == SketchSelectionFocus::Points;
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
-                    let bg = if pt_sel {
-                        lerp_color(pal.surface_hover, pal.accent_primary, 0.25)
-                    } else if resp.hovered() {
-                        pal.surface_hover
-                    } else {
-                        pal.surface.gamma_multiply(0.32)
-                    };
-                    ui.painter().rect_filled(rect, CornerRadius::from(6.0), bg);
-                    let lg = ui.painter().layout_no_wrap(
-                        format!("Pin Pt {} · t={:.2}", pi + 1, t_val),
-                        text_font(11.0),
-                        pal.text_muted,
-                    );
-                    ui.painter().galley(
-                        pos2(rect.left() + 10.0, rect.center().y - lg.size().y * 0.5),
-                        lg,
-                        pal.text_muted,
-                    );
-                    if resp.clicked() {
-                        clicked_point = Some(pi);
-                    }
-                });
+            if !sp.marks.is_empty() {
+                for m in &sp.marks {
+                    let row_w = (width - 14.0).max(80.0);
+                    let pt_sel = sk.selected_points.contains(&m.point_idx)
+                        && sk.selection_focus == SketchSelectionFocus::Points;
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
+                        let bg = if pt_sel {
+                            lerp_color(pal.surface_hover, pal.accent_primary, 0.25)
+                        } else if resp.hovered() {
+                            pal.surface_hover
+                        } else {
+                            pal.surface.gamma_multiply(0.32)
+                        };
+                        ui.painter().rect_filled(rect, CornerRadius::from(6.0), bg);
+                        let kind_tag = if m.is_perpendicular { "Perp" } else { "Pin" };
+                        let lg = ui.painter().layout_no_wrap(
+                            format!("Mark Pt {} ({kind_tag}) · t={:.2}", m.point_idx + 1, m.t),
+                            text_font(11.0),
+                            pal.text_muted,
+                        );
+                        ui.painter().galley(
+                            pos2(rect.left() + 10.0, rect.center().y - lg.size().y * 0.5),
+                            lg,
+                            pal.text_muted,
+                        );
+                        if resp.clicked() {
+                            clicked_point = Some(m.point_idx);
+                        }
+                    });
+                }
+            } else {
+                for &pi in &sp.split_points {
+                    let t_val = sk.data.point_pins.get(&pi).map(|p| p.t).unwrap_or(0.5);
+                    let row_w = (width - 14.0).max(80.0);
+                    let pt_sel = sk.selected_points.contains(&pi)
+                        && sk.selection_focus == SketchSelectionFocus::Points;
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
+                        let bg = if pt_sel {
+                            lerp_color(pal.surface_hover, pal.accent_primary, 0.25)
+                        } else if resp.hovered() {
+                            pal.surface_hover
+                        } else {
+                            pal.surface.gamma_multiply(0.32)
+                        };
+                        ui.painter().rect_filled(rect, CornerRadius::from(6.0), bg);
+                        let lg = ui.painter().layout_no_wrap(
+                            format!("Mark Pt {} · t={:.2}", pi + 1, t_val),
+                            text_font(11.0),
+                            pal.text_muted,
+                        );
+                        ui.painter().galley(
+                            pos2(rect.left() + 10.0, rect.center().y - lg.size().y * 0.5),
+                            lg,
+                            pal.text_muted,
+                        );
+                        if resp.clicked() {
+                            clicked_point = Some(pi);
+                        }
+                    });
+                }
             }
         }
     }
 
-    for (ti, tr) in trim_snapshot.iter().enumerate() {
-        let tr_sel = sk.selection_focus == SketchSelectionFocus::Trim(tr.id);
-        let title = format!(
-            "Trim #{} · Pt {}–{}",
-            ti + 1,
-            tr.pt_a + 1,
-            tr.pt_b + 1
-        );
-        let (_, row_resp, rm_clicked, _) = paint_group_header_row(
-            ui,
-            width,
-            ("tr_row", tr.id),
-            false,
-            icons::ERASER,
-            &title,
-            false,
-            tr_sel,
-            false,
-        );
-        if rm_clicked {
-            ungroup_trim = Some(tr.id);
-        } else if row_resp.clicked() {
-            clicked_trim = Some(tr.id);
-        }
-    }
-
+    // 2. Blend Curves (flat, pure-reference objects)
     for (bi, bl) in blend_snapshot.iter().enumerate() {
         let bl_sel = sk.selection_focus == SketchSelectionFocus::Blend(bl.id);
-        let title = format!("Blend #{} · G{}/G{}", bi + 1, bl.continuity_a, bl.continuity_b);
+        let title = format!(
+            "Blend #{} · G{}/G{} ({:.0}%->{:.0}%)",
+            bi + 1,
+            bl.continuity_a,
+            bl.continuity_b,
+            bl.t_a * 100.0,
+            bl.t_b * 100.0
+        );
         let (_, row_resp, rm_clicked, _) = paint_group_header_row(
             ui,
             width,
@@ -880,28 +780,24 @@ fn render_sketch_items_tree(
         }
     }
 
-    // 2. Top-level Curve Groups (not inside Chains or Splits)
-    let mut group_counter = 0usize;
-    for seg in &seg_snapshot {
-        if chained_ids.contains(&seg.id) || split_hosted_ids.contains(&seg.id) {
-            continue;
-        }
-        group_counter += 1;
+    // 3. Flat Point Groups (supports reorder, drag-into from Open or Group A -> x2, replace -> x2)
+    let mut group_box_rects: Vec<Rect> = Vec::new();
+    for (gi, seg) in seg_snapshot.iter().enumerate() {
         let seg_sel = sk.selected_group_ids.contains(&seg.id)
             || sk.selection_focus == SketchSelectionFocus::Group(seg.id);
         let eff_kind = seg.effective_kind();
-        let has_trim = sk
+        let has_split = sk
             .data
-            .trims
+            .splits
             .iter()
-            .any(|t| t.host == Some(EdgeTargetRef::Segment(seg.id)));
-        let trim_tag = if has_trim { " · Trim" } else { "" };
+            .any(|s| s.host == Some(EdgeTargetRef::Segment(seg.id)));
+        let split_tag = if has_split { " · Split" } else { "" };
         let title = format!(
             "Group #{} · {} ({}){}",
-            group_counter,
+            gi + 1,
             eff_kind.short_label(),
             seg.point_indices.len(),
-            trim_tag
+            split_tag
         );
         let (exp_clicked, row_resp, rm_clicked, header_rect) = paint_group_header_row(
             ui,
@@ -914,6 +810,7 @@ fn render_sketch_items_tree(
             seg_sel,
             false,
         );
+        group_box_rects.push(header_rect);
         if exp_clicked {
             toggle_seg_expand = Some(seg.id);
         } else if rm_clicked {
@@ -922,7 +819,7 @@ fn render_sketch_items_tree(
             clicked_seg = Some(seg.id);
         }
 
-        let inserted_in_children = if seg.expanded {
+        let children_rect_opt = if seg.expanded {
             render_group_points_rows(
                 ui,
                 width,
@@ -931,18 +828,27 @@ fn render_sketch_items_tree(
                 sk,
                 &mut drag_state,
                 &mut clicked_point,
-                &mut pending_reorder,
-                &mut pending_insert_open,
+                &mut drop_action,
                 primary_down,
                 ptr_pos,
             )
         } else {
-            false
+            None
         };
+        if let Some(cr) = children_rect_opt {
+            group_box_rects.push(cr);
+        }
 
-        if !inserted_in_children
-            && pending_insert_open.is_none()
-            && let Some(pt_idx) = open_drag_pt
+        // Hovering a dragged point over another group's header inserts it (linking x2 if from another group!)
+        let dragged_pt_opt = drag_state.and_then(|ds| match ds.kind {
+            ReorderKind::OpenPoint(pt) => Some((None, pt)),
+            ReorderKind::GroupPoint { seg_id, pt_idx } if seg_id != seg.id => {
+                Some((Some(seg_id), pt_idx))
+            }
+            _ => None,
+        });
+        if drop_action.is_none()
+            && let Some((_, pt_idx)) = dragged_pt_opt
             && ptr_pos.is_some_and(|p| header_rect.contains(p))
         {
             ui.painter().rect_stroke(
@@ -952,13 +858,70 @@ fn render_sketch_items_tree(
                 StrokeKind::Inside,
             );
             if !primary_down {
-                pending_insert_open = Some((seg.id, pt_idx, None));
+                drop_action = Some(PointDropAction::InsertIntoGroup {
+                    target_seg_id: seg.id,
+                    pt_idx,
+                    slot: None,
+                });
                 drag_state = None;
             }
         }
     }
 
-    // 3. Loose Open Points (not inside any Curve Group — draggable into any Group!)
+    // Drop zone to drag a point OUT of its current group cleanly
+    if let Some(ReorderDragState {
+        kind: ReorderKind::GroupPoint { seg_id, .. },
+        from_idx,
+    }) = drag_state
+    {
+        let (dz_rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+        let pointer_outside_groups = ptr_pos.is_some_and(|p| {
+            dz_rect.contains(p) || !group_box_rects.iter().any(|r| r.contains(p))
+        });
+        let stroke_col = if pointer_outside_groups {
+            pal.accent_green
+        } else {
+            pal.text_muted.gamma_multiply(0.45)
+        };
+        ui.painter().rect(
+            dz_rect,
+            CornerRadius::from(8.0),
+            if pointer_outside_groups {
+                pal.accent_green.gamma_multiply(0.16)
+            } else {
+                pal.surface.gamma_multiply(0.35)
+            },
+            Stroke::new(1.25, stroke_col),
+            StrokeKind::Inside,
+        );
+        let dz_lbl = ui.painter().layout_no_wrap(
+            "Drop here to remove from group".to_owned(),
+            text_font(10.5),
+            if pointer_outside_groups {
+                pal.accent_green
+            } else {
+                pal.text_muted
+            },
+        );
+        ui.painter().galley(
+            dz_rect.center() - dz_lbl.size() * 0.5,
+            dz_lbl,
+            if pointer_outside_groups {
+                pal.accent_green
+            } else {
+                pal.text_muted
+            },
+        );
+        if !primary_down && pointer_outside_groups && drop_action.is_none() {
+            drop_action = Some(PointDropAction::RemoveFromGroup {
+                seg_id,
+                from_local: from_idx,
+            });
+            drag_state = None;
+        }
+    }
+
+    // 4. Loose Open Points (not inside any Point Group — draggable into any Group!)
     for &pt_idx in &open_pts {
         let pt_sel = sk.selected_points.contains(&pt_idx)
             && sk.selection_focus == SketchSelectionFocus::Points;
@@ -1038,11 +1001,6 @@ fn render_sketch_items_tree(
     ui.ctx()
         .data_mut(|d| d.insert_temp(drag_mem_id, drag_state));
 
-    if let Some(cid) = toggle_chain_expand
-        && let Some(ch) = sk.data.chains.iter_mut().find(|c| c.id == cid)
-    {
-        ch.expanded = !ch.expanded;
-    }
     if let Some(sid) = toggle_split_expand
         && let Some(sp) = sk.data.splits.iter_mut().find(|s| s.id == sid)
     {
@@ -1052,15 +1010,6 @@ fn render_sketch_items_tree(
         && let Some(sg) = sk.data.segments.iter_mut().find(|s| s.id == sid)
     {
         sg.expanded = !sg.expanded;
-    }
-    if let Some(cid) = ungroup_chain
-        && sk.data.ungroup_chain(cid)
-    {
-        sk.selected_chain_ids.retain(|&id| id != cid);
-        if sk.selection_focus == SketchSelectionFocus::Chain(cid) {
-            sk.selection_focus = SketchSelectionFocus::None;
-        }
-        *toast_msg = Some(("Chain ungrouped".to_owned(), ShredderAccent::Blue));
     }
     if let Some(sid) = ungroup_split
         && sk.data.ungroup_split(sid)
@@ -1073,15 +1022,7 @@ fn render_sketch_items_tree(
         ) {
             sk.selection_focus = SketchSelectionFocus::None;
         }
-        *toast_msg = Some(("Split ungrouped".to_owned(), ShredderAccent::Blue));
-    }
-    if let Some(tid) = ungroup_trim
-        && sk.data.ungroup_trim(tid)
-    {
-        if sk.selection_focus == SketchSelectionFocus::Trim(tid) {
-            sk.selection_focus = SketchSelectionFocus::None;
-        }
-        *toast_msg = Some(("Restored trimmed edge".to_owned(), ShredderAccent::Blue));
+        *toast_msg = Some(("Split removed (curve kept)".to_owned(), ShredderAccent::Blue));
     }
     if let Some(bid) = ungroup_blend
         && sk.data.ungroup_blend(bid)
@@ -1100,25 +1041,67 @@ fn render_sketch_items_tree(
         }
         *toast_msg = Some(("Group removed (points kept)".to_owned(), ShredderAccent::Blue));
     }
-    if let Some((seg_id, pt_idx, slot)) = pending_insert_open {
-        if sk.data.insert_open_point_into_segment(seg_id, pt_idx, slot) {
-            sk.select_group(seg_id, false);
-            *toast_msg = Some((
-                format!("Inserted Point {} into group", pt_idx + 1),
-                ShredderAccent::Green,
-            ));
+
+    if let Some(op) = drop_action {
+        match op {
+            PointDropAction::ReorderInGroup {
+                seg_id,
+                from_local,
+                to_local,
+            } => {
+                if sk.data.reorder_point_in_segment(seg_id, from_local, to_local) {
+                    *toast_msg = Some(("Reordered group point".to_owned(), ShredderAccent::Blue));
+                }
+            }
+            PointDropAction::InsertIntoGroup {
+                target_seg_id,
+                pt_idx,
+                slot,
+            } => {
+                if sk
+                    .data
+                    .insert_open_point_into_segment(target_seg_id, pt_idx, slot)
+                {
+                    let refs = sk.data.point_reference_count(pt_idx);
+                    sk.select_group(target_seg_id, false);
+                    let msg = if refs >= 2 {
+                        format!("Shared Point {} (x{refs})", pt_idx + 1)
+                    } else {
+                        format!("Inserted Point {} into group", pt_idx + 1)
+                    };
+                    *toast_msg = Some((msg, ShredderAccent::Green));
+                }
+            }
+            PointDropAction::ReplaceInGroup {
+                target_seg_id,
+                target_local,
+                pt_idx,
+            } => {
+                if sk
+                    .data
+                    .replace_point_in_segment(target_seg_id, target_local, pt_idx)
+                {
+                    let refs = sk.data.point_reference_count(pt_idx);
+                    sk.select_group(target_seg_id, false);
+                    let msg = if refs >= 2 {
+                        format!("Replaced with shared Point {} (x{refs})", pt_idx + 1)
+                    } else {
+                        format!("Replaced group point with Point {}", pt_idx + 1)
+                    };
+                    *toast_msg = Some((msg, ShredderAccent::Green));
+                }
+            }
+            PointDropAction::RemoveFromGroup { seg_id, from_local } => {
+                if sk.data.remove_point_from_segment(seg_id, from_local) {
+                    *toast_msg = Some(("Removed point from group".to_owned(), ShredderAccent::Blue));
+                }
+            }
         }
-    } else if let Some(cid) = clicked_chain {
-        sk.select_chain(cid, additive);
-        sk.subtool = SketchSubtool::Select;
     } else if let Some(sid) = clicked_split {
         sk.select_split(sid);
         sk.subtool = SketchSubtool::Select;
     } else if let Some((sid, p_idx)) = clicked_split_piece {
         sk.select_split_piece(sid, p_idx, additive);
-        sk.subtool = SketchSubtool::Select;
-    } else if let Some(tid) = clicked_trim {
-        sk.select_trim(tid);
         sk.subtool = SketchSubtool::Select;
     } else if let Some(bid) = clicked_blend {
         sk.select_blend(bid);
@@ -1129,21 +1112,6 @@ fn render_sketch_items_tree(
     } else if let Some(pi) = clicked_point {
         sk.toggle_point_selection(pi, additive);
         sk.subtool = SketchSubtool::Select;
-    }
-    if let Some((kind, from_i, to_i)) = pending_reorder {
-        match kind {
-            ReorderKind::PointInSegment(sid) => {
-                if sk.data.reorder_point_in_segment(sid, from_i, to_i) {
-                    *toast_msg = Some(("Reordered group point".to_owned(), ShredderAccent::Blue));
-                }
-            }
-            ReorderKind::SegmentInChain(cid) => {
-                if sk.data.reorder_segment_in_chain(cid, from_i, to_i) {
-                    *toast_msg = Some(("Reordered chain curve".to_owned(), ShredderAccent::Blue));
-                }
-            }
-            ReorderKind::OpenPoint(_) => {}
-        }
     }
 }
 
@@ -1156,11 +1124,10 @@ fn render_group_points_rows(
     sk: &SketchDraftSession,
     drag_state: &mut Option<ReorderDragState>,
     clicked_point: &mut Option<usize>,
-    pending_reorder: &mut Option<(ReorderKind, usize, usize)>,
-    pending_insert_open: &mut Option<(u64, usize, Option<usize>)>,
+    drop_action: &mut Option<PointDropAction>,
     primary_down: bool,
     ptr_pos: Option<Pos2>,
-) -> bool {
+) -> Option<Rect> {
     let pal = active_palette(ui.ctx());
     let is_spline = seg.effective_kind().is_spline_with_handles();
     let mut pt_row_rects: Vec<(usize, Rect)> = Vec::new();
@@ -1169,136 +1136,183 @@ fn render_group_points_rows(
     for (local_i, &pt_idx) in seg.point_indices.iter().enumerate() {
         let pt_sel = sk.selected_points.contains(&pt_idx)
             && sk.selection_focus == SketchSelectionFocus::Points;
-        let is_dragged = drag_state
-            .is_some_and(|d| d.kind == ReorderKind::PointInSegment(seg.id) && d.from_idx == local_i);
+        let is_dragged = drag_state.is_some_and(|d| {
+            matches!(d.kind, ReorderKind::GroupPoint { seg_id, .. } if seg_id == seg.id)
+                && d.from_idx == local_i
+        });
 
-        let row_rect_outer = ui
-            .horizontal(|ui| {
-                ui.add_space(indent);
-                let (rect, resp) =
-                    ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click_and_drag());
-                pt_row_rects.push((local_i, rect));
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
-                }
-                if resp.drag_started() {
-                    *drag_state = Some(ReorderDragState {
-                        kind: ReorderKind::PointInSegment(seg.id),
-                        from_idx: local_i,
-                    });
-                }
-                if resp.clicked() {
-                    *clicked_point = Some(pt_idx);
-                }
+        ui.horizontal(|ui| {
+            ui.add_space(indent);
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click_and_drag());
+            pt_row_rects.push((local_i, rect));
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            if resp.drag_started() {
+                *drag_state = Some(ReorderDragState {
+                    kind: ReorderKind::GroupPoint {
+                        seg_id: seg.id,
+                        pt_idx,
+                    },
+                    from_idx: local_i,
+                });
+            }
+            if resp.clicked() {
+                *clicked_point = Some(pt_idx);
+            }
 
-                let bg = if is_dragged {
-                    lerp_color(pal.surface_hover, pal.accent_primary, 0.38)
-                } else if pt_sel {
-                    lerp_color(pal.surface_hover, pal.accent_primary, 0.25)
-                } else if resp.hovered() {
-                    pal.surface_hover
-                } else {
-                    pal.surface.gamma_multiply(0.36)
-                };
-                ui.painter().rect_filled(rect, CornerRadius::from(6.0), bg);
+            let bg = if is_dragged {
+                lerp_color(pal.surface_hover, pal.accent_primary, 0.38)
+            } else if pt_sel {
+                lerp_color(pal.surface_hover, pal.accent_primary, 0.25)
+            } else if resp.hovered() {
+                pal.surface_hover
+            } else {
+                pal.surface.gamma_multiply(0.36)
+            };
+            ui.painter().rect_filled(rect, CornerRadius::from(6.0), bg);
 
-                let grip_g = ui.painter().layout_no_wrap(
-                    icons::DOTS_SIX_VERTICAL.to_owned(),
-                    icon_font(11.0),
-                    pal.text_muted,
+            let grip_g = ui.painter().layout_no_wrap(
+                icons::DOTS_SIX_VERTICAL.to_owned(),
+                icon_font(11.0),
+                pal.text_muted,
+            );
+            ui.painter().galley(
+                pos2(rect.left() + 6.0, rect.center().y - grip_g.size().y * 0.5),
+                grip_g,
+                pal.text_muted,
+            );
+
+            let lbl_g = ui.painter().layout_no_wrap(
+                format!("Point {}", pt_idx + 1),
+                text_font(11.5),
+                pal.text_primary,
+            );
+            ui.painter().galley(
+                pos2(rect.left() + 21.0, rect.center().y - lbl_g.size().y * 0.5),
+                lbl_g,
+                pal.text_primary,
+            );
+
+            let ref_cnt = sk.data.point_reference_count(pt_idx);
+            let mut right_tag_x = rect.right() - 7.0;
+            if is_spline {
+                let mode = seg.handle_mode_for(pt_idx);
+                if mode != BezierHandleMode::Auto {
+                    let tag_g = ui.painter().layout_no_wrap(
+                        mode.label().to_owned(),
+                        text_font(10.0),
+                        pal.text_muted,
+                    );
+                    right_tag_x -= tag_g.size().x;
+                    ui.painter().galley(
+                        pos2(right_tag_x, rect.center().y - tag_g.size().y * 0.5),
+                        tag_g,
+                        pal.text_muted,
+                    );
+                    right_tag_x -= 6.0;
+                }
+            }
+            if ref_cnt >= 2 {
+                let share_g = ui.painter().layout_no_wrap(
+                    format!("x{ref_cnt}"),
+                    text_font(10.0),
+                    pal.accent_primary,
                 );
+                right_tag_x -= share_g.size().x;
                 ui.painter().galley(
-                    pos2(rect.left() + 6.0, rect.center().y - grip_g.size().y * 0.5),
-                    grip_g,
-                    pal.text_muted,
+                    pos2(right_tag_x, rect.center().y - share_g.size().y * 0.5),
+                    share_g,
+                    pal.accent_primary,
                 );
+            }
+        });
+    }
 
-                let lbl_g = ui.painter().layout_no_wrap(
-                    format!("Point {}", pt_idx + 1),
-                    text_font(11.5),
-                    pal.text_primary,
-                );
-                ui.painter().galley(
-                    pos2(rect.left() + 21.0, rect.center().y - lbl_g.size().y * 0.5),
-                    lbl_g,
-                    pal.text_primary,
-                );
+    let (Some((_, first_r)), Some((_, last_r))) = (pt_row_rects.first(), pt_row_rects.last())
+    else {
+        return None;
+    };
+    let zone = Rect::from_min_max(
+        pos2(first_r.left() - indent, first_r.top() - 4.0),
+        pos2(last_r.right(), last_r.bottom() + 4.0),
+    );
+    let ptr_y = ptr_pos.map(|p| p.y);
 
-                let ref_cnt = sk.data.point_reference_count(pt_idx);
-                let mut right_tag_x = rect.right() - 7.0;
-                if is_spline {
-                    let mode = seg.handle_mode_for(pt_idx);
-                    if mode != BezierHandleMode::Auto {
-                        let tag_g = ui.painter().layout_no_wrap(
-                            mode.label().to_owned(),
-                            text_font(10.0),
-                            pal.text_muted,
-                        );
-                        right_tag_x -= tag_g.size().x;
-                        ui.painter().galley(
-                            pos2(right_tag_x, rect.center().y - tag_g.size().y * 0.5),
-                            tag_g,
-                            pal.text_muted,
-                        );
-                        right_tag_x -= 6.0;
+    if let Some(ds) = *drag_state {
+        match ds.kind {
+            ReorderKind::GroupPoint { seg_id, .. } if seg_id == seg.id => {
+                if ptr_pos.is_some_and(|p| zone.contains(p)) {
+                    let target =
+                        compute_drop_slot_and_paint(ui, &pt_row_rects, ptr_y, pal.accent_primary);
+                    if !primary_down && drop_action.is_none() {
+                        let to_idx =
+                            target_index_after_remove(ds.from_idx, target, pt_row_rects.len());
+                        if to_idx != ds.from_idx {
+                            *drop_action = Some(PointDropAction::ReorderInGroup {
+                                seg_id: seg.id,
+                                from_local: ds.from_idx,
+                                to_local: to_idx,
+                            });
+                        }
+                        *drag_state = None;
                     }
                 }
-                if ref_cnt >= 2 {
-                    let share_g = ui.painter().layout_no_wrap(
-                        format!("×{ref_cnt}"),
-                        text_font(10.0),
-                        pal.accent_primary,
-                    );
-                    right_tag_x -= share_g.size().x;
-                    ui.painter().galley(
-                        pos2(right_tag_x, rect.center().y - share_g.size().y * 0.5),
-                        share_g,
-                        pal.accent_primary,
-                    );
+            }
+            ReorderKind::OpenPoint(drag_pt)
+            | ReorderKind::GroupPoint {
+                pt_idx: drag_pt, ..
+            } => {
+                if drop_action.is_none()
+                    && let Some(p) = ptr_pos
+                    && zone.contains(p)
+                {
+                    // Check middle 46% of each row for Replace/Eject -> x2, else edge boundaries for Insert -> x2!
+                    let mut replace_hit: Option<(usize, Rect)> = None;
+                    for &(local_i, r) in &pt_row_rects {
+                        let mid_band = Rect::from_min_max(
+                            pos2(r.left(), r.top() + r.height() * 0.27),
+                            pos2(r.right(), r.bottom() - r.height() * 0.27),
+                        );
+                        if mid_band.contains(p) {
+                            replace_hit = Some((local_i, r));
+                            break;
+                        }
+                    }
+                    if let Some((target_local, r)) = replace_hit {
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::from(6.0),
+                            Stroke::new(1.75, pal.accent_primary),
+                            StrokeKind::Inside,
+                        );
+                        if !primary_down {
+                            *drop_action = Some(PointDropAction::ReplaceInGroup {
+                                target_seg_id: seg.id,
+                                target_local,
+                                pt_idx: drag_pt,
+                            });
+                            *drag_state = None;
+                        }
+                    } else {
+                        let slot =
+                            compute_drop_slot_and_paint(ui, &pt_row_rects, ptr_y, pal.accent_green);
+                        if !primary_down {
+                            *drop_action = Some(PointDropAction::InsertIntoGroup {
+                                target_seg_id: seg.id,
+                                pt_idx: drag_pt,
+                                slot: Some(slot),
+                            });
+                            *drag_state = None;
+                        }
+                    }
                 }
-                rect
-            })
-            .inner;
-        let _ = row_rect_outer;
-    }
-
-    let ptr_y = ptr_pos.map(|p| p.y);
-    if let Some(ds) = *drag_state
-        && ds.kind == ReorderKind::PointInSegment(seg.id)
-        && !pt_row_rects.is_empty()
-    {
-        let target = compute_drop_slot_and_paint(ui, &pt_row_rects, ptr_y, pal.accent_primary);
-        if !primary_down {
-            let to_idx = target_index_after_remove(ds.from_idx, target, pt_row_rects.len());
-            if to_idx != ds.from_idx {
-                *pending_reorder = Some((ReorderKind::PointInSegment(seg.id), ds.from_idx, to_idx));
             }
-            *drag_state = None;
-        }
-        return false;
-    }
-
-    if let Some(ReorderDragState {
-        kind: ReorderKind::OpenPoint(open_pt),
-        ..
-    }) = *drag_state
-        && pending_insert_open.is_none()
-        && let (Some((_, first_r)), Some((_, last_r))) = (pt_row_rects.first(), pt_row_rects.last())
-    {
-        let zone = Rect::from_min_max(
-            pos2(first_r.left() - indent, first_r.top() - 4.0),
-            pos2(last_r.right(), last_r.bottom() + 4.0),
-        );
-        if ptr_pos.is_some_and(|p| zone.contains(p)) {
-            let slot = compute_drop_slot_and_paint(ui, &pt_row_rects, ptr_y, pal.accent_green);
-            if !primary_down {
-                *pending_insert_open = Some((seg.id, open_pt, Some(slot)));
-                *drag_state = None;
-            }
-            return true;
         }
     }
-    false
+
+    Some(zone)
 }
 
 fn compute_drop_slot_and_paint(
@@ -1429,105 +1443,8 @@ fn paint_group_header_row(
     (exp_resp.clicked(), body_resp, rm_resp.clicked(), row_rect)
 }
 
-fn paint_child_segment_row(
-    ui: &mut egui::Ui,
-    width: f32,
-    chain_id: u64,
-    seg: &CurveSegment,
-    local_si: usize,
-    selected: bool,
-) -> (bool, egui::Response, bool, Rect) {
-    let pal = active_palette(ui.ctx());
-    let indent = 12.0;
-    let row_w = (width - indent).max(86.0);
-    let mut row_rect = Rect::NOTHING;
-
-    let (exp_clicked, body_resp, rm_clicked) = ui
-        .horizontal(|ui| {
-            ui.add_space(indent);
-            let (rect, _) = ui.allocate_exact_size(vec2(row_w, 26.0), Sense::hover());
-            row_rect = rect;
-
-            let exp_rect = Rect::from_min_size(rect.min, vec2(20.0, 26.0));
-            let rm_rect = Rect::from_min_size(pos2(rect.right() - 22.0, rect.top()), vec2(22.0, 26.0));
-            let body_r = Rect::from_min_max(
-                pos2(exp_rect.right(), rect.top()),
-                pos2(rm_rect.left(), rect.bottom()),
-            );
-
-            let exp_resp = ui.interact(
-                exp_rect,
-                ui.make_persistent_id(("ch_seg_exp", chain_id, seg.id)),
-                Sense::click(),
-            );
-            let body_resp = ui.interact(
-                body_r,
-                ui.make_persistent_id(("ch_seg_body", chain_id, seg.id)),
-                Sense::click_and_drag(),
-            );
-            let rm_resp = ui.interact(
-                rm_rect,
-                ui.make_persistent_id(("ch_seg_rm", chain_id, seg.id)),
-                Sense::click(),
-            );
-
-            if exp_resp.hovered() || body_resp.hovered() || rm_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let bg = if selected {
-                lerp_color(pal.surface_hover, pal.accent_primary, 0.28)
-            } else if exp_resp.hovered() || body_resp.hovered() || rm_resp.hovered() {
-                pal.surface_hover
-            } else {
-                pal.surface.gamma_multiply(0.5)
-            };
-            ui.painter().rect_filled(rect, CornerRadius::from(7.0), bg);
-
-            let caret = if seg.expanded {
-                icons::CARET_DOWN
-            } else {
-                icons::CARET_RIGHT
-            };
-            let cg = ui.painter().layout_no_wrap(caret.to_owned(), icon_font(10.5), pal.text_muted);
-            ui.painter().galley(exp_rect.center() - cg.size() * 0.5, cg, pal.text_muted);
-
-            let grip_g = ui.painter().layout_no_wrap(
-                icons::DOTS_SIX_VERTICAL.to_owned(),
-                icon_font(10.5),
-                pal.text_muted,
-            );
-            ui.painter().galley(
-                pos2(body_r.left() + 2.0, body_r.center().y - grip_g.size().y * 0.5),
-                grip_g,
-                pal.text_muted,
-            );
-
-            let eff = seg.effective_kind();
-            let lbl = format!(
-                "{}. {} ({})",
-                local_si + 1,
-                eff.short_label(),
-                seg.point_indices.len()
-            );
-            let lg = ui.painter().layout_no_wrap(lbl, text_font(11.5), pal.text_primary);
-            ui.painter()
-                .with_clip_rect(Rect::from_min_max(pos2(body_r.left() + 16.0, body_r.top()), body_r.max))
-                .galley(pos2(body_r.left() + 16.0, body_r.center().y - lg.size().y * 0.5), lg, pal.text_primary);
-
-            let rm_col = if rm_resp.hovered() { pal.accent_red } else { pal.text_muted };
-            let rg = ui.painter().layout_no_wrap(icons::TRASH.to_owned(), icon_font(11.0), rm_col);
-            ui.painter().galley(rm_rect.center() - rg.size() * 0.5, rg, rm_col);
-
-            (exp_resp.clicked(), body_resp, rm_resp.clicked())
-        })
-        .inner;
-
-    (exp_clicked, body_resp, rm_clicked, row_rect)
-}
-
 enum SelectedPointSplineContext {
     Segment(u64, usize),
-    Chain(u64, usize),
 }
 
 fn find_selected_spline_point_context(sk: &SketchDraftSession) -> Option<SelectedPointSplineContext> {
@@ -1535,31 +1452,7 @@ fn find_selected_spline_point_context(sk: &SketchDraftSession) -> Option<Selecte
         return None;
     }
     let pt_idx = sk.last_active_point?;
-    let pts = sk.data.vec3_points();
-    for ch in &sk.data.chains {
-        if ch.mode == ChainMode::Spline
-            && let Some(c_pts) = sk.data.chain_ordered_points(ch.id, &pts)
-            && c_pts.len() >= 3
-            && c_pts.contains(&pt_idx)
-        {
-            return Some(SelectedPointSplineContext::Chain(ch.id, pt_idx));
-        }
-    }
-    let chained = sk.data.chained_segment_ids();
     for seg in &sk.data.segments {
-        let inside_spline_chain = chained.contains(&seg.id)
-            && sk
-                .data
-                .find_chain_of_segment(seg.id)
-                .is_some_and(|cid| {
-                    sk.data
-                        .chains
-                        .iter()
-                        .any(|c| c.id == cid && c.mode == ChainMode::Spline)
-                });
-        if inside_spline_chain {
-            continue;
-        }
         if seg.effective_kind().is_spline_with_handles()
             && seg.point_indices.len() >= 3
             && seg.point_indices.contains(&pt_idx)
@@ -1573,7 +1466,6 @@ fn find_selected_spline_point_context(sk: &SketchDraftSession) -> Option<Selecte
 fn render_contextual_bottom_strip(
     ui: &mut egui::Ui,
     width: f32,
-    height: f32,
     sk: &mut SketchDraftSession,
     toast_msg: &mut Option<(String, ShredderAccent)>,
 ) {
@@ -1585,10 +1477,9 @@ fn render_contextual_bottom_strip(
         .stroke(Stroke::NONE)
         .show(ui, |ui| {
             let inner_w = (width - 16.0).max(100.0);
-            let inner_h = (height - 16.0).max(46.0);
-            ui.set_min_size(vec2(inner_w, inner_h));
-            ui.set_max_size(vec2(inner_w, inner_h));
-            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing.y = 6.0;
 
             let sel_edges = sk.selected_edge_refs();
             if sel_edges.len() >= 2 && sk.selection_focus != SketchSelectionFocus::Points {
@@ -1600,17 +1491,6 @@ fn render_contextual_bottom_strip(
                 );
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                    if ShredderPillButton::new("Chain (J)")
-                        .accent(ShredderAccent::Blue)
-                        .height(26.0)
-                        .show(ui)
-                        .clicked()
-                    {
-                        match sk.group_selection() {
-                            Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
-                            Err(e) => *toast_msg = Some((e.to_owned(), ShredderAccent::Blue)),
-                        }
-                    }
                     if sel_edges.len() == 2
                         && ShredderPillButton::new("Blend Curves")
                             .accent(ShredderAccent::Green)
@@ -1622,6 +1502,15 @@ fn render_contextual_bottom_strip(
                             Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
                             Err(e) => *toast_msg = Some((e.to_owned(), ShredderAccent::Blue)),
                         }
+                    }
+                    if ShredderPillButton::new("Construction (X)")
+                        .accent(ShredderAccent::Blue)
+                        .height(26.0)
+                        .show(ui)
+                        .clicked()
+                        && let Some(msg) = sk.toggle_selected_construction()
+                    {
+                        *toast_msg = Some((msg.to_owned(), ShredderAccent::Blue));
                     }
                 });
             } else {
@@ -1685,36 +1574,16 @@ fn render_contextual_bottom_strip(
                         }
 
                         if eff_kind == CurvePrimitiveKind::BezierNurbs {
-                            let mut deg_f = seg_snap.bezier_degree as f32;
+                            let max_d = (pt_count.saturating_sub(1).clamp(1, 12)) as f32;
+                            let mut deg_f = seg_snap.effective_bezier_degree() as f32;
                             ui.horizontal(|ui| {
                                 ui.set_width(inner_w);
+                                let deg_w = (inner_w - 78.0).max(54.0);
                                 if ShredderNumberField::new(&mut deg_f)
                                     .prefix("Deg ")
                                     .unit("")
                                     .range(1.0, 12.0)
-                                    .speed(0.1)
-                                    .decimals(0)
-                                    .width(inner_w)
-                                    .height(26.0)
-                                    .show(ui)
-                                    .changed()
-                                    && let Some(seg) =
-                                        sk.data.segments.iter_mut().find(|s| s.id == gid)
-                                {
-                                    seg.bezier_degree = (deg_f.round() as usize).clamp(1, 12);
-                                }
-                            });
-                        } else if eff_kind == CurvePrimitiveKind::BSplineNurbs {
-                            let max_d = pt_count.saturating_sub(1).max(1) as f32;
-                            let mut deg_f = seg_snap.nurbs_degree as f32;
-                            ui.horizontal(|ui| {
-                                ui.set_width(inner_w);
-                                let deg_w = (inner_w - 86.0).max(54.0);
-                                if ShredderNumberField::new(&mut deg_f)
-                                    .prefix("Deg ")
-                                    .unit("")
-                                    .range(1.0, max_d)
-                                    .speed(0.1)
+                                    .speed(0.06)
                                     .decimals(0)
                                     .width(deg_w)
                                     .height(26.0)
@@ -1723,9 +1592,70 @@ fn render_contextual_bottom_strip(
                                     && let Some(seg) =
                                         sk.data.segments.iter_mut().find(|s| s.id == gid)
                                 {
+                                    seg.auto_degree = false;
+                                    seg.bezier_degree = (deg_f.round() as usize).clamp(1, 12);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ShredderPillButton::new("Auto Deg")
+                                        .accent(ShredderAccent::Blue)
+                                        .selected(seg_snap.auto_degree)
+                                        .height(24.0)
+                                        .show(ui)
+                                        .clicked()
+                                        && let Some(seg) =
+                                            sk.data.segments.iter_mut().find(|s| s.id == gid)
+                                    {
+                                        seg.auto_degree = !seg.auto_degree;
+                                        if seg.auto_degree {
+                                            seg.bezier_degree = max_d as usize;
+                                        }
+                                    }
+                                });
+                            });
+                        } else if eff_kind == CurvePrimitiveKind::BSplineNurbs {
+                            let max_d = pt_count.saturating_sub(1).max(1) as f32;
+                            let mut deg_f = seg_snap.effective_nurbs_degree() as f32;
+                            ui.horizontal(|ui| {
+                                ui.set_width(inner_w);
+                                let deg_w = (inner_w - 78.0).max(54.0);
+                                if ShredderNumberField::new(&mut deg_f)
+                                    .prefix("Deg ")
+                                    .unit("")
+                                    .range(1.0, max_d)
+                                    .speed(0.06)
+                                    .decimals(0)
+                                    .width(deg_w)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .changed()
+                                    && let Some(seg) =
+                                        sk.data.segments.iter_mut().find(|s| s.id == gid)
+                                {
+                                    seg.auto_degree = false;
                                     seg.nurbs_degree =
                                         (deg_f.round() as usize).clamp(1, max_d as usize);
                                 }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ShredderPillButton::new("Auto Deg")
+                                        .accent(ShredderAccent::Blue)
+                                        .selected(seg_snap.auto_degree)
+                                        .height(24.0)
+                                        .show(ui)
+                                        .clicked()
+                                        && let Some(seg) =
+                                            sk.data.segments.iter_mut().find(|s| s.id == gid)
+                                    {
+                                        seg.auto_degree = !seg.auto_degree;
+                                        if seg.auto_degree {
+                                            seg.nurbs_degree = max_d as usize;
+                                        }
+                                    }
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.set_width(inner_w);
+                                let k_w = (inner_w - 86.0).max(54.0);
+                                render_knot_editor_row(ui, k_w, gid, sk, toast_msg);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ShredderPillButton::new("Auto Knots")
                                         .accent(ShredderAccent::Blue)
@@ -1740,118 +1670,49 @@ fn render_contextual_bottom_strip(
                                     }
                                 });
                             });
-                            render_knot_editor_row(ui, inner_w, gid, sk, toast_msg);
                         }
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                            if ShredderPillButton::new("Construction (X)")
+                                .accent(ShredderAccent::Blue)
+                                .selected(seg_snap.is_construction)
+                                .height(22.0)
+                                .show(ui)
+                                .clicked()
+                                && let Some(msg) = sk.toggle_selected_construction()
+                            {
+                                *toast_msg = Some((msg.to_owned(), ShredderAccent::Blue));
+                            }
+                            if sk.split_candidate_from_selection().is_some()
+                                && ShredderPillButton::new("Mark Split")
+                                    .accent(ShredderAccent::Green)
+                                    .height(22.0)
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                match sk.create_split_from_selection(Vec3::Z) {
+                                    Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
+                                    Err(e) => *toast_msg = Some((e.to_owned(), ShredderAccent::Blue)),
+                                }
+                            }
+                            if sk.has_split_mark_on_selection()
+                                && ShredderPillButton::new("Remove Mark")
+                                    .accent(ShredderAccent::Red)
+                                    .height(22.0)
+                                    .show(ui)
+                                    .clicked()
+                                && let Some(m) = sk.remove_split_marks_from_selection()
+                            {
+                                *toast_msg = Some((m, ShredderAccent::Blue));
+                            }
+                        });
                     } else {
                         sk.selection_focus = SketchSelectionFocus::None;
                     }
                 }
-                SketchSelectionFocus::Chain(cid) => {
-                    if let Some(ch_snap) = sk.data.chains.iter().find(|c| c.id == cid).cloned() {
-                        let count = ch_snap.effective_members().len();
-                        let mut m_idx = ChainMode::ALL
-                            .iter()
-                            .position(|&m| m == ch_snap.mode)
-                            .unwrap_or(0);
-                        let prev_m = m_idx;
-                        let mut closed = ch_snap.closed;
-
-                        ui.horizontal(|ui| {
-                            ui.set_width(inner_w);
-                            ui.label(
-                                egui::RichText::new(format!("CHAIN · {count} EDGES"))
-                                    .font(text_font(10.5))
-                                    .strong()
-                                    .color(pal.text_muted),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ShredderPillButton::new("Blend Gaps")
-                                    .accent(ShredderAccent::Blue)
-                                    .selected(ch_snap.auto_blend_gaps)
-                                    .height(20.0)
-                                    .show(ui)
-                                    .clicked()
-                                    && let Some(ch_mut) =
-                                        sk.data.chains.iter_mut().find(|c| c.id == cid)
-                                {
-                                    ch_mut.auto_blend_gaps = !ch_mut.auto_blend_gaps;
-                                }
-                            });
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.set_width(inner_w);
-                            let drop_w = (inner_w - 86.0).max(88.0);
-                            ui.push_id(cid, |ui| {
-                                ShredderDropdown::new(
-                                    "ctx_chain_mode",
-                                    &mut m_idx,
-                                    ChainMode::LABELS,
-                                )
-                                .width(drop_w)
-                                .height(26.0)
-                                .placement(DropdownPlacement::Below)
-                                .show(ui);
-                            });
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ShredderSwitch::new(&mut closed).size(20.0).show(ui).changed() {
-                                    sk.data.toggle_chain_closed(cid);
-                                }
-                                ui.label(
-                                    egui::RichText::new("Closed")
-                                        .font(text_font(11.0))
-                                        .color(pal.text_primary),
-                                );
-                            });
-                        });
-
-                        if m_idx != prev_m
-                            && let Some(&next_mode) = ChainMode::ALL.get(m_idx)
-                            && let Some(ch_mut) = sk.data.chains.iter_mut().find(|c| c.id == cid)
-                        {
-                            ch_mut.mode = next_mode;
-                        }
-
-                        let mut g_n = ch_snap.blend_continuity as f32;
-                        let mut b_dist = ch_snap.blend_distance;
-                        let half_w = ((inner_w - 6.0) * 0.5).floor().max(54.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if ShredderNumberField::new(&mut g_n)
-                                .prefix("G ")
-                                .unit("")
-                                .range(0.0, 6.0)
-                                .speed(0.1)
-                                .decimals(0)
-                                .width(half_w)
-                                .height(26.0)
-                                .enabled(ch_snap.auto_blend_gaps)
-                                .show(ui)
-                                .changed()
-                                && let Some(ch_mut) = sk.data.chains.iter_mut().find(|c| c.id == cid)
-                            {
-                                ch_mut.blend_continuity = (g_n.round() as usize).clamp(0, 6);
-                            }
-                            if ShredderNumberField::new(&mut b_dist)
-                                .prefix("Len ")
-                                .unit("mm")
-                                .range(0.01, 50.0)
-                                .speed(0.02)
-                                .decimals(2)
-                                .width(half_w)
-                                .height(26.0)
-                                .enabled(ch_snap.auto_blend_gaps)
-                                .show(ui)
-                                .changed()
-                                && let Some(ch_mut) = sk.data.chains.iter_mut().find(|c| c.id == cid)
-                            {
-                                ch_mut.blend_distance = b_dist.clamp(0.01, 50.0);
-                            }
-                        });
-                    } else {
-                        sk.selection_focus = SketchSelectionFocus::None;
-                    }
+                SketchSelectionFocus::Chain(_) => {
+                    sk.selection_focus = SketchSelectionFocus::None;
                 }
                 SketchSelectionFocus::Points => {
                     let active_pi = sk
@@ -1878,88 +1739,78 @@ fn render_contextual_bottom_strip(
 
                         if let Some(ctx_pt) = find_selected_spline_point_context(sk) {
                             render_spline_handle_mode_pills(ui, sk, ctx_pt, toast_msg);
-                        } else {
-                            let common_edge = sk.data.find_common_edge_for_points(
-                                &sk.selected_points,
-                                Vec3::Z,
-                                0.35,
-                            );
-                            let two_edges = (sk.selected_points.len() == 2)
-                                .then(|| {
-                                    sk.data.find_two_edges_for_points(
-                                        sk.selected_points[0],
-                                        sk.selected_points[1],
-                                        Vec3::Z,
-                                        0.35,
-                                    )
-                                })
-                                .flatten();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                                if sk.selected_points.len() >= 2
-                                    && ShredderPillButton::new("Group (J)")
-                                        .accent(ShredderAccent::Blue)
-                                        .height(24.0)
-                                        .show(ui)
-                                        .clicked()
-                                {
-                                    match sk.group_selection() {
-                                        Ok(msg) => *toast_msg = Some((msg, ShredderAccent::Green)),
-                                        Err(err) => {
-                                            *toast_msg =
-                                                Some((err.to_owned(), ShredderAccent::Blue));
-                                        }
-                                    }
-                                }
-                                if sk.selected_points.len() == 2 && common_edge.is_some() {
-                                    if ShredderPillButton::new("Trim")
-                                        .accent(ShredderAccent::Blue)
-                                        .height(24.0)
-                                        .show(ui)
-                                        .clicked()
-                                    {
-                                        match sk.create_trim_from_selection(Vec3::Z) {
-                                            Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
-                                            Err(e) => {
-                                                *toast_msg =
-                                                    Some((e.to_owned(), ShredderAccent::Blue));
-                                            }
-                                        }
-                                    }
-                                }
-                                if common_edge.is_some() && !sk.selected_points.is_empty() {
-                                    if ShredderPillButton::new("Split")
-                                        .accent(ShredderAccent::Blue)
-                                        .height(24.0)
-                                        .show(ui)
-                                        .clicked()
-                                    {
-                                        match sk.create_split_from_selection(Vec3::Z) {
-                                            Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
-                                            Err(e) => {
-                                                *toast_msg =
-                                                    Some((e.to_owned(), ShredderAccent::Blue));
-                                            }
-                                        }
-                                    }
-                                } else if two_edges.is_some() {
-                                    if ShredderPillButton::new("Blend")
-                                        .accent(ShredderAccent::Green)
-                                        .height(24.0)
-                                        .show(ui)
-                                        .clicked()
-                                    {
-                                        match sk.create_blend_from_selection(Vec3::Z) {
-                                            Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
-                                            Err(e) => {
-                                                *toast_msg =
-                                                    Some((e.to_owned(), ShredderAccent::Blue));
-                                            }
-                                        }
-                                    }
-                                }
-                            });
                         }
+
+                        let can_split = sk.split_candidate_from_selection().is_some();
+                        let has_mark = sk.has_split_mark_on_selection();
+                        let two_edges = (sk.selected_points.len() == 2)
+                            .then(|| {
+                                sk.data.find_two_edges_for_points(
+                                    sk.selected_points[0],
+                                    sk.selected_points[1],
+                                    Vec3::Z,
+                                    0.35,
+                                )
+                            })
+                            .flatten();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                            if sk.selected_points.len() >= 2
+                                && ShredderPillButton::new("Group (J)")
+                                    .accent(ShredderAccent::Blue)
+                                    .height(24.0)
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                match sk.group_selection() {
+                                    Ok(msg) => *toast_msg = Some((msg, ShredderAccent::Green)),
+                                    Err(err) => {
+                                        *toast_msg =
+                                            Some((err.to_owned(), ShredderAccent::Blue));
+                                    }
+                                }
+                            }
+                            if can_split
+                                && ShredderPillButton::new("Mark Split")
+                                    .accent(ShredderAccent::Green)
+                                    .height(24.0)
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                match sk.create_split_from_selection(Vec3::Z) {
+                                    Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
+                                    Err(e) => {
+                                        *toast_msg =
+                                            Some((e.to_owned(), ShredderAccent::Blue));
+                                    }
+                                }
+                            }
+                            if has_mark
+                                && ShredderPillButton::new("Remove Mark")
+                                    .accent(ShredderAccent::Red)
+                                    .height(24.0)
+                                    .show(ui)
+                                    .clicked()
+                                && let Some(m) = sk.remove_split_marks_from_selection()
+                            {
+                                *toast_msg = Some((m, ShredderAccent::Blue));
+                            }
+                            if two_edges.is_some()
+                                && ShredderPillButton::new("Blend Curves")
+                                    .accent(ShredderAccent::Green)
+                                    .height(24.0)
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                match sk.create_blend_from_selection(Vec3::Z) {
+                                    Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
+                                    Err(e) => {
+                                        *toast_msg =
+                                            Some((e.to_owned(), ShredderAccent::Blue));
+                                    }
+                                }
+                            }
+                        });
                     }
                 }
                 SketchSelectionFocus::Handle => {
@@ -1977,17 +1828,13 @@ fn render_contextual_bottom_strip(
                             .color(pal.text_muted),
                         );
 
-                        let ctx_opt = match sh.target {
-                            HandleTarget::Segment(sid) => {
-                                Some(SelectedPointSplineContext::Segment(sid, sh.point_idx))
-                            }
-                            HandleTarget::Chain(cid) => {
-                                Some(SelectedPointSplineContext::Chain(cid, sh.point_idx))
-                            }
-                            _ => None,
-                        };
-                        if let Some(ctx_pt) = ctx_opt {
-                            render_spline_handle_mode_pills(ui, sk, ctx_pt, toast_msg);
+                        if let HandleTarget::Segment(sid) = sh.target {
+                            render_spline_handle_mode_pills(
+                                ui,
+                                sk,
+                                SelectedPointSplineContext::Segment(sid, sh.point_idx),
+                                toast_msg,
+                            );
                         }
 
                         let half_w = ((inner_w - 6.0) * 0.5).floor().max(54.0);
@@ -2036,14 +1883,17 @@ fn render_contextual_bottom_strip(
                 SketchSelectionFocus::Blend(bid) => {
                     render_blend_strip(ui, inner_w, bid, sk, toast_msg);
                 }
-                SketchSelectionFocus::Trim(tid) => {
-                    render_trim_strip(ui, inner_w, tid, sk, toast_msg);
+                SketchSelectionFocus::Trim(_) => {
+                    sk.selection_focus = SketchSelectionFocus::None;
                 }
                 SketchSelectionFocus::Split(sid) => {
-                    render_split_strip(ui, inner_w, sid, sk, toast_msg);
+                    render_split_strip(ui, inner_w, sid, None, sk, toast_msg);
                 }
-                SketchSelectionFocus::SplitPiece { split_id, .. } => {
-                    render_split_strip(ui, inner_w, split_id, sk, toast_msg);
+                SketchSelectionFocus::SplitPiece {
+                    split_id,
+                    piece_idx,
+                } => {
+                    render_split_strip(ui, inner_w, split_id, Some(piece_idx), sk, toast_msg);
                 }
                 SketchSelectionFocus::None => {
                     ui.centered_and_justified(|ui| {
@@ -2196,13 +2046,6 @@ fn render_spline_handle_mode_pills(
             .find(|s| s.id == sid)
             .map(|s| s.handle_mode_for(pi))
             .unwrap_or(BezierHandleMode::Auto),
-        SelectedPointSplineContext::Chain(cid, pi) => sk
-            .data
-            .chains
-            .iter()
-            .find(|c| c.id == cid)
-            .map(|c| c.handle_mode_for(pi))
-            .unwrap_or(BezierHandleMode::Auto),
     };
 
     ui.horizontal(|ui| {
@@ -2223,15 +2066,6 @@ fn render_spline_handle_mode_pills(
                         } else {
                             for s_pi in sel_pts {
                                 sk.data.set_segment_point_handle_mode(sid, s_pi, mode);
-                            }
-                        }
-                    }
-                    SelectedPointSplineContext::Chain(cid, pi) => {
-                        if sel_pts.is_empty() {
-                            sk.data.set_chain_point_handle_mode(cid, pi, mode);
-                        } else {
-                            for s_pi in sel_pts {
-                                sk.data.set_chain_point_handle_mode(cid, s_pi, mode);
                             }
                         }
                     }
@@ -2328,7 +2162,7 @@ fn render_blend_strip(
             .color(pal.text_muted),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ShredderPillButton::new("Ungroup")
+            if ShredderPillButton::new("Delete")
                 .accent(ShredderAccent::Red)
                 .height(20.0)
                 .show(ui)
@@ -2336,10 +2170,37 @@ fn render_blend_strip(
                 && sk.data.ungroup_blend(bid)
             {
                 sk.selection_focus = SketchSelectionFocus::None;
-                *toast_msg = Some(("Blend removed (points kept)".to_owned(), ShredderAccent::Blue));
+                *toast_msg = Some(("Blend deleted".to_owned(), ShredderAccent::Blue));
             }
         });
     });
+
+    // Endpoint 1 -> Endpoint 2 position sliders (0% .. 100%)
+    let mut end1_pct = (bl_snap.t_a * 100.0).clamp(0.0, 100.0);
+    let end1_txt = format!("{:.0}%", end1_pct);
+    if ShredderSlider::new(&mut end1_pct, 0.0..=100.0)
+        .width(inner_w)
+        .height(20.0)
+        .readouts("Endpoint 1", end1_txt)
+        .show(ui)
+        .changed()
+        && let Some(bl) = sk.data.blends.iter_mut().find(|b| b.id == bid)
+    {
+        bl.t_a = (end1_pct / 100.0).clamp(0.0, 1.0);
+    }
+
+    let mut end2_pct = (bl_snap.t_b * 100.0).clamp(0.0, 100.0);
+    let end2_txt = format!("{:.0}%", end2_pct);
+    if ShredderSlider::new(&mut end2_pct, 0.0..=100.0)
+        .width(inner_w)
+        .height(20.0)
+        .readouts("Endpoint 2", end2_txt)
+        .show(ui)
+        .changed()
+        && let Some(bl) = sk.data.blends.iter_mut().find(|b| b.id == bid)
+    {
+        bl.t_b = (end2_pct / 100.0).clamp(0.0, 1.0);
+    }
 
     let half_w = ((inner_w - 6.0) * 0.5).floor().max(54.0);
     let mut ga_f = bl_snap.continuity_a as f32;
@@ -2351,7 +2212,7 @@ fn render_blend_strip(
             .prefix("G1 ")
             .unit("")
             .range(0.0, 6.0)
-            .speed(0.1)
+            .speed(0.06)
             .decimals(0)
             .width(half_w)
             .height(26.0)
@@ -2386,7 +2247,7 @@ fn render_blend_strip(
             .prefix("G2 ")
             .unit("")
             .range(0.0, 6.0)
-            .speed(0.1)
+            .speed(0.06)
             .decimals(0)
             .width(half_w)
             .height(26.0)
@@ -2411,101 +2272,23 @@ fn render_blend_strip(
             bl.length_b = lb.clamp(-50.0, 50.0);
         }
     });
-}
-
-fn render_trim_strip(
-    ui: &mut egui::Ui,
-    inner_w: f32,
-    tid: u64,
-    sk: &mut SketchDraftSession,
-    toast_msg: &mut Option<(String, ShredderAccent)>,
-) {
-    let pal = active_palette(ui.ctx());
-    let Some(tr_snap) = sk.data.trims.iter().find(|t| t.id == tid).cloned() else {
-        sk.selection_focus = SketchSelectionFocus::None;
-        return;
-    };
-    ui.label(
-        egui::RichText::new("TRIM SPAN")
-            .font(text_font(10.5))
-            .strong()
-            .color(pal.text_muted),
-    );
-    let half_w = ((inner_w - 6.0) * 0.5).floor().max(54.0);
-    let mut ta = sk
-        .data
-        .point_pins
-        .get(&tr_snap.pt_a)
-        .map(|p| p.t)
-        .unwrap_or(0.25);
-    let mut tb = sk
-        .data
-        .point_pins
-        .get(&tr_snap.pt_b)
-        .map(|p| p.t)
-        .unwrap_or(0.75);
-    let mut t_changed = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        t_changed |= ShredderNumberField::new(&mut ta)
-            .prefix("t1 ")
-            .unit("")
-            .range(0.0, 1.0)
-            .speed(0.005)
-            .decimals(3)
-            .width(half_w)
-            .height(26.0)
-            .show(ui)
-            .changed();
-        t_changed |= ShredderNumberField::new(&mut tb)
-            .prefix("t2 ")
-            .unit("")
-            .range(0.0, 1.0)
-            .speed(0.005)
-            .decimals(3)
-            .width(half_w)
-            .height(26.0)
-            .show(ui)
-            .changed();
-    });
-    if t_changed {
-        if let Some(pa) = sk.data.point_pins.get_mut(&tr_snap.pt_a) {
-            pa.t = ta.clamp(0.0, 1.0);
-        }
-        if let Some(pb) = sk.data.point_pins.get_mut(&tr_snap.pt_b) {
-            pb.t = tb.clamp(0.0, 1.0);
-        }
-        sk.data.sync_pinned_points(Vec3::Z);
+    if ShredderPillButton::new("Construction (X)")
+        .accent(ShredderAccent::Blue)
+        .selected(bl_snap.is_construction)
+        .height(22.0)
+        .show(ui)
+        .clicked()
+        && let Some(msg) = sk.toggle_selected_construction()
+    {
+        *toast_msg = Some((msg.to_owned(), ShredderAccent::Blue));
     }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if ShredderPillButton::new("Keep Inside")
-            .accent(ShredderAccent::Blue)
-            .selected(tr_snap.keep_inside)
-            .height(24.0)
-            .show(ui)
-            .clicked()
-            && let Some(tr) = sk.data.trims.iter_mut().find(|t| t.id == tid)
-        {
-            tr.keep_inside = !tr.keep_inside;
-        }
-        if ShredderPillButton::new("Restore Edge")
-            .accent(ShredderAccent::Red)
-            .height(24.0)
-            .show(ui)
-            .clicked()
-            && sk.data.ungroup_trim(tid)
-        {
-            sk.selection_focus = SketchSelectionFocus::None;
-            *toast_msg = Some(("Edge restored".to_owned(), ShredderAccent::Blue));
-        }
-    });
 }
 
 fn render_split_strip(
     ui: &mut egui::Ui,
     _inner_w: f32,
     sid: u64,
+    focused_piece: Option<usize>,
     sk: &mut SketchDraftSession,
     toast_msg: &mut Option<(String, ShredderAccent)>,
 ) {
@@ -2514,9 +2297,19 @@ fn render_split_strip(
         sk.selection_focus = SketchSelectionFocus::None;
         return;
     };
-    let n_pcs = sp_snap.split_points.len() + 1;
+    let mark_cnt = if !sp_snap.marks.is_empty() {
+        sp_snap.marks.len()
+    } else {
+        sp_snap.split_points.len()
+    };
+    let n_pcs = mark_cnt + 1;
+    let hdr = if let Some(pi) = focused_piece {
+        format!("SPLIT PIECE {} · X DOTTED/SOLID", pi + 1)
+    } else {
+        format!("SPLIT CURVE · {n_pcs} PIECES")
+    };
     ui.label(
-        egui::RichText::new(format!("SPLIT CURVE · {n_pcs} PIECES"))
+        egui::RichText::new(hdr)
             .font(text_font(10.5))
             .strong()
             .color(pal.text_muted),
@@ -2525,7 +2318,12 @@ fn render_split_strip(
         ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
         for p_idx in 0..n_pcs {
             let is_hidden = sp_snap.hidden_pieces.contains(&p_idx);
-            if ShredderPillButton::new(&format!("Pc {}", p_idx + 1))
+            let lbl = if is_hidden {
+                format!("Pc {} (Dot)", p_idx + 1)
+            } else {
+                format!("Pc {}", p_idx + 1)
+            };
+            if ShredderPillButton::new(&lbl)
                 .accent(ShredderAccent::Blue)
                 .selected(!is_hidden)
                 .height(24.0)
@@ -2540,6 +2338,19 @@ fn render_split_strip(
                 }
             }
         }
+        if let Some(pi) = focused_piece {
+            let is_hidden = sp_snap.hidden_pieces.contains(&pi);
+            if ShredderPillButton::new("Construction (X)")
+                .accent(ShredderAccent::Blue)
+                .selected(is_hidden)
+                .height(24.0)
+                .show(ui)
+                .clicked()
+                && let Some(msg) = sk.toggle_selected_construction()
+            {
+                *toast_msg = Some((msg.to_owned(), ShredderAccent::Blue));
+            }
+        }
         if let Some(EdgeTargetRef::Segment(host_gid)) = sp_snap.host
             && ShredderPillButton::new("Edit Host")
                 .accent(ShredderAccent::Blue)
@@ -2549,7 +2360,7 @@ fn render_split_strip(
         {
             sk.select_group(host_gid, false);
         }
-        if ShredderPillButton::new("Ungroup")
+        if ShredderPillButton::new("Delete Split")
             .accent(ShredderAccent::Red)
             .height(24.0)
             .show(ui)
@@ -2558,7 +2369,7 @@ fn render_split_strip(
         {
             sk.selected_split_pieces.retain(|&(id, _)| id != sid);
             sk.selection_focus = SketchSelectionFocus::None;
-            *toast_msg = Some(("Split ungrouped".to_owned(), ShredderAccent::Blue));
+            *toast_msg = Some(("Split removed (curve kept)".to_owned(), ShredderAccent::Blue));
         }
     });
 }
@@ -2590,7 +2401,8 @@ fn render_plane_right_card(ctx: &egui::Context, right_rect: Rect, tool: &mut Act
                 vec2(content_w, 34.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    let drop_w = (content_w - 44.0).max(96.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let drop_w = (content_w - 34.0 - 8.0).max(96.0);
                     ShredderDropdown::new(
                         "plane_attach_mode_drop",
                         &mut mode_idx,
@@ -2601,7 +2413,6 @@ fn render_plane_right_card(ctx: &egui::Context, right_rect: Rect, tool: &mut Act
                     .placement(DropdownPlacement::Below)
                     .show(ui);
 
-                    ui.add_space(10.0);
                     if ShredderButton::new(icons::EYEDROPPER, "Pick")
                         .accent(ShredderAccent::Blue)
                         .selected(pl.eyedropper_active)
@@ -2644,16 +2455,10 @@ fn render_plane_right_card(ctx: &egui::Context, right_rect: Rect, tool: &mut Act
 
             shredder_divider(ui);
 
-            let scroll_max_h = (ui.available_height() - 4.0).max(50.0);
-            egui::ScrollArea::vertical()
-                .id_salt("plane_card_scroll")
-                .max_height(scroll_max_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let scroll_w = (content_w - 8.0).max(140.0);
-                    ui.set_min_width(scroll_w);
-                    ui.set_max_width(scroll_w);
-                    ui.spacing_mut().item_spacing.y = 8.0;
+            let scroll_w = content_w.max(120.0);
+            ui.set_min_width(scroll_w);
+            ui.set_max_width(scroll_w);
+            ui.spacing_mut().item_spacing.y = 8.0;
 
                     ShredderTextField::new(&mut pl.name)
                         .placeholder("Plane Name")
@@ -2807,7 +2612,6 @@ fn render_plane_right_card(ctx: &egui::Context, right_rect: Rect, tool: &mut Act
                         .decimals(2)
                         .width(scroll_w)
                         .show(ui);
-                });
         },
     );
 
@@ -2851,6 +2655,8 @@ pub fn render_viewport_tool_overlays(
         } else {
             match snap.kind {
                 SnapKind::Vertex => "Vertex Snap",
+                SnapKind::Intersect => "Intersect Snap",
+                SnapKind::Grid => "Grid Snap",
                 SnapKind::Edge => "Edge Snap",
                 SnapKind::Surface => "Surface Snap",
                 SnapKind::Axis(AxisDir::X) => "X Axis Snap",
@@ -2867,6 +2673,8 @@ pub fn render_viewport_tool_overlays(
         } else {
             match snap.kind {
                 SnapKind::Vertex => pal.accent_secondary,
+                SnapKind::Intersect => Color32::from_rgb(0xD8, 0x2B, 0xD8),
+                SnapKind::Grid => Color32::from_rgb(0x16, 0x9C, 0x62),
                 SnapKind::Edge | SnapKind::Surface => pal.accent_primary,
                 SnapKind::Axis(AxisDir::X) => Color32::from_rgb(0xD9, 0x48, 0x48),
                 SnapKind::Axis(AxisDir::Y) => pal.accent_green,
@@ -3097,7 +2905,7 @@ mod tests {
         assert!(blend_rects.iter().all(|r| r.right() <= right_rect.right() + 0.5));
         assert!(blend_rects.iter().all(|r| r.left() >= right_rect.left() - 0.5));
 
-        // 5. Datum Plane Right Card
+        // 5. Datum Plane Right Card & verify Dropper / all card shapes stay strictly inside right_rect
         tool.mode = BottomToolMode::Plane;
         tool.plane_draft = Some(PlaneDraftSession::default());
         let mut out_plane = ctx.run_ui(
@@ -3112,5 +2920,28 @@ mod tests {
         );
         out_plane.textures_delta.clear();
         assert!(!out_plane.shapes.is_empty());
+        let plane_rects: Vec<Rect> = collect_rects(&out_plane.shapes)
+            .into_iter()
+            .filter(|r| r.top() < bottom_rect.top() - 20.0)
+            .collect();
+        assert!(plane_rects.iter().all(|r| r.right() <= right_rect.right() + 0.5));
+        assert!(all_rects.iter().filter(|r| r.left() >= right_rect.left() - 20.0).all(|r| r.right() <= right_rect.right() + 0.5));
+
+        // 6. Small viewport height -> scrollable Sketch Right Card clips cleanly & still stays inside right_rect!
+        let small_right = Rect::from_min_max(pos2(1140.0, 110.0), pos2(1424.0, 560.0));
+        tool.mode = BottomToolMode::Sketch;
+        let mut out_small = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 560.0))),
+                ..Default::default()
+            },
+            |ui| {
+                render_right_tool_card(ui.ctx(), small_right, &mut tool, &[]);
+            },
+        );
+        out_small.textures_delta.clear();
+        let small_rects = collect_rects(&out_small.shapes);
+        assert!(small_rects.iter().all(|r| r.right() <= small_right.right() + 0.5));
+        assert!(small_rects.iter().all(|r| r.left() >= small_right.left() - 0.5));
     }
 }

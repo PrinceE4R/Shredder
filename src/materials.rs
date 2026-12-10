@@ -41,10 +41,11 @@ pub enum CadMaterialKind {
     GaussianK = 11,
     MeanH = 12,
     ReflectivePolycarbonate = 13,
+    Hologram = 14,
 }
 
 impl CadMaterialKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Default,
         Self::SculptClay,
         Self::AluminiumSteel,
@@ -55,6 +56,7 @@ impl CadMaterialKind {
         Self::GreenPlastic,
         Self::DarkRubber,
         Self::RainbowGlass,
+        Self::Hologram,
         Self::ZebraStripes,
         Self::CheckNormalMatcap,
         Self::GaussianK,
@@ -78,6 +80,7 @@ impl CadMaterialKind {
             Self::GreenPlastic => "Emerald Gloss",
             Self::DarkRubber => "Matte Rubber",
             Self::RainbowGlass => "Prism Glass",
+            Self::Hologram => "Hologram",
             Self::ZebraStripes => "Zebra Iso",
             Self::CheckNormalMatcap => "Normal Map",
             Self::GaussianK => "Gaussian K",
@@ -102,6 +105,7 @@ impl CadMaterialKind {
             Self::GreenPlastic => "green plastic emerald gloss polymer",
             Self::DarkRubber => "dark rubber matte black",
             Self::RainbowGlass => "rainbow glass dispersion clearcoat crystal",
+            Self::Hologram => "hologram holographic sci-fi translucent scanline cyan neon glow",
             Self::ZebraStripes => "zebra stripes surface analyser curvature",
             Self::CheckNormalMatcap => "check normal matcap normals",
             Self::GaussianK => "gaussian curvature k heatmap",
@@ -111,7 +115,7 @@ impl CadMaterialKind {
 
     #[inline]
     pub const fn is_translucent(self) -> bool {
-        matches!(self, Self::RainbowGlass)
+        matches!(self, Self::RainbowGlass | Self::Hologram)
     }
 }
 
@@ -156,7 +160,9 @@ impl Material for CadSurfaceMaterial {
     }
 
     fn alpha_mode(&self) -> AlphaMode {
-        if (self.uniform.cam_fwd_kind.w.round() as usize) == CadMaterialKind::RainbowGlass.index()
+        let kind_idx = self.uniform.cam_fwd_kind.w.round() as usize;
+        if kind_idx == CadMaterialKind::RainbowGlass.index()
+            || kind_idx == CadMaterialKind::Hologram.index()
         {
             AlphaMode::Blend
         } else {
@@ -415,6 +421,22 @@ fn shade_preview_sample(
             let refl = env_col * (0.34 + 0.52 * fres);
             (base.lerp(refl, 0.72) + Vec3::splat(s * 0.85), 1.0)
         }
+        CadMaterialKind::Hologram => {
+            let s = spec_with(72.0, 0.65);
+            let holo_fres = (1.0 - ndotv).powf(1.65);
+            let scan_coord = dy * 22.0;
+            let scan_wave = 0.78 + 0.22 * (scan_coord.sin() * 0.5 + 0.5);
+            let irid = ((ndotv * 4.2 + n.x * 2.4 - n.y * 1.8).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let cyan_core = Vec3::new(0.08, 0.74, 0.98);
+            let violet_rim = Vec3::new(0.42, 0.96, 1.0).lerp(Vec3::new(0.58, 0.32, 1.0), irid * 0.65);
+            let col = cyan_core
+                .lerp(violet_rim * 1.12, (0.20 + 0.80 * holo_fres).clamp(0.0, 1.0))
+                * scan_wave
+                * (0.72 + 0.35 * diff)
+                + Vec3::new(0.65, 0.98, 1.0) * (s * 0.85);
+            let a = (0.28 + 0.62 * holo_fres + s * 0.35).clamp(0.24, 0.95);
+            (col.clamp(Vec3::ZERO, Vec3::ONE), a)
+        }
     }
 }
 
@@ -445,6 +467,7 @@ pub fn paint_material_sphere_preview(
             CadMaterialKind::GreenPlastic => Color32::from_rgb(24, 158, 72),
             CadMaterialKind::DarkRubber => Color32::from_rgb(36, 38, 42),
             CadMaterialKind::ReflectivePolycarbonate => Color32::from_rgb(84, 92, 104),
+            CadMaterialKind::Hologram => Color32::from_rgb(48, 212, 245),
             _ => Color32::from_rgb(148, 150, 156),
         };
         ui.painter().circle_filled(center, radius, fallback);
@@ -576,7 +599,7 @@ mod tests {
 
     #[test]
     fn all_materials_have_short_distinct_names_and_reflective_poly_exists() {
-        assert_eq!(CadMaterialKind::ALL.len(), 14);
+        assert_eq!(CadMaterialKind::ALL.len(), 15);
         let mut names = std::collections::HashSet::new();
         let mut indices = std::collections::HashSet::new();
         for kind in CadMaterialKind::ALL {
@@ -596,5 +619,11 @@ mod tests {
                 .search_keywords()
                 .contains("polycarbonate")
         );
+        assert!(
+            CadMaterialKind::Hologram
+                .search_keywords()
+                .contains("hologram")
+        );
+        assert!(CadMaterialKind::Hologram.is_translucent());
     }
 }

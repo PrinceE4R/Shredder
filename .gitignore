@@ -1,5 +1,8 @@
 # Rust / Cargo
 /target/
+dist/
+*.zip
+*.tar.gz
 **/*.rs.bk
 *.pdb
 

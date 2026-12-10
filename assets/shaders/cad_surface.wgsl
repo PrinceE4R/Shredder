@@ -251,7 +251,7 @@ fn fragment(in: FragIn, @builtin(front_facing) is_front: bool) -> @location(0) v
         );
         let ls = studio_lighting(n, v, 24.0, 0.14);
         srgb = mean_col * (0.62 + 0.42 * ls.x) + vec3<f32>(ls.y * 0.5);
-    } else {
+    } else if kind == 13 {
         // Reflective Polycarbonate: highly metallic smoked silver-slate polymer with faint crisp HDRI reflections
         let ls = studio_lighting(n, v, 86.0, 0.62);
         let metallic_base = vec3<f32>(0.18, 0.195, 0.22) * (0.45 + 0.50 * ls.x);
@@ -269,6 +269,26 @@ fn fragment(in: FragIn, @builtin(front_facing) is_front: bool) -> @location(0) v
             let proc_env = mix(vec3<f32>(0.16, 0.18, 0.22), vec3<f32>(0.58, 0.64, 0.72), env_b);
             srgb = mix(metallic_base, proc_env, 0.52 + 0.34 * clearcoat_fresnel) + vec3<f32>(ls.y * 0.78);
         }
+    } else {
+        // Hologram (kind == 14): translucent electric cyan / violet Fresnel hologram with crisp scanline modulation
+        let ls = studio_lighting(n, v, 72.0, 0.55);
+        let holo_fres = pow(1.0 - ndotv, 1.65);
+        let scan_coord = in.world_position.z * 28.0 + dot(in.world_position.xyz, mat.cam_up_pad.xyz) * 18.0;
+        let scan_primary = 0.80 + 0.20 * smoothstep(-0.25, 0.25, sin(scan_coord));
+        let scan_band = 0.88 + 0.12 * sin(scan_coord * 0.21 + nv.y * 4.5);
+        let cyan_core = vec3<f32>(0.08, 0.74, 0.98);
+        let ice_rim = vec3<f32>(0.42, 0.96, 1.0);
+        let violet_shift = vec3<f32>(0.58, 0.32, 1.0);
+        let irid_mix = clamp(0.5 + 0.5 * sin(ndotv * 4.2 + nv.x * 2.4 - nv.y * 1.8), 0.0, 1.0);
+        let rim_col = mix(ice_rim, violet_shift, irid_mix * 0.65);
+        var holo_col = mix(cyan_core * (0.45 + 0.45 * ls.x), rim_col * 1.15, clamp(0.18 + 0.82 * holo_fres, 0.0, 1.0));
+        holo_col = holo_col * scan_primary * scan_band + vec3<f32>(0.70, 0.98, 1.0) * (ls.y * 0.85);
+        if has_env {
+            let hdri_spec = sample_hdri_srgb(refl_dir, 1.6);
+            holo_col += hdri_spec * vec3<f32>(0.32, 0.86, 1.0) * (0.14 + 0.28 * holo_fres) * env_strength;
+        }
+        srgb = clamp(holo_col, vec3<f32>(0.0), vec3<f32>(1.0));
+        alpha = clamp(0.16 + 0.62 * holo_fres + ls.y * 0.32 + (scan_primary - 0.80) * 0.30, 0.16, 0.88);
     }
 
     return vec4<f32>(srgb_to_linear_rgb(srgb), alpha);

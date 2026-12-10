@@ -183,6 +183,7 @@ pub fn material_to_key(kind: CadMaterialKind) -> &'static str {
         CadMaterialKind::GaussianK => "GaussianK",
         CadMaterialKind::MeanH => "MeanH",
         CadMaterialKind::ReflectivePolycarbonate => "ReflectivePoly",
+        CadMaterialKind::Hologram => "Hologram",
     }
 }
 
@@ -201,6 +202,7 @@ pub fn material_from_key(raw: &str) -> CadMaterialKind {
         "GaussianK" => CadMaterialKind::GaussianK,
         "MeanH" => CadMaterialKind::MeanH,
         "ReflectivePoly" | "ReflectivePolycarbonate" => CadMaterialKind::ReflectivePolycarbonate,
+        "Hologram" => CadMaterialKind::Hologram,
         _ => CadMaterialKind::Default,
     }
 }
@@ -936,6 +938,10 @@ mod tests {
 
         assert_eq!(out_theme, theme);
         assert_eq!(out_mat, CadMaterialKind::ReflectivePolycarbonate);
+        assert_eq!(
+            material_from_key(material_to_key(CadMaterialKind::Hologram)),
+            CadMaterialKind::Hologram
+        );
         assert_eq!(out_ws, 2);
         assert!(!out_cam.orthographic);
         assert!((out_cam.distance - 12.5).abs() < 1e-4);

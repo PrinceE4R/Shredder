@@ -431,26 +431,40 @@ impl<'a> ShredderNumberField<'a> {
         );
 
         if self.enabled {
+            let drag_accum_id = id.with("drag_accum");
             if response.hovered() || response.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
 
             if response.dragged() {
                 let dx = response.drag_delta().x;
+                let mut accum = ui
+                    .ctx()
+                    .data_mut(|d| d.get_temp::<f32>(drag_accum_id))
+                    .unwrap_or(*self.value);
                 if dx.abs() > 0.0 {
                     let fine = ui.ctx().input(|i| i.modifiers.shift);
                     let scale = if fine { 0.1 } else { 1.0 };
-                    let next = (*self.value + dx * self.speed * scale).clamp(self.min, self.max);
+                    accum = (accum + dx * self.speed * scale).clamp(self.min, self.max);
+                    let next = if self.decimals == 0 {
+                        accum.round().clamp(self.min, self.max)
+                    } else {
+                        accum
+                    };
                     if (next - *self.value).abs() > f32::EPSILON {
                         *self.value = next;
                         response.mark_changed();
                     }
                 }
-            } else if response.clicked() {
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(editing_id, true);
-                    d.insert_temp(buf_id, format_number(*self.value, self.decimals));
-                });
+                ui.ctx().data_mut(|d| d.insert_temp(drag_accum_id, accum));
+            } else {
+                ui.ctx().data_mut(|d| d.remove::<f32>(drag_accum_id));
+                if response.clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(editing_id, true);
+                        d.insert_temp(buf_id, format_number(*self.value, self.decimals));
+                    });
+                }
             }
         }
 

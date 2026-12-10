@@ -65,6 +65,7 @@ impl Plugin for ShredderViewportPlugin {
             .init_resource::<crate::cad_tools::SceneHistory>()
             .init_resource::<crate::cad_tools::SceneClipboard>()
             .init_resource::<crate::cad_tools::PendingProjectLoad>()
+            .init_resource::<crate::cad_tools::SketchEvalCache>()
             .init_resource::<OverlaySyncCacheReset>()
             .add_systems(
                 PreStartup,
@@ -91,7 +92,7 @@ impl Plugin for ShredderViewportPlugin {
                         handle_cad_viewport_picking,
                         animate_viewport_camera,
                         sync_infinite_grid_and_theme,
-                        draw_z_axis_gizmo,
+                        draw_axis_gizmos,
                         crate::cad_tools::sync_draft_gizmo_config,
                         crate::cad_tools::draw_active_tool_overlays_and_gizmos,
                         sync_cad_objects_and_overlays,
@@ -106,12 +107,14 @@ impl Plugin for ShredderViewportPlugin {
 
 #[derive(Clone, Copy, Debug, ShaderType)]
 pub struct GridUniform {
-    /// `(focus_x, focus_y, fade_radius, view_scale)`
+    /// `(focus_u, focus_v, fade_radius, view_scale)`
     pub grid_params: Vec4,
     /// `(light_mode, minor_alpha, major_alpha, axis_alpha)`
     pub color_params: Vec4,
     /// `(r, g, b, 1.0)` grid line tint in sRGB.
     pub grid_rgb: Vec4,
+    /// `(plane_mode, 0, 0, 0)` where `0 = XY`, `1 = XZ`, `2 = YZ`.
+    pub plane_params: Vec4,
 }
 
 impl Default for GridUniform {
@@ -120,6 +123,7 @@ impl Default for GridUniform {
             grid_params: Vec4::new(0.0, 0.0, 33.6, 5.8),
             color_params: Vec4::new(0.0, 0.048, 0.11, 0.65),
             grid_rgb: Vec4::new(0.36, 0.36, 0.38, 1.0),
+            plane_params: Vec4::ZERO,
         }
     }
 }
@@ -692,6 +696,37 @@ impl ViewportCameraState {
             view_fwd.dot(pf) > 0.985
         })
     }
+
+    /// Active world grid plane mode (`0 = XY ground`, `1 = XZ Front/Back`, `2 = YZ Right/Left`).
+    /// Free 3D view always uses `XY` ground plane; orthographic preset views dynamically align to their active plane.
+    pub fn active_grid_plane_mode(&self) -> u8 {
+        if !self.orthographic {
+            return 0;
+        }
+        match self.nearest_preset() {
+            Some(ViewPreset::Front | ViewPreset::Back) => 1,
+            Some(ViewPreset::Right | ViewPreset::Left) => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn active_grid_view_scale(&self) -> f32 {
+        let perp_offset = match self.active_grid_plane_mode() {
+            1 => self.pivot.y.abs(),
+            2 => self.pivot.x.abs(),
+            _ => self.pivot.z.abs(),
+        };
+        (self.distance + perp_offset * 0.25).max(MIN_ZOOM_DISTANCE)
+    }
+}
+
+/// Returns the finest currently visible grid spacing step matching [`thin_grid.wgsl`] logarithmic LOD.
+pub fn visible_grid_step_for_scale(view_scale: f32) -> f32 {
+    let log_s = (view_scale.max(1e-5) * 0.18).log10();
+    let level = log_s.floor();
+    let frac_l = log_s - level;
+    let step0 = 10.0_f32.powf(level);
+    if frac_l >= 0.72 { step0 * 10.0 } else { step0 }
 }
 
 /// Computes a level Z-up camera orientation looking from outward direction `dir` toward origin.
@@ -1208,12 +1243,32 @@ fn sync_infinite_grid_and_theme(
         }
     }
 
-    let view_scale = (cam_state.distance + cam_state.pivot.z.abs() * 0.25).max(MIN_ZOOM_DISTANCE);
+    let plane_mode = cam_state.active_grid_plane_mode();
+    let view_scale = cam_state.active_grid_view_scale();
     let fade_radius = (view_scale * 5.8).max(0.002);
     let plane_size = fade_radius * 2.5;
-    let focus_x = cam_state.pivot.x;
-    let focus_y = cam_state.pivot.y;
-    let next_grid_params = Vec4::new(focus_x, focus_y, fade_radius, view_scale);
+    let (focus_u, focus_v, next_pos, next_rot) = match plane_mode {
+        1 => (
+            cam_state.pivot.x,
+            cam_state.pivot.z,
+            Vec3::new(cam_state.pivot.x, 0.0, cam_state.pivot.z),
+            Quat::IDENTITY,
+        ),
+        2 => (
+            cam_state.pivot.y,
+            cam_state.pivot.z,
+            Vec3::new(0.0, cam_state.pivot.y, cam_state.pivot.z),
+            Quat::from_rotation_z(FRAC_PI_2),
+        ),
+        _ => (
+            cam_state.pivot.x,
+            cam_state.pivot.y,
+            Vec3::new(cam_state.pivot.x, cam_state.pivot.y, 0.0),
+            Quat::from_rotation_x(FRAC_PI_2),
+        ),
+    };
+    let next_grid_params = Vec4::new(focus_u, focus_v, fade_radius, view_scale);
+    let next_plane_params = Vec4::new(plane_mode as f32, 0.0, 0.0, 0.0);
     let (next_color_params, next_grid_rgb) = if full_env {
         let bright_env = hdri.as_ref().is_some_and(|h| h.active_mean_luma >= 0.36);
         if bright_env {
@@ -1250,10 +1305,12 @@ fn sync_infinite_grid_and_theme(
     };
 
     for (mut tf, mat_handle) in &mut grid_query {
-        let next_pos = Vec3::new(focus_x, focus_y, 0.0);
         let next_scale = Vec3::new(plane_size, 1.0, plane_size);
         if tf.translation != next_pos {
             tf.translation = next_pos;
+        }
+        if tf.rotation != next_rot {
+            tf.rotation = next_rot;
         }
         if tf.scale != next_scale {
             tf.scale = next_scale;
@@ -1262,6 +1319,7 @@ fn sync_infinite_grid_and_theme(
             && cur.uniform.grid_params == next_grid_params
             && cur.uniform.color_params == next_color_params
             && cur.uniform.grid_rgb == next_grid_rgb
+            && cur.uniform.plane_params == next_plane_params
         {
             continue;
         }
@@ -1269,19 +1327,20 @@ fn sync_infinite_grid_and_theme(
             mat.uniform.grid_params = next_grid_params;
             mat.uniform.color_params = next_color_params;
             mat.uniform.grid_rgb = next_grid_rgb;
+            mat.uniform.plane_params = next_plane_params;
         }
     }
 }
 
-fn draw_z_axis_gizmo(
+fn draw_axis_gizmos(
     mut gizmos: Gizmos,
     cam_state: Res<ViewportCameraState>,
     theme: Res<ShredderThemeState>,
     hdri: Option<Res<GlobalHdriState>>,
 ) {
-    let view_scale = (cam_state.distance + cam_state.pivot.z.abs() * 0.25).max(MIN_ZOOM_DISTANCE);
-    let z_half = (view_scale * 4.5).max(0.002);
-    let z_center = cam_state.pivot.z;
+    let plane_mode = cam_state.active_grid_plane_mode();
+    let view_scale = cam_state.active_grid_view_scale();
+    let half = (view_scale * 4.5).max(0.002);
 
     let full_env = hdri.as_ref().is_some_and(|h| h.full_viewport_env);
     let bright_bg = if full_env {
@@ -1289,29 +1348,65 @@ fn draw_z_axis_gizmo(
     } else {
         theme.light_mode
     };
-    let (blue_strong, blue_fade) = if bright_bg {
-        (
-            Color::srgba(0.14, 0.44, 0.80, 0.65),
-            Color::srgba(0.14, 0.44, 0.80, 0.0),
-        )
-    } else {
-        (
-            Color::srgba(0.14, 0.48, 0.90, 0.65),
-            Color::srgba(0.14, 0.48, 0.90, 0.0),
-        )
+    let (perp_axis, center_offset, strong_c, fade_c) = match plane_mode {
+        1 => {
+            let (s, f) = if bright_bg {
+                (
+                    Color::srgba(0.12, 0.50, 0.27, 0.70),
+                    Color::srgba(0.12, 0.50, 0.27, 0.0),
+                )
+            } else {
+                (
+                    Color::srgba(0.12, 0.68, 0.34, 0.70),
+                    Color::srgba(0.12, 0.68, 0.34, 0.0),
+                )
+            };
+            (Vec3::Y, cam_state.pivot.y, s, f)
+        }
+        2 => {
+            let (s, f) = if bright_bg {
+                (
+                    Color::srgba(0.76, 0.18, 0.20, 0.72),
+                    Color::srgba(0.76, 0.18, 0.20, 0.0),
+                )
+            } else {
+                (
+                    Color::srgba(0.84, 0.20, 0.22, 0.72),
+                    Color::srgba(0.84, 0.20, 0.22, 0.0),
+                )
+            };
+            (Vec3::X, cam_state.pivot.x, s, f)
+        }
+        _ => {
+            let (s, f) = if bright_bg {
+                (
+                    Color::srgba(0.14, 0.44, 0.80, 0.65),
+                    Color::srgba(0.14, 0.44, 0.80, 0.0),
+                )
+            } else {
+                (
+                    Color::srgba(0.14, 0.48, 0.90, 0.65),
+                    Color::srgba(0.14, 0.48, 0.90, 0.0),
+                )
+            };
+            (Vec3::Z, cam_state.pivot.z, s, f)
+        }
     };
-    gizmos.line_gradient(
-        Vec3::new(0.0, 0.0, z_center),
-        Vec3::new(0.0, 0.0, z_center + z_half),
-        blue_strong,
-        blue_fade,
-    );
-    gizmos.line_gradient(
-        Vec3::new(0.0, 0.0, z_center),
-        Vec3::new(0.0, 0.0, z_center - z_half),
-        blue_strong,
-        blue_fade,
-    );
+
+    let c_pt = perp_axis * center_offset;
+    gizmos.line_gradient(c_pt, c_pt + perp_axis * half, strong_c, fade_c);
+    gizmos.line_gradient(c_pt, c_pt - perp_axis * half, strong_c, fade_c);
+
+    // When viewing straight along the perpendicular axis (e.g. X axis in orthographic YZ view),
+    // also draw a small crosshair/ring at the origin so the perpendicular axis never disappears end-on.
+    let view_fwd = cam_state.orientation * Vec3::NEG_Z;
+    if view_fwd.dot(perp_axis).abs() > 0.94 {
+        let u = (cam_state.orientation * Vec3::X).normalize_or_zero();
+        let v = (cam_state.orientation * Vec3::Y).normalize_or_zero();
+        let r = (view_scale * 0.011).max(0.002);
+        gizmos.line(-u * r, u * r, strong_c);
+        gizmos.line(-v * r, v * r, strong_c);
+    }
 }
 
 #[derive(Component)]
@@ -2403,5 +2498,31 @@ mod tests {
             &[(e_hit, &obj_ok, &gtf, &cube_topo)],
         );
         assert_eq!(picked_hidden, None);
+    }
+
+    #[test]
+    fn active_grid_plane_aligns_to_ortho_views_and_drops_to_xy_ground_in_3d() {
+        let mut cam = ViewportCameraState::default();
+        assert_eq!(cam.active_grid_plane_mode(), 0); // free 3D iso view -> XY ground plane
+
+        cam.orthographic = true;
+        cam.orientation = ViewPreset::Front.orientation();
+        assert_eq!(cam.active_grid_plane_mode(), 1); // XZ
+        cam.orientation = ViewPreset::Back.orientation();
+        assert_eq!(cam.active_grid_plane_mode(), 1); // XZ
+
+        cam.orientation = ViewPreset::Right.orientation();
+        assert_eq!(cam.active_grid_plane_mode(), 2); // YZ
+        cam.orientation = ViewPreset::Left.orientation();
+        assert_eq!(cam.active_grid_plane_mode(), 2); // YZ
+
+        cam.orientation = ViewPreset::Top.orientation();
+        assert_eq!(cam.active_grid_plane_mode(), 0); // XY
+        cam.orientation = ViewPreset::Bottom.orientation();
+        assert_eq!(cam.active_grid_plane_mode(), 0); // XY
+
+        cam.orthographic = false;
+        cam.orientation = ViewPreset::Right.orientation();
+        assert_eq!(cam.active_grid_plane_mode(), 0); // Perspective -> ground XY only
     }
 }

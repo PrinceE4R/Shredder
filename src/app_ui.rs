@@ -546,11 +546,19 @@ pub fn viewport_ui_system(
         ui_rects.push(right_rect);
         draw_frosted_bar(ctx, "shredder_right_bar", right_rect, card_rounding, blur_tex);
 
-        let scene_planes: Vec<(String, DatumPlaneData, bool)> = tool_params
-            .cad_objects
-            .iter()
-            .filter_map(|(_, o, _, pl)| pl.map(|p| (o.name.clone(), p.clone(), o.selected)))
-            .collect();
+        let need_planes = tool_params
+            .tool
+            .as_ref()
+            .is_some_and(|t| t.mode == crate::cad_tools::BottomToolMode::Sketch);
+        let scene_planes: Vec<(String, DatumPlaneData, bool)> = if need_planes {
+            tool_params
+                .cad_objects
+                .iter()
+                .filter_map(|(_, o, _, pl)| pl.map(|p| (o.name.clone(), p.clone(), o.selected)))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         {
             let mut pairs: Vec<(

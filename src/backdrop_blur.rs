@@ -16,6 +16,7 @@ use bevy::{
             RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
             ShaderType, StoreOp, Texture, TextureDescriptor, TextureDimension, TextureFormat,
             TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
+            TextureViewId,
             binding_types::{sampler, texture_2d, uniform_buffer},
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
@@ -107,6 +108,13 @@ struct BlurBuffers {
     ping_view: Option<TextureView>,
     pong_tex: Option<Texture>,
     pong_view: Option<TextureView>,
+    cached_uniform_key: Option<(u32, u32, u32, u32, bool)>,
+    off0: u32,
+    hv_offsets: [(u32, u32); 2],
+    bg_ping: Option<BindGroup>,
+    bg_pong: Option<BindGroup>,
+    bg_main_slots: [(Option<TextureViewId>, Option<BindGroup>); 2],
+    bg_main_next_slot: usize,
 }
 
 fn setup_blur_backdrop_image(
@@ -278,13 +286,17 @@ fn prepare_blur_buffers(
     buffers.ping_view = Some(ping_view);
     buffers.pong_tex = Some(pong_tex);
     buffers.pong_view = Some(pong_view);
+    buffers.cached_uniform_key = None;
+    buffers.bg_ping = None;
+    buffers.bg_pong = None;
+    buffers.bg_main_slots = [const { (None, None) }; 2];
 }
 
 fn backdrop_blur_pass(
     view: ViewQuery<(&ViewTarget, &ExtractedCamera)>,
     blur_target: Option<Res<BlurBackdropTarget>>,
     blur_pipeline: Option<Res<BlurPipeline>>,
-    buffers: Res<BlurBuffers>,
+    mut buffers: ResMut<BlurBuffers>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     pipeline_cache: Res<PipelineCache>,
     render_queue: Res<RenderQueue>,
@@ -299,9 +311,9 @@ fn backdrop_blur_pass(
         return;
     };
 
-    let (Some(ping_view), Some(pong_view)) = (&buffers.ping_view, &buffers.pong_view) else {
+    if buffers.ping_view.is_none() || buffers.pong_view.is_none() {
         return;
-    };
+    }
 
     let Some(final_gpu) = gpu_images.get(&blur_target.image) else {
         return;
@@ -315,59 +327,101 @@ fn backdrop_blur_pass(
         return;
     }
 
-    let inv_full = Vec2::new(1.0 / full_size.x as f32, 1.0 / full_size.y as f32);
-    let inv_blur = Vec2::new(1.0 / buffers.width as f32, 1.0 / buffers.height as f32);
-    let decode_srgb = if target.main_texture_format().is_srgb() {
-        0.0
+    let is_srgb = target.main_texture_format().is_srgb();
+    let uniform_key = (
+        full_size.x,
+        full_size.y,
+        buffers.width,
+        buffers.height,
+        is_srgb,
+    );
+    let layout = pipeline_cache.get_bind_group_layout(&blur_pipeline.layout);
+
+    if buffers.cached_uniform_key != Some(uniform_key)
+        || buffers.bg_ping.is_none()
+        || buffers.bg_pong.is_none()
+    {
+        let inv_full = Vec2::new(1.0 / full_size.x as f32, 1.0 / full_size.y as f32);
+        let inv_blur = Vec2::new(1.0 / buffers.width as f32, 1.0 / buffers.height as f32);
+        let decode_srgb = if is_srgb { 0.0 } else { 1.0 };
+
+        // 5 passes: downsample + 2 wider H/V separable 9-tap Gaussian pairs (~46px spread)
+        uniforms.buffer.clear();
+        let off0 = uniforms.buffer.push(&BlurParams {
+            step_and_mode: Vec4::new(inv_full.x, inv_full.y, 0.0, decode_srgb),
+        });
+        let radii = [1.5_f32, 3.6];
+        let mut hv_offsets = [(0_u32, 0_u32); 2];
+        for (i, &r) in radii.iter().enumerate() {
+            let oh = uniforms.buffer.push(&BlurParams {
+                step_and_mode: Vec4::new(inv_blur.x * r, 0.0, 1.0, 0.0),
+            });
+            let ov = uniforms.buffer.push(&BlurParams {
+                step_and_mode: Vec4::new(0.0, inv_blur.y * r, 1.0, 0.0),
+            });
+            hv_offsets[i] = (oh, ov);
+        }
+        uniforms
+            .buffer
+            .write_buffer(ctx.render_device(), &render_queue);
+
+        let Some(uniform_binding) = uniforms.buffer.binding() else {
+            return;
+        };
+
+        let ping_v = buffers.ping_view.as_ref().unwrap();
+        let pong_v = buffers.pong_view.as_ref().unwrap();
+        let bg_ping: BindGroup = ctx.render_device().create_bind_group(
+            Some("shredder_blur_bg_ping"),
+            &layout,
+            &BindGroupEntries::sequential((ping_v, &blur_pipeline.sampler, uniform_binding.clone())),
+        );
+        let bg_pong: BindGroup = ctx.render_device().create_bind_group(
+            Some("shredder_blur_bg_pong"),
+            &layout,
+            &BindGroupEntries::sequential((pong_v, &blur_pipeline.sampler, uniform_binding)),
+        );
+        buffers.off0 = off0;
+        buffers.hv_offsets = hv_offsets;
+        buffers.bg_ping = Some(bg_ping);
+        buffers.bg_pong = Some(bg_pong);
+        buffers.bg_main_slots = [const { (None, None) }; 2];
+        buffers.cached_uniform_key = Some(uniform_key);
+    }
+
+    let main_view = target.main_texture_view();
+    let main_view_id = main_view.id();
+    let main_slot = if buffers.bg_main_slots[0].0 == Some(main_view_id) {
+        0
+    } else if buffers.bg_main_slots[1].0 == Some(main_view_id) {
+        1
     } else {
-        1.0
+        let Some(uniform_binding) = uniforms.buffer.binding() else {
+            return;
+        };
+        let slot = buffers.bg_main_next_slot & 1;
+        buffers.bg_main_next_slot = slot ^ 1;
+        let bg = ctx.render_device().create_bind_group(
+            Some("shredder_blur_bg_main"),
+            &layout,
+            &BindGroupEntries::sequential((main_view, &blur_pipeline.sampler, uniform_binding)),
+        );
+        buffers.bg_main_slots[slot] = (Some(main_view_id), Some(bg));
+        slot
     };
 
-    // Build 7 passes: downsample + 3 progressive H/V separable 9-tap Gaussian pairs (~50px spread)
-    uniforms.buffer.clear();
-    let off0 = uniforms.buffer.push(&BlurParams {
-        step_and_mode: Vec4::new(inv_full.x, inv_full.y, 0.0, decode_srgb),
-    });
-    let radii = [1.2_f32, 2.4, 3.8];
-    let mut hv_offsets = [(0_u32, 0_u32); 3];
-    for (i, &r) in radii.iter().enumerate() {
-        let oh = uniforms.buffer.push(&BlurParams {
-            step_and_mode: Vec4::new(inv_blur.x * r, 0.0, 1.0, 0.0),
-        });
-        let ov = uniforms.buffer.push(&BlurParams {
-            step_and_mode: Vec4::new(0.0, inv_blur.y * r, 1.0, 0.0),
-        });
-        hv_offsets[i] = (oh, ov);
-    }
-    uniforms
-        .buffer
-        .write_buffer(ctx.render_device(), &render_queue);
-
-    let Some(uniform_binding) = uniforms.buffer.binding() else {
+    let (Some(ping_view), Some(pong_view), Some(bg_ping), Some(bg_pong), Some(bg_main)) = (
+        buffers.ping_view.as_ref(),
+        buffers.pong_view.as_ref(),
+        buffers.bg_ping.as_ref(),
+        buffers.bg_pong.as_ref(),
+        buffers.bg_main_slots[main_slot].1.as_ref(),
+    ) else {
         return;
     };
 
-    let layout = pipeline_cache.get_bind_group_layout(&blur_pipeline.layout);
-
-    let bg_main: BindGroup = ctx.render_device().create_bind_group(
-        Some("shredder_blur_bg_main"),
-        &layout,
-        &BindGroupEntries::sequential((
-            target.main_texture_view(),
-            &blur_pipeline.sampler,
-            uniform_binding.clone(),
-        )),
-    );
-    let bg_ping: BindGroup = ctx.render_device().create_bind_group(
-        Some("shredder_blur_bg_ping"),
-        &layout,
-        &BindGroupEntries::sequential((ping_view, &blur_pipeline.sampler, uniform_binding.clone())),
-    );
-    let bg_pong: BindGroup = ctx.render_device().create_bind_group(
-        Some("shredder_blur_bg_pong"),
-        &layout,
-        &BindGroupEntries::sequential((pong_view, &blur_pipeline.sampler, uniform_binding)),
-    );
+    let off0 = buffers.off0;
+    let hv_offsets = buffers.hv_offsets;
 
     let run_pass = |ctx: &mut RenderContext,
                     label: &'static str,
@@ -396,16 +450,16 @@ fn backdrop_blur_pass(
     };
 
     // Pass 0: downsample full-res 3D viewport -> ping
-    run_pass(&mut ctx, "shredder_blur_downsample", ping_view, &bg_main, off0);
+    run_pass(&mut ctx, "shredder_blur_downsample", ping_view, bg_main, off0);
 
-    // Passes 1..6: H/V Gaussian blur pairs, last pass writes directly to BlurBackdropTarget
+    // Passes 1..4: H/V Gaussian blur pairs, last pass writes directly to BlurBackdropTarget
     for (i, &(oh, ov)) in hv_offsets.iter().enumerate() {
-        run_pass(&mut ctx, "shredder_blur_h", pong_view, &bg_ping, oh);
+        run_pass(&mut ctx, "shredder_blur_h", pong_view, bg_ping, oh);
         let dst = if i + 1 == hv_offsets.len() {
             &final_gpu.texture_view
         } else {
             ping_view
         };
-        run_pass(&mut ctx, "shredder_blur_v", dst, &bg_pong, ov);
+        run_pass(&mut ctx, "shredder_blur_v", dst, bg_pong, ov);
     }
 }

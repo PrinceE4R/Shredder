@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bevy::{
     mesh::{Indices, PrimitiveTopology},
@@ -118,14 +118,12 @@ impl CurvePrimitiveKind {
     }
 
     /// Point-count availability rules:
-    /// - 1 pt : `None`
+    /// - 1 pt : `None`, `Polyline`
     /// - 2+pts: `None`, `Polyline`, `Rational Bezier`, `Control Pt NURBS`, `Fit Point Spline`
     pub fn is_valid_for_count(self, point_count: usize) -> bool {
         match self {
-            Self::None => point_count >= 1,
-            Self::Polyline | Self::BezierNurbs | Self::BSplineNurbs | Self::BezierHandles => {
-                point_count >= 2
-            }
+            Self::None | Self::Polyline => point_count >= 1,
+            Self::BezierNurbs | Self::BSplineNurbs | Self::BezierHandles => point_count >= 2,
             Self::Line | Self::Circle => point_count == 2,
             Self::ArcThreePoint | Self::CenterArc => point_count == 3,
             Self::FitPointSpline | Self::ArcTwoAndMidPoint | Self::Parabola | Self::Ellipse => {
@@ -303,6 +301,9 @@ pub struct CurveSegment {
     pub bezier_degree: usize,
     /// Degree for Control Point NURBS (`1..=12`, persisted across shape switches).
     pub nurbs_degree: usize,
+    /// When true, uses the maximum valid curve degree for current control point count (`pt_count - 1`).
+    #[serde(default)]
+    pub auto_degree: bool,
     /// Custom knot vector for NURBS (empty = auto clamped/periodic uniform; persisted across switches).
     pub nurbs_knots: Vec<f32>,
     /// Persistent per-point Fit Spline handle modes & offsets keyed by `point_idx`.
@@ -322,6 +323,7 @@ impl Default for CurveSegment {
             weights: Vec::new(),
             bezier_degree: 3,
             nurbs_degree: 3,
+            auto_degree: false,
             nurbs_knots: Vec::new(),
             handles: Vec::new(),
             expanded: false,
@@ -335,12 +337,20 @@ impl CurveSegment {
     }
 
     pub fn effective_bezier_degree(&self) -> usize {
-        self.bezier_degree.clamp(1, 12)
+        if self.auto_degree {
+            self.point_indices.len().saturating_sub(1).clamp(1, 12)
+        } else {
+            self.bezier_degree.clamp(1, 12)
+        }
     }
 
     pub fn effective_nurbs_degree(&self) -> usize {
         let max_p = self.point_indices.len().saturating_sub(1).max(1);
-        self.nurbs_degree.clamp(1, max_p)
+        if self.auto_degree {
+            max_p
+        } else {
+            self.nurbs_degree.clamp(1, max_p)
+        }
     }
 
     pub fn active_nurbs_knots(&self) -> Vec<f32> {
@@ -358,6 +368,49 @@ impl CurveSegment {
         } else {
             clamped_uniform_knots(n_ctrl, p)
         }
+    }
+
+    /// Populates custom `nurbs_knots` from the active vector if not already customized, and returns mutable slice.
+    pub fn ensure_custom_nurbs_knots(&mut self) -> &mut Vec<f32> {
+        let cur = self.active_nurbs_knots();
+        if self.nurbs_knots.len() != cur.len() || !is_monotonic_non_decreasing(&self.nurbs_knots) {
+            self.nurbs_knots = cur;
+        }
+        &mut self.nurbs_knots
+    }
+
+    /// Slides interior NURBS knot entries matching `old_u` to `new_u`, keeping the knot vector monotonic.
+    pub fn move_nurbs_knot_at_u(&mut self, old_u: f32, new_u: f32) -> Option<f32> {
+        let p = self.effective_nurbs_degree();
+        self.ensure_custom_nurbs_knots();
+        let len = self.nurbs_knots.len();
+        if len <= 2 * p + 2 {
+            return Option::None;
+        }
+        let u_min = self.nurbs_knots[p];
+        let u_max = self.nurbs_knots[len - p - 1];
+        if (old_u - u_min).abs() <= 1e-4 || (old_u - u_max).abs() <= 1e-4 {
+            return Option::None;
+        }
+        let first_idx = self.nurbs_knots[p + 1..len - p - 1]
+            .iter()
+            .position(|&k| (k - old_u).abs() <= 1e-4)
+            .map(|i| i + p + 1)?;
+        let mut last_idx = first_idx;
+        while last_idx + 1 < len - p - 1 && (self.nurbs_knots[last_idx + 1] - old_u).abs() <= 1e-4
+        {
+            last_idx += 1;
+        }
+        let lo_bound = (self.nurbs_knots[first_idx - 1] + 0.002).max(u_min + 0.002);
+        let hi_bound = (self.nurbs_knots[last_idx + 1] - 0.002).min(u_max - 0.002);
+        if lo_bound >= hi_bound {
+            return Option::None;
+        }
+        let clamped_u = new_u.clamp(lo_bound, hi_bound);
+        for slot in &mut self.nurbs_knots[first_idx..=last_idx] {
+            *slot = clamped_u;
+        }
+        Some(clamped_u)
     }
 
     pub fn handle_mode_for(&self, pt_idx: usize) -> BezierHandleMode {
@@ -485,19 +538,60 @@ impl SketchChain {
     }
 }
 
-/// Group-of-Groups: **Split** (splits a host curve or chain at pinned points into reusable sub-pieces).
+/// One cut mark on a split curve, supporting repeated multi-pass splitting.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitMark {
+    pub point_idx: usize,
+    /// Normalized parameter `t in (0.005, 0.995)` along the host curve.
+    pub t: f32,
+    /// True for off-edge / control points: draws thin dashed perpendicular guideline to edge and keeps point free.
+    pub is_perpendicular: bool,
+    /// True once user manually slides the split knot marker along the curve edge.
+    pub manual_t: bool,
+}
+
+/// Top-level **Split** (splits a host Point Group curve across one or more marks into reusable sub-pieces).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SketchSplit {
     pub id: u64,
     pub host: Option<EdgeTargetRef>,
+    pub marks: Vec<SplitMark>,
+    /// Legacy fallback for old `.shred` archives; synced from `marks`.
+    #[serde(default)]
     pub split_points: Vec<usize>,
     pub hidden_pieces: BTreeSet<usize>,
     pub expanded: bool,
 }
 
-/// Group-of-Groups: **Trim / Disappear Edge** (fakes cut non-destructively between two pinned points
-/// by turning the span dotted in Edit mode and hiding it when the sketch is exited).
+impl SketchSplit {
+    pub fn effective_marks(&self, point_pins: &BTreeMap<usize, EdgePin>, points: &[[f32; 3]], host_poly: &[Vec3]) -> Vec<SplitMark> {
+        if !self.marks.is_empty() {
+            return self.marks.clone();
+        }
+        self.split_points
+            .iter()
+            .filter_map(|&pi| {
+                let raw_t = if let Some(pin) = point_pins.get(&pi) {
+                    pin.t
+                } else if let Some(&arr) = points.get(pi) {
+                    closest_arc_t_on_polyline(host_poly, Vec3::from_array(arr)).0
+                } else {
+                    return Option::None;
+                };
+                Some(SplitMark {
+                    point_idx: pi,
+                    t: raw_t.clamp(0.005, 0.995),
+                    is_perpendicular: !point_pins.contains_key(&pi),
+                    manual_t: false,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Legacy compatibility struct (ignored by UI/creation; kept only so old `.shred` files deserialize cleanly).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SketchTrim {
@@ -505,21 +599,28 @@ pub struct SketchTrim {
     pub host: Option<EdgeTargetRef>,
     pub pt_a: usize,
     pub pt_b: usize,
-    /// False (default): hide middle `[t_min, t_max]`. True: hide outside spans and keep middle.
     pub keep_inside: bool,
     pub expanded: bool,
 }
 
-/// Group-of-Groups: **Blend** (`G^n` continuous bridge curve between two pinned points on two edges)
-/// with independent continuity order and signed arm length on each side (negative = inverse blend).
+/// **Blend Curve** (`G^n` continuous bridge curve holding pure curve references + `0..1` endpoint parameters).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SketchBlend {
     pub id: u64,
     pub edge_a: Option<EdgeTargetRef>,
-    pub pt_a: usize,
     pub edge_b: Option<EdgeTargetRef>,
-    pub pt_b: usize,
+    /// Normalized position `0.0..=1.0` (`0%..100%`) along `edge_a` (Endpoint 1 -> Endpoint 2).
+    #[serde(alias = "param_a")]
+    pub t_a: f32,
+    /// Normalized position `0.0..=1.0` (`0%..100%`) along `edge_b` (Endpoint 1 -> Endpoint 2).
+    #[serde(alias = "param_b")]
+    pub t_b: f32,
+    /// Legacy compatibility fields kept only for loading older `.shred` saves (`Option` ignored on new blends).
+    #[serde(default)]
+    pub pt_a: Option<usize>,
+    #[serde(default)]
+    pub pt_b: Option<usize>,
     /// Geometric continuity order on Side A (`G^0 .. G^6`).
     #[serde(alias = "continuity_n")]
     pub continuity_a: usize,
@@ -541,9 +642,11 @@ impl Default for SketchBlend {
         Self {
             id: 0,
             edge_a: Option::None,
-            pt_a: 0,
             edge_b: Option::None,
-            pt_b: 0,
+            t_a: 1.0,
+            t_b: 0.0,
+            pt_a: Option::None,
+            pt_b: Option::None,
             continuity_a: 2,
             continuity_b: 2,
             length_a: 0.45,
@@ -691,65 +794,126 @@ impl SketchData {
             .frame()
             .map(|(_, _, _, norm)| norm)
             .unwrap_or(fallback_normal);
+        let mut cache = HashMap::new();
+        self.evaluate_target_raw_polyline_cached(target, &pts, n, world_per_px, &mut cache, 0)
+    }
+
+    fn evaluate_target_raw_polyline_cached(
+        &self,
+        target: EdgeTargetRef,
+        pts: &[Vec3],
+        n: Vec3,
+        world_per_px: f32,
+        cache: &mut HashMap<EdgeTargetRef, Vec<Vec3>>,
+        depth: usize,
+    ) -> Vec<Vec3> {
+        if let Some(cached) = cache.get(&target) {
+            return cached.clone();
+        }
+        if depth > 16 {
+            return Vec::new();
+        }
+        let out = match target {
+            EdgeTargetRef::Segment(sid) => self
+                .segments
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| evaluate_curve_segment_adaptive(pts, s, n, world_per_px))
+                .unwrap_or_default(),
+            EdgeTargetRef::Chain(cid) => {
+                if let Some(ch) = self.chains.iter().find(|c| c.id == cid) {
+                    if ch.mode == ChainMode::Spline {
+                        if let Some(ordered_pts) = self.chain_ordered_points(ch.id, pts)
+                            && ordered_pts.len() >= 2
+                        {
+                            let weights = ordered_pts.iter().map(|&pi| self.point_weight(pi)).collect();
+                            let synthetic = CurveSegment {
+                                id: ch.id,
+                                kind: if ordered_pts.len() == 2 {
+                                    CurvePrimitiveKind::Line
+                                } else {
+                                    CurvePrimitiveKind::BezierHandles
+                                },
+                                point_indices: ordered_pts,
+                                closed: ch.closed,
+                                is_construction: ch.is_construction,
+                                weights,
+                                handles: ch.spline_handles.clone(),
+                                ..Default::default()
+                            };
+                            evaluate_curve_segment_adaptive(pts, &synthetic, n, world_per_px)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        self.evaluate_joined_chain_polyline_cached(
+                            ch,
+                            pts,
+                            n,
+                            world_per_px,
+                            cache,
+                            depth + 1,
+                        )
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            EdgeTargetRef::SplitPiece { split_id, piece_idx } => {
+                if let Some(sp) = self.splits.iter().find(|s| s.id == split_id)
+                    && let Some(host) = sp.host
+                {
+                    let host_poly = self.evaluate_target_raw_polyline_cached(
+                        host,
+                        pts,
+                        n,
+                        world_per_px,
+                        cache,
+                        depth + 1,
+                    );
+                    let spans = self.split_intervals_for(sp, &host_poly);
+                    spans
+                        .get(piece_idx)
+                        .map(|&(t0, t1)| slice_polyline_arc(&host_poly, t0, t1))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        cache.insert(target, out.clone());
+        out
+    }
+
+    fn target_uses_point(&self, target: EdgeTargetRef, pt_idx: usize) -> bool {
         match target {
             EdgeTargetRef::Segment(sid) => self
                 .segments
                 .iter()
                 .find(|s| s.id == sid)
-                .map(|s| evaluate_curve_segment_adaptive(&pts, s, n, world_per_px))
-                .unwrap_or_default(),
-            EdgeTargetRef::Chain(cid) => {
-                let Some(ch) = self.chains.iter().find(|c| c.id == cid) else {
-                    return Vec::new();
-                };
-                if ch.mode == ChainMode::Spline {
-                    if let Some(ordered_pts) = self.chain_ordered_points(ch.id, &pts)
-                        && ordered_pts.len() >= 2
-                    {
-                        let weights = ordered_pts.iter().map(|&pi| self.point_weight(pi)).collect();
-                        let synthetic = CurveSegment {
-                            id: ch.id,
-                            kind: if ordered_pts.len() == 2 {
-                                CurvePrimitiveKind::Line
-                            } else {
-                                CurvePrimitiveKind::BezierHandles
-                            },
-                            point_indices: ordered_pts,
-                            closed: ch.closed,
-                            is_construction: ch.is_construction,
-                            weights,
-                            handles: ch.spline_handles.clone(),
-                            ..Default::default()
-                        };
-                        return evaluate_curve_segment_adaptive(&pts, &synthetic, n, world_per_px);
-                    }
-                    Vec::new()
-                } else {
-                    self.evaluate_joined_chain_polyline(ch, n, world_per_px)
-                }
-            }
-            EdgeTargetRef::SplitPiece { split_id, piece_idx } => {
-                let Some(sp) = self.splits.iter().find(|s| s.id == split_id) else {
-                    return Vec::new();
-                };
-                let Some(host) = sp.host else {
-                    return Vec::new();
-                };
-                let host_poly = self.evaluate_target_raw_polyline(host, n, world_per_px);
-                let spans = self.split_intervals_for(sp);
-                spans
-                    .get(piece_idx)
-                    .map(|&(t0, t1)| slice_polyline_arc(&host_poly, t0, t1))
-                    .unwrap_or_default()
-            }
+                .is_some_and(|s| s.point_indices.contains(&pt_idx)),
+            EdgeTargetRef::Chain(cid) => self
+                .chains
+                .iter()
+                .find(|c| c.id == cid)
+                .is_some_and(|c| {
+                    c.effective_members()
+                        .iter()
+                        .any(|&m| self.target_uses_point(m, pt_idx))
+                }),
+            EdgeTargetRef::SplitPiece { split_id, .. } => self
+                .splits
+                .iter()
+                .find(|s| s.id == split_id)
+                .is_some_and(|s| s.host.is_some_and(|h| self.target_uses_point(h, pt_idx))),
         }
     }
 
-    fn split_intervals_for(&self, sp: &SketchSplit) -> Vec<(f32, f32)> {
+    pub fn split_intervals_for(&self, sp: &SketchSplit, host_poly: &[Vec3]) -> Vec<(f32, f32)> {
         let mut ts: Vec<f32> = sp
-            .split_points
-            .iter()
-            .filter_map(|pi| self.point_pins.get(pi).map(|pin| pin.t.clamp(0.002, 0.998)))
+            .effective_marks(&self.point_pins, &self.points, host_poly)
+            .into_iter()
+            .map(|m| m.t.clamp(0.002, 0.998))
             .collect();
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
@@ -763,18 +927,62 @@ impl SketchData {
         out
     }
 
-    fn evaluate_joined_chain_polyline(
+    fn remap_hidden_pieces(
+        old_ts: &[f32],
+        old_hidden: &BTreeSet<usize>,
+        new_ts: &[f32],
+    ) -> BTreeSet<usize> {
+        if old_hidden.is_empty() {
+            return BTreeSet::new();
+        }
+        let intervals_from_ts = |ts: &[f32]| -> Vec<(f32, f32)> {
+            let mut out = Vec::with_capacity(ts.len() + 1);
+            let mut prev = 0.0_f32;
+            for &t in ts {
+                out.push((prev, t));
+                prev = t;
+            }
+            out.push((prev, 1.0));
+            out
+        };
+        let old_ivs = intervals_from_ts(old_ts);
+        let new_ivs = intervals_from_ts(new_ts);
+        let mut next_hidden = BTreeSet::new();
+        for (new_idx, &(a, b)) in new_ivs.iter().enumerate() {
+            let mid = (a + b) * 0.5;
+            if let Some(old_idx) = old_ivs
+                .iter()
+                .position(|&(oa, ob)| mid >= oa - 1e-5 && mid <= ob + 1e-5)
+                && old_hidden.contains(&old_idx)
+            {
+                next_hidden.insert(new_idx);
+            }
+        }
+        next_hidden
+    }
+
+    fn evaluate_joined_chain_polyline_cached(
         &self,
         ch: &SketchChain,
+        pts: &[Vec3],
         fallback_normal: Vec3,
         world_per_px: f32,
+        cache: &mut HashMap<EdgeTargetRef, Vec<Vec3>>,
+        depth: usize,
     ) -> Vec<Vec3> {
         let mut combined = Vec::new();
         let members = ch.effective_members();
         let mut member_polys: Vec<Vec<Vec3>> = members
             .iter()
             .filter_map(|&m| {
-                let p = self.evaluate_target_raw_polyline(m, fallback_normal, world_per_px);
+                let p = self.evaluate_target_raw_polyline_cached(
+                    m,
+                    pts,
+                    fallback_normal,
+                    world_per_px,
+                    cache,
+                    depth + 1,
+                );
                 (p.len() >= 2).then_some(p)
             })
             .collect();
@@ -823,9 +1031,8 @@ impl SketchData {
         combined
     }
 
-    /// Recomputes world positions of all Edge-Pinned vertices from their host curves & `pin.t`.
+    /// Recomputes world positions of all Edge-Pinned vertices and non-manual perpendicular split marks.
     pub fn sync_pinned_points(&mut self, fallback_normal: Vec3) {
-        // Resolve segment-hosted pins first, then higher-order (Chain / SplitPiece) pins.
         let mut ordered_pins: Vec<(usize, EdgePin)> = self.point_pins.iter().map(|(&k, &v)| (k, v)).collect();
         ordered_pins.sort_by_key(|&(_, pin)| match pin.target {
             EdgeTargetRef::Segment(_) => 0,
@@ -842,6 +1049,121 @@ impl SketchData {
                 self.points[pt_idx] = self.support.project_point(wp).to_array();
             }
         }
+
+        // Sync split marks (pin t for contact splits, or perpendicular curve projection for off-edge / control pts)
+        let sp_count = self.splits.len();
+        for s_i in 0..sp_count {
+            let Some(host) = self.splits[s_i].host else {
+                continue;
+            };
+            let poly = self.evaluate_target_raw_polyline(host, fallback_normal, 0.008);
+            if poly.len() < 2 {
+                continue;
+            }
+            let cur_marks = self.splits[s_i].effective_marks(&self.point_pins, &self.points, &poly);
+            let old_ts: Vec<f32> = cur_marks.iter().map(|m| m.t).collect();
+            let old_hidden = self.splits[s_i].hidden_pieces.clone();
+
+            let mut updated_marks = cur_marks;
+            for m in &mut updated_marks {
+                if !m.is_perpendicular {
+                    if let Some(pin) = self.point_pins.get(&m.point_idx) {
+                        m.t = pin.t.clamp(0.005, 0.995);
+                    }
+                } else if !m.manual_t && let Some(&arr) = self.points.get(m.point_idx) {
+                    let (raw_t, _) = closest_arc_t_on_polyline(&poly, Vec3::from_array(arr));
+                    m.t = raw_t.clamp(0.005, 0.995);
+                }
+            }
+            updated_marks.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+            let new_ts: Vec<f32> = updated_marks.iter().map(|m| m.t).collect();
+            self.splits[s_i].hidden_pieces =
+                Self::remap_hidden_pieces(&old_ts, &old_hidden, &new_ts);
+            self.splits[s_i].split_points = updated_marks.iter().map(|m| m.point_idx).collect();
+            self.splits[s_i].marks = updated_marks;
+        }
+    }
+
+    /// Slides a Split knot mark along its host curve toward `world_cursor`.
+    pub fn slide_split_mark(
+        &mut self,
+        split_id: u64,
+        mark_pt_idx: usize,
+        world_cursor: Vec3,
+        fallback_normal: Vec3,
+    ) -> bool {
+        let Some(sp_pos) = self.splits.iter().position(|s| s.id == split_id) else {
+            return false;
+        };
+        let Some(host) = self.splits[sp_pos].host else {
+            return false;
+        };
+        let poly = self.evaluate_target_raw_polyline(host, fallback_normal, 0.006);
+        if poly.len() < 2 {
+            return false;
+        }
+        let cur_marks = self.splits[sp_pos].effective_marks(&self.point_pins, &self.points, &poly);
+        let old_ts: Vec<f32> = cur_marks.iter().map(|m| m.t).collect();
+        let old_hidden = self.splits[sp_pos].hidden_pieces.clone();
+
+        let (raw_t, snapped_pos) = closest_arc_t_on_polyline(&poly, world_cursor);
+        let tc = raw_t.clamp(0.005, 0.995);
+        let mut next_marks = cur_marks;
+        let Some(mark) = next_marks.iter_mut().find(|m| m.point_idx == mark_pt_idx) else {
+            return false;
+        };
+        mark.t = tc;
+        mark.manual_t = true;
+        if !mark.is_perpendicular {
+            if let Some(pin) = self.point_pins.get_mut(&mark_pt_idx) {
+                pin.t = tc;
+            }
+            if let Some(slot) = self.points.get_mut(mark_pt_idx) {
+                *slot = self.support.project_point(snapped_pos).to_array();
+            }
+        }
+        next_marks.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        let new_ts: Vec<f32> = next_marks.iter().map(|m| m.t).collect();
+        self.splits[sp_pos].hidden_pieces =
+            Self::remap_hidden_pieces(&old_ts, &old_hidden, &new_ts);
+        self.splits[sp_pos].split_points = next_marks.iter().map(|m| m.point_idx).collect();
+        self.splits[sp_pos].marks = next_marks;
+        true
+    }
+
+    /// Evaluates `(split_id, point_idx, is_perpendicular, pt_world, marker_on_edge_world)` for all Split marks.
+    pub fn evaluate_split_mark_positions(
+        &self,
+        fallback_normal: Vec3,
+        world_per_px: f32,
+    ) -> Vec<(u64, usize, bool, Vec3, Vec3)> {
+        if self.splits.is_empty() {
+            return Vec::new();
+        }
+        let mut host_cache: std::collections::HashMap<EdgeTargetRef, Vec<Vec3>> =
+            std::collections::HashMap::with_capacity(self.splits.len());
+        let mut out = Vec::new();
+        for sp in &self.splits {
+            let Some(host) = sp.host else {
+                continue;
+            };
+            let poly = host_cache
+                .entry(host)
+                .or_insert_with(|| self.evaluate_target_raw_polyline(host, fallback_normal, world_per_px));
+            if poly.len() < 2 {
+                continue;
+            }
+            for m in sp.effective_marks(&self.point_pins, &self.points, poly) {
+                let marker_world = sample_polyline_at_t(poly, m.t);
+                let pt_world = self
+                    .points
+                    .get(m.point_idx)
+                    .map(|p| Vec3::from_array(*p))
+                    .unwrap_or(marker_world);
+                out.push((sp.id, m.point_idx, m.is_perpendicular, pt_world, marker_world));
+            }
+        }
+        out
     }
 
     /// Slides an Edge-Pinned vertex strictly along its host curve toward `world_cursor`.
@@ -917,9 +1239,8 @@ impl SketchData {
             .map(|c| c.id)
     }
 
-    /// Inserts an open point `pt_idx` into Curve Group `seg_id` at `slot`.
-    /// For fixed-count groups (`Line Segment` max 2 pts), replaces/evicts overflow point cleanly
-    /// (e.g. `A, B, C` hovering `X` between `A` and `B` becomes `A, X, B`, evicting `C`).
+    /// Inserts an open OR shared point `pt_idx` into Curve Group `seg_id` at `slot`
+    /// without removing `pt_idx` from any other group (enabling `x2` shared instancing).
     pub fn insert_open_point_into_segment(
         &mut self,
         seg_id: u64,
@@ -959,6 +1280,60 @@ impl SketchData {
                     seg.weights.pop();
                 }
             }
+        }
+        true
+    }
+
+    /// Replaces `target_local` point inside `seg_id` with `replacement_pt_idx`,
+    /// ejecting the replaced point cleanly back to Open / its other groups.
+    pub fn replace_point_in_segment(
+        &mut self,
+        seg_id: u64,
+        target_local: usize,
+        replacement_pt_idx: usize,
+    ) -> bool {
+        if replacement_pt_idx >= self.points.len() {
+            return false;
+        }
+        let w = self.point_weight(replacement_pt_idx);
+        let Some(seg) = self.segments.iter_mut().find(|s| s.id == seg_id) else {
+            return false;
+        };
+        if target_local >= seg.point_indices.len() {
+            return false;
+        }
+        if seg.point_indices[target_local] == replacement_pt_idx
+            || seg.point_indices.contains(&replacement_pt_idx)
+        {
+            return false;
+        }
+        seg.point_indices[target_local] = replacement_pt_idx;
+        if seg.weights.len() == seg.point_indices.len() {
+            seg.weights[target_local] = w;
+        }
+        true
+    }
+
+    /// Removes `local_idx` from `seg_id` ONLY (preserving the point entity and any references
+    /// in other groups so dragging an `x2` point out of Group A never creates duplicate Open Points).
+    pub fn remove_point_from_segment(&mut self, seg_id: u64, local_idx: usize) -> bool {
+        let Some(seg_pos) = self.segments.iter().position(|s| s.id == seg_id) else {
+            return false;
+        };
+        if local_idx >= self.segments[seg_pos].point_indices.len() {
+            return false;
+        }
+        let removed_pt = self.segments[seg_pos].point_indices.remove(local_idx);
+        if local_idx < self.segments[seg_pos].weights.len() {
+            self.segments[seg_pos].weights.remove(local_idx);
+        }
+        self.segments[seg_pos].handles.retain(|h| h.point_idx != removed_pt);
+        if self.segments[seg_pos].point_indices.len() < 3 {
+            self.segments[seg_pos].closed = false;
+        }
+        if self.segments[seg_pos].point_indices.is_empty() {
+            self.segments.remove(seg_pos);
+            self.release_pins_for_target(EdgeTargetRef::Segment(seg_id));
         }
         true
     }
@@ -1142,86 +1517,153 @@ impl SketchData {
         Some(id)
     }
 
-    /// Creates a **Split** dividing `host` cleanly at one or more edge-pinned points.
+    /// Resolves any `SplitPiece` or `Segment` reference to its canonical curve target (`Segment(gid)`).
+    pub fn canonical_split_host(&self, host: EdgeTargetRef) -> EdgeTargetRef {
+        match host {
+            EdgeTargetRef::SplitPiece { split_id, .. } => self
+                .splits
+                .iter()
+                .find(|s| s.id == split_id)
+                .and_then(|s| s.host)
+                .unwrap_or(host),
+            other => other,
+        }
+    }
+
+    /// Multi-pass **Mark Split**: creates a new Split or appends more split marks to an existing
+    /// Split on `host`. Contact vertices snap & pin onto the curve; off-edge / control points
+    /// leave the vertex free and create a perpendicular dashed guideline + edge split marker.
     pub fn create_split(&mut self, host: EdgeTargetRef, split_pts: &[usize], fallback_normal: Vec3) -> Option<u64> {
-        let poly = self.evaluate_target_raw_polyline(host, fallback_normal, 0.008);
+        let canonical = self.canonical_split_host(host);
+        let poly = self.evaluate_target_raw_polyline(canonical, fallback_normal, 0.008);
         if poly.len() < 2 || split_pts.is_empty() {
             return Option::None;
         }
-        let mut clean = Vec::new();
+
+        let existing_idx = self.splits.iter().position(|s| s.host == Some(canonical));
+        let (old_ts, old_hidden, mut next_marks) = if let Some(idx) = existing_idx {
+            let sp = &self.splits[idx];
+            let marks = sp.effective_marks(&self.point_pins, &self.points, &poly);
+            let ts: Vec<f32> = marks.iter().map(|m| m.t).collect();
+            (ts, sp.hidden_pieces.clone(), marks)
+        } else {
+            (Vec::new(), BTreeSet::new(), Vec::new())
+        };
+
+        let mut any_added = false;
         for &pi in split_pts {
-            if pi < self.points.len() && !clean.contains(&pi) {
-                let pos = Vec3::from_array(self.points[pi]);
-                let (t, snap_p) = closest_arc_t_on_polyline(&poly, pos);
-                let tc = t.clamp(0.01, 0.99);
+            if pi >= self.points.len() {
+                continue;
+            }
+            let pos = Vec3::from_array(self.points[pi]);
+            let (raw_t, closest_pt) = closest_arc_t_on_polyline(&poly, pos);
+            let tc = raw_t.clamp(0.005, 0.995);
+            let is_ctrl = self.target_uses_point(canonical, pi);
+            let dist = pos.distance(closest_pt);
+            let is_perpendicular = is_ctrl || dist > 0.08;
+
+            if !is_perpendicular {
                 self.point_pins.insert(
                     pi,
                     EdgePin {
-                        target: host,
+                        target: canonical,
                         t: tc,
                     },
                 );
-                let actual = sample_polyline_at_t(&poly, tc);
-                self.points[pi] = self.support.project_point(actual.lerp(snap_p, 0.0)).to_array();
-                clean.push(pi);
+                self.points[pi] = self.support.project_point(closest_pt).to_array();
+            }
+
+            if let Some(existing) = next_marks.iter_mut().find(|m| m.point_idx == pi) {
+                existing.t = tc;
+                existing.is_perpendicular = is_perpendicular;
+                existing.manual_t = false;
+            } else {
+                next_marks.push(SplitMark {
+                    point_idx: pi,
+                    t: tc,
+                    is_perpendicular,
+                    manual_t: false,
+                });
+            }
+            any_added = true;
+        }
+        if !any_added || next_marks.is_empty() {
+            return Option::None;
+        }
+
+        next_marks.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        next_marks.dedup_by(|a, b| a.point_idx == b.point_idx || (a.t - b.t).abs() < 1e-4);
+        let new_ts: Vec<f32> = next_marks.iter().map(|m| m.t).collect();
+        let next_hidden = Self::remap_hidden_pieces(&old_ts, &old_hidden, &new_ts);
+        let sp_pts: Vec<usize> = next_marks.iter().map(|m| m.point_idx).collect();
+
+        if let Some(idx) = existing_idx {
+            let sp = &mut self.splits[idx];
+            sp.marks = next_marks;
+            sp.split_points = sp_pts;
+            sp.hidden_pieces = next_hidden;
+            sp.expanded = true;
+            Some(sp.id)
+        } else {
+            let id = self.alloc_id();
+            self.splits.push(SketchSplit {
+                id,
+                host: Some(canonical),
+                marks: next_marks,
+                split_points: sp_pts,
+                hidden_pieces: next_hidden,
+                expanded: true,
+            });
+            Some(id)
+        }
+    }
+
+    /// Removes split marks associated with any vertex in `pts`, restoring unsplit pieces cleanly.
+    pub fn remove_split_marks_for_points(&mut self, pts: &[usize], fallback_normal: Vec3) -> usize {
+        if pts.is_empty() {
+            return 0;
+        }
+        let target_set: BTreeSet<usize> = pts.iter().copied().collect();
+        let mut removed_count = 0usize;
+        let mut released_pts = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.splits.len() {
+            let host_opt = self.splits[idx].host;
+            let poly = host_opt
+                .map(|h| self.evaluate_target_raw_polyline(h, fallback_normal, 0.008))
+                .unwrap_or_default();
+            let cur_marks = self.splits[idx].effective_marks(&self.point_pins, &self.points, &poly);
+            let old_ts: Vec<f32> = cur_marks.iter().map(|m| m.t).collect();
+            let old_hidden = self.splits[idx].hidden_pieces.clone();
+
+            let mut kept_marks = Vec::with_capacity(cur_marks.len());
+            for m in cur_marks {
+                if target_set.contains(&m.point_idx) {
+                    removed_count += 1;
+                    released_pts.push(m.point_idx);
+                } else {
+                    kept_marks.push(m);
+                }
+            }
+            if kept_marks.is_empty() {
+                self.splits.remove(idx);
+            } else {
+                let new_ts: Vec<f32> = kept_marks.iter().map(|m| m.t).collect();
+                self.splits[idx].hidden_pieces =
+                    Self::remap_hidden_pieces(&old_ts, &old_hidden, &new_ts);
+                self.splits[idx].split_points = kept_marks.iter().map(|m| m.point_idx).collect();
+                self.splits[idx].marks = kept_marks;
+                idx += 1;
             }
         }
-        if clean.is_empty() {
-            return Option::None;
+        for pi in released_pts {
+            self.cleanup_unused_pin(pi);
         }
-        let id = self.alloc_id();
-        self.splits.push(SketchSplit {
-            id,
-            host: Some(host),
-            split_points: clean,
-            hidden_pieces: BTreeSet::new(),
-            expanded: true,
-        });
-        Some(id)
+        removed_count
     }
 
-    /// Creates a non-destructive **Trim / Disappear Edge** between `pt_a` and `pt_b` pinned to `host`.
-    pub fn create_trim(
-        &mut self,
-        host: EdgeTargetRef,
-        pt_a: usize,
-        pt_b: usize,
-        fallback_normal: Vec3,
-    ) -> Option<u64> {
-        if pt_a == pt_b || pt_a >= self.points.len() || pt_b >= self.points.len() {
-            return Option::None;
-        }
-        let poly = self.evaluate_target_raw_polyline(host, fallback_normal, 0.008);
-        if poly.len() < 2 {
-            return Option::None;
-        }
-        for pi in [pt_a, pt_b] {
-            let pos = Vec3::from_array(self.points[pi]);
-            let (t, _) = closest_arc_t_on_polyline(&poly, pos);
-            let tc = t.clamp(0.0, 1.0);
-            self.point_pins.insert(
-                pi,
-                EdgePin {
-                    target: host,
-                    t: tc,
-                },
-            );
-            let snapped = sample_polyline_at_t(&poly, tc);
-            self.points[pi] = self.support.project_point(snapped).to_array();
-        }
-        let id = self.alloc_id();
-        self.trims.push(SketchTrim {
-            id,
-            host: Some(host),
-            pt_a,
-            pt_b,
-            keep_inside: false,
-            expanded: true,
-        });
-        Some(id)
-    }
-
-    /// Creates a **Blend (`G^n`)** transition curve between `pt_a` (pinned on `edge_a`) and `pt_b` (pinned on `edge_b`).
+    /// Creates a **Unified Blend (`G^n`)** storing PURE curve references (`edge_a, edge_b, t_a, t_b`) ONLY —
+    /// no synthetic points or vertex pins are added or left behind on deletion!
     pub fn create_blend(
         &mut self,
         edge_a: EdgeTargetRef,
@@ -1231,7 +1673,7 @@ impl SketchData {
         continuity_n: usize,
         fallback_normal: Vec3,
     ) -> Option<u64> {
-        if pt_a == pt_b || pt_a >= self.points.len() || pt_b >= self.points.len() {
+        if pt_a >= self.points.len() || pt_b >= self.points.len() {
             return Option::None;
         }
         let poly_a = self.evaluate_target_raw_polyline(edge_a, fallback_normal, 0.008);
@@ -1239,31 +1681,55 @@ impl SketchData {
         if poly_a.len() < 2 || poly_b.len() < 2 {
             return Option::None;
         }
-        for (edge, pi, poly) in [(edge_a, pt_a, &poly_a), (edge_b, pt_b, &poly_b)] {
-            let pos = Vec3::from_array(self.points[pi]);
-            let (t, _) = closest_arc_t_on_polyline(poly, pos);
-            let tc = t.clamp(0.0, 1.0);
-            self.point_pins.insert(
-                pi,
-                EdgePin {
-                    target: edge,
-                    t: tc,
-                },
-            );
-            let snapped = sample_polyline_at_t(poly, tc);
-            self.points[pi] = self.support.project_point(snapped).to_array();
-        }
         let pa = Vec3::from_array(self.points[pt_a]);
         let pb = Vec3::from_array(self.points[pt_b]);
+        let mut ta = closest_arc_t_on_polyline(&poly_a, pa).0.clamp(0.0, 1.0);
+        let mut tb = closest_arc_t_on_polyline(&poly_b, pb).0.clamp(0.0, 1.0);
+        if ta < 0.04 {
+            ta = 0.0;
+        } else if ta > 0.96 {
+            ta = 1.0;
+        }
+        if tb < 0.04 {
+            tb = 0.0;
+        } else if tb > 0.96 {
+            tb = 1.0;
+        }
+        self.create_blend_with_params(edge_a, ta, edge_b, tb, continuity_n, fallback_normal)
+    }
+
+    pub fn create_blend_with_params(
+        &mut self,
+        edge_a: EdgeTargetRef,
+        t_a: f32,
+        edge_b: EdgeTargetRef,
+        t_b: f32,
+        continuity_n: usize,
+        fallback_normal: Vec3,
+    ) -> Option<u64> {
+        if edge_a == edge_b {
+            return Option::None;
+        }
+        let poly_a = self.evaluate_target_raw_polyline(edge_a, fallback_normal, 0.008);
+        let poly_b = self.evaluate_target_raw_polyline(edge_b, fallback_normal, 0.008);
+        if poly_a.len() < 2 || poly_b.len() < 2 {
+            return Option::None;
+        }
+        let ta = t_a.clamp(0.0, 1.0);
+        let tb = t_b.clamp(0.0, 1.0);
+        let pa = sample_polyline_at_t(&poly_a, ta);
+        let pb = sample_polyline_at_t(&poly_b, tb);
         let chord = pa.distance(pb).max(0.2);
         let default_dist = (chord * 0.35).clamp(0.08, 12.0);
         let id = self.alloc_id();
         self.blends.push(SketchBlend {
             id,
             edge_a: Some(edge_a),
-            pt_a,
             edge_b: Some(edge_b),
-            pt_b,
+            t_a: ta,
+            t_b: tb,
+            pt_a: Option::None,
+            pt_b: Option::None,
             continuity_a: continuity_n,
             continuity_b: continuity_n,
             length_a: default_dist,
@@ -1276,8 +1742,7 @@ impl SketchData {
         Some(id)
     }
 
-    /// Creates a **Blend** directly from two selected curves by placing pinned vertices
-    /// at the closest pair of endpoints `(t = 0.0 or 1.0)` on each curve.
+    /// Creates a **Unified Blend** directly from two selected curves by picking the closest endpoints (`0.0` or `1.0`).
     pub fn create_blend_between_edges(
         &mut self,
         edge_a: EdgeTargetRef,
@@ -1295,50 +1760,16 @@ impl SketchData {
         }
         let cands_a = [(0.0_f32, poly_a[0]), (1.0_f32, *poly_a.last().unwrap())];
         let cands_b = [(0.0_f32, poly_b[0]), (1.0_f32, *poly_b.last().unwrap())];
-        let mut best = (f32::INFINITY, 1.0_f32, poly_a[0], 0.0_f32, poly_b[0]);
+        let mut best = (f32::INFINITY, 1.0_f32, 0.0_f32);
         for &(ta, pa) in &cands_a {
             for &(tb, pb) in &cands_b {
                 let d = pa.distance(pb);
                 if d < best.0 {
-                    best = (d, ta, pa, tb, pb);
+                    best = (d, ta, tb);
                 }
             }
         }
-        let pt_a = self.add_point(best.2);
-        let pt_b = self.add_point(best.4);
-        self.point_pins.insert(
-            pt_a,
-            EdgePin {
-                target: edge_a,
-                t: best.1,
-            },
-        );
-        self.point_pins.insert(
-            pt_b,
-            EdgePin {
-                target: edge_b,
-                t: best.3,
-            },
-        );
-        let chord = best.0.max(0.2);
-        let default_dist = (chord * 0.35).clamp(0.08, 12.0);
-        let id = self.alloc_id();
-        self.blends.push(SketchBlend {
-            id,
-            edge_a: Some(edge_a),
-            pt_a,
-            edge_b: Some(edge_b),
-            pt_b,
-            continuity_a: continuity_n,
-            continuity_b: continuity_n,
-            length_a: default_dist,
-            length_b: default_dist,
-            flip_a: false,
-            flip_b: false,
-            is_construction: false,
-            expanded: true,
-        });
-        Some(id)
+        self.create_blend_with_params(edge_a, best.1, edge_b, best.2, continuity_n, fallback_normal)
     }
 
     /// Finds a common host curve (`EdgeTargetRef`) when 1+ selected points lie close to an edge (or already pinned).
@@ -1467,7 +1898,12 @@ impl SketchData {
         let mut removed_pts = Vec::new();
         self.splits.retain(|s| {
             if s.id == split_id {
-                removed_pts.extend(s.split_points.iter().copied());
+                for m in &s.marks {
+                    removed_pts.push(m.point_idx);
+                }
+                for &pi in &s.split_points {
+                    removed_pts.push(pi);
+                }
                 false
             } else {
                 true
@@ -1497,36 +1933,41 @@ impl SketchData {
         self.trims.len() != before
     }
 
+    /// Deletes ONLY the Blend object without touching points or source Point Groups.
     pub fn ungroup_blend(&mut self, blend_id: u64) -> bool {
-        let mut pts = Vec::new();
         let before = self.blends.len();
-        self.blends.retain(|b| {
-            if b.id == blend_id {
-                pts.push(b.pt_a);
-                pts.push(b.pt_b);
-                false
-            } else {
-                true
-            }
-        });
-        for pi in pts {
-            self.cleanup_unused_pin(pi);
-        }
+        self.blends.retain(|b| b.id != blend_id);
         self.blends.len() != before
     }
 
     fn release_pins_for_target(&mut self, target: EdgeTargetRef) {
         self.point_pins.retain(|_, pin| pin.target != target);
+        let removed_split_ids: BTreeSet<u64> = self
+            .splits
+            .iter()
+            .filter(|s| s.host == Some(target))
+            .map(|s| s.id)
+            .collect();
         self.splits.retain(|s| s.host != Some(target));
         self.trims.retain(|t| t.host != Some(target));
+        let is_dead_edge = |edge: Option<EdgeTargetRef>| -> bool {
+            match edge {
+                Some(t) if t == target => true,
+                Some(EdgeTargetRef::SplitPiece { split_id, .. }) => {
+                    removed_split_ids.contains(&split_id)
+                }
+                _ => false,
+            }
+        };
         self.blends
-            .retain(|b| b.edge_a != Some(target) && b.edge_b != Some(target));
+            .retain(|b| !is_dead_edge(b.edge_a) && !is_dead_edge(b.edge_b));
     }
 
     fn cleanup_unused_pin(&mut self, pt_idx: usize) {
-        let still_used = self.splits.iter().any(|s| s.split_points.contains(&pt_idx))
-            || self.trims.iter().any(|t| t.pt_a == pt_idx || t.pt_b == pt_idx)
-            || self.blends.iter().any(|b| b.pt_a == pt_idx || b.pt_b == pt_idx);
+        let still_used = self.splits.iter().any(|s| {
+            s.marks.iter().any(|m| !m.is_perpendicular && m.point_idx == pt_idx)
+                || (s.marks.is_empty() && s.split_points.contains(&pt_idx))
+        }) || self.trims.iter().any(|t| t.pt_a == pt_idx || t.pt_b == pt_idx);
         if !still_used {
             self.point_pins.remove(&pt_idx);
         }
@@ -1985,15 +2426,11 @@ impl SketchData {
 
             if !next_idx.is_empty() {
                 let norm_k = seg.kind.normalized_for_group(next_idx.len());
-                if next_idx.len() == 1 {
-                    seg.kind = CurvePrimitiveKind::None;
+                if next_idx.len() == 1 && !matches!(seg.kind, CurvePrimitiveKind::Polyline | CurvePrimitiveKind::None) {
+                    seg.kind = CurvePrimitiveKind::Polyline;
                     seg.closed = false;
                 } else if !norm_k.is_valid_for_count(next_idx.len()) {
-                    seg.kind = if next_idx.len() == 2 {
-                        CurvePrimitiveKind::Line
-                    } else {
-                        CurvePrimitiveKind::BSplineNurbs
-                    };
+                    seg.kind = CurvePrimitiveKind::Polyline;
                     if next_idx.len() < 3 {
                         seg.closed = false;
                     }
@@ -2008,12 +2445,20 @@ impl SketchData {
         self.segments = new_segs;
 
         self.splits.retain_mut(|sp| {
+            sp.marks.retain_mut(|m| {
+                if let Some(Some(ni)) = remap.get(m.point_idx).copied() {
+                    m.point_idx = ni;
+                    true
+                } else {
+                    false
+                }
+            });
             sp.split_points = sp
                 .split_points
                 .iter()
                 .filter_map(|&old| remap.get(old).copied().flatten())
                 .collect();
-            !sp.split_points.is_empty()
+            !sp.marks.is_empty() || !sp.split_points.is_empty()
         });
         self.trims.retain_mut(|tr| {
             let (Some(Some(na)), Some(Some(nb))) =
@@ -2025,15 +2470,17 @@ impl SketchData {
             tr.pt_b = nb;
             true
         });
-        self.blends.retain_mut(|bl| {
-            let (Some(Some(na)), Some(Some(nb))) =
-                (remap.get(bl.pt_a).copied(), remap.get(bl.pt_b).copied())
-            else {
-                return false;
+        let valid_segs: BTreeSet<u64> = self.segments.iter().map(|s| s.id).collect();
+        let valid_splits: BTreeSet<u64> = self.splits.iter().map(|s| s.id).collect();
+        self.blends.retain(|bl| {
+            let ok = |edge: Option<EdgeTargetRef>| match edge {
+                Some(EdgeTargetRef::Segment(id)) => valid_segs.contains(&id),
+                Some(EdgeTargetRef::SplitPiece { split_id, .. }) => {
+                    valid_splits.contains(&split_id)
+                }
+                _ => false,
             };
-            bl.pt_a = na;
-            bl.pt_b = nb;
-            true
+            ok(bl.edge_a) && ok(bl.edge_b)
         });
 
         for ch in &mut self.chains {
@@ -2098,6 +2545,8 @@ impl SketchData {
             self.splits.iter().filter_map(|s| s.host).collect();
 
         let mut base_entries: Vec<(Option<EdgeTargetRef>, EvaluatedCurveEntry)> = Vec::new();
+        let mut raw_cache: HashMap<EdgeTargetRef, Vec<Vec3>> = HashMap::new();
+        let need_raw_cache = !self.blends.is_empty() || !self.splits.is_empty() || !self.chains.is_empty();
 
         // 1. Standalone Curve Groups not consumed inside Chains or Splits
         for seg in &self.segments {
@@ -2113,6 +2562,9 @@ impl SketchData {
             }
             let poly = evaluate_curve_segment_adaptive(&pts, seg, plane_normal, world_per_px);
             if poly.len() >= 2 {
+                if need_raw_cache {
+                    raw_cache.insert(tgt, poly.clone());
+                }
                 base_entries.push((
                     Some(tgt),
                     EvaluatedCurveEntry {
@@ -2131,11 +2583,18 @@ impl SketchData {
             let Some(host) = sp.host else {
                 continue;
             };
-            let host_poly = self.evaluate_target_raw_polyline(host, plane_normal, world_per_px);
+            let host_poly = self.evaluate_target_raw_polyline_cached(
+                host,
+                &pts,
+                plane_normal,
+                world_per_px,
+                &mut raw_cache,
+                0,
+            );
             if host_poly.len() < 2 {
                 continue;
             }
-            let spans = self.split_intervals_for(sp);
+            let spans = self.split_intervals_for(sp, &host_poly);
             for (piece_idx, (t0, t1)) in spans.into_iter().enumerate() {
                 let piece_ref = EdgeTargetRef::SplitPiece {
                     split_id: sp.id,
@@ -2150,6 +2609,9 @@ impl SketchData {
                 }
                 let poly = slice_polyline_arc(&host_poly, t0, t1);
                 if poly.len() >= 2 {
+                    if !self.blends.is_empty() {
+                        raw_cache.insert(piece_ref, poly.clone());
+                    }
                     base_entries.push((
                         Some(piece_ref),
                         EvaluatedCurveEntry {
@@ -2202,6 +2664,9 @@ impl SketchData {
                         world_per_px,
                     );
                     if poly.len() >= 2 {
+                        if !self.blends.is_empty() {
+                            raw_cache.insert(tgt, poly.clone());
+                        }
                         base_entries.push((
                             Some(tgt),
                             EvaluatedCurveEntry {
@@ -2215,8 +2680,18 @@ impl SketchData {
                     }
                 }
             } else {
-                let joined = self.evaluate_joined_chain_polyline(ch, plane_normal, world_per_px);
+                let joined = self.evaluate_joined_chain_polyline_cached(
+                    ch,
+                    &pts,
+                    plane_normal,
+                    world_per_px,
+                    &mut raw_cache,
+                    0,
+                );
                 if joined.len() >= 2 {
+                    if !self.blends.is_empty() {
+                        raw_cache.insert(tgt, joined.clone());
+                    }
                     base_entries.push((
                         Some(tgt),
                         EvaluatedCurveEntry {
@@ -2233,7 +2708,7 @@ impl SketchData {
             }
         }
 
-        // 4. Blends (G^n continuous bridge curves)
+        // 4. Blends (G^n continuous bridge curves holding pure curve references + t_a/t_b)
         for bl in &self.blends {
             if !include_construction && bl.is_construction {
                 continue;
@@ -2241,18 +2716,30 @@ impl SketchData {
             let (Some(ea), Some(eb)) = (bl.edge_a, bl.edge_b) else {
                 continue;
             };
-            let poly_a = self.evaluate_target_raw_polyline(ea, plane_normal, world_per_px);
-            let poly_b = self.evaluate_target_raw_polyline(eb, plane_normal, world_per_px);
+            let poly_a = self.evaluate_target_raw_polyline_cached(
+                ea,
+                &pts,
+                plane_normal,
+                world_per_px,
+                &mut raw_cache,
+                0,
+            );
+            let poly_b = self.evaluate_target_raw_polyline_cached(
+                eb,
+                &pts,
+                plane_normal,
+                world_per_px,
+                &mut raw_cache,
+                0,
+            );
             if poly_a.len() < 2 || poly_b.len() < 2 {
                 continue;
             }
-            let ta = self.point_pins.get(&bl.pt_a).map(|p| p.t).unwrap_or(1.0);
-            let tb = self.point_pins.get(&bl.pt_b).map(|p| p.t).unwrap_or(0.0);
             let blend_poly = evaluate_gn_blend(
                 &poly_a,
-                ta,
+                bl.t_a.clamp(0.0, 1.0),
                 &poly_b,
-                tb,
+                bl.t_b.clamp(0.0, 1.0),
                 bl.continuity_a,
                 bl.continuity_b,
                 bl.length_a,
@@ -2269,7 +2756,7 @@ impl SketchData {
                         target: HandleTarget::Blend(bl.id),
                         kind: CurvePrimitiveKind::BezierNurbs,
                         is_construction: bl.is_construction,
-                        point_indices: vec![bl.pt_a, bl.pt_b],
+                        point_indices: Vec::new(),
                         polyline: blend_poly,
                     },
                 ));
@@ -2724,14 +3211,14 @@ pub fn evaluate_curve_segment_adaptive(
         CurvePrimitiveKind::BezierNurbs => evaluate_rational_bezier_degree(
             &ctrl,
             &seg.weights,
-            seg.bezier_degree,
+            seg.effective_bezier_degree(),
             seg.closed,
             world_per_px,
         ),
         CurvePrimitiveKind::BSplineNurbs => evaluate_nurbs_bspline_custom(
             &ctrl,
             &seg.weights,
-            seg.nurbs_degree,
+            seg.effective_nurbs_degree(),
             &seg.nurbs_knots,
             seg.closed,
             world_per_px,
@@ -2774,8 +3261,10 @@ fn adaptive_steps_for_length(
     min_steps: usize,
     max_steps: usize,
 ) -> usize {
+    let hi = max_steps.max(1);
+    let lo = min_steps.min(hi);
     let target_chord = (world_per_px * 2.2).max(1e-4);
-    ((world_len / target_chord).ceil() as usize).clamp(min_steps, max_steps)
+    ((world_len / target_chord).ceil() as usize).clamp(lo, hi)
 }
 
 fn polyline_length(pts: &[Vec3]) -> f32 {
@@ -3167,6 +3656,7 @@ fn evaluate_bezier_handles(
 /// Evaluates Control Point Rational Bezier with configurable Degree `n`:
 /// - Elevates degree in homogeneous 4D space when `target_deg > span.len() - 1`
 /// - Evaluates piecewise degree-`n` rational spans cleanly when `ctrl.len() > target_deg + 1`
+/// - When `closed == true`, closes the curve cleanly as a continuous periodic rational loop.
 fn evaluate_rational_bezier_degree(
     ctrl: &[Vec3],
     weights: &[f32],
@@ -3174,7 +3664,18 @@ fn evaluate_rational_bezier_degree(
     closed: bool,
     world_per_px: f32,
 ) -> Vec<Vec3> {
-    let mut hom: Vec<Vec4> = ctrl
+    if closed && ctrl.len() >= 3 {
+        let deg = target_deg.clamp(1, 12);
+        if deg == 1 {
+            let mut loop_pts = ctrl.to_vec();
+            loop_pts.push(ctrl[0]);
+            return loop_pts;
+        }
+        let close_deg = deg.min(ctrl.len().saturating_sub(1).max(2));
+        return evaluate_nurbs_bspline_custom(ctrl, weights, close_deg, &[], true, world_per_px);
+    }
+
+    let hom: Vec<Vec4> = ctrl
         .iter()
         .enumerate()
         .map(|(i, &p)| {
@@ -3182,10 +3683,6 @@ fn evaluate_rational_bezier_degree(
             Vec4::new(p.x * w, p.y * w, p.z * w, w)
         })
         .collect();
-    if closed && ctrl.len() >= 3 {
-        let first = hom[0];
-        hom.push(first);
-    }
     if hom.len() < 2 {
         return ctrl.to_vec();
     }
@@ -3248,17 +3745,24 @@ fn evaluate_rational_bezier_degree(
     out
 }
 
-/// Evaluates Control Point NURBS with configurable Degree `n`, Custom/Auto Knot vector, and Weights.
-fn evaluate_nurbs_bspline_custom(
+struct PreparedNurbsBasis {
+    hom: Vec<Vec4>,
+    degree: usize,
+    knots: Vec<f32>,
+    u_min: f32,
+    u_max: f32,
+    append_wrap_end: bool,
+}
+
+fn prepare_nurbs_basis_data(
     ctrl: &[Vec3],
     weights: &[f32],
     target_deg: usize,
     custom_knots: &[f32],
     closed: bool,
-    world_per_px: f32,
-) -> Vec<Vec3> {
+) -> Option<PreparedNurbsBasis> {
     if ctrl.len() < 2 {
-        return ctrl.to_vec();
+        return Option::None;
     }
     let mut hom: Vec<Vec4> = ctrl
         .iter()
@@ -3296,7 +3800,6 @@ fn evaluate_nurbs_bspline_custom(
             let max_u = *k.last().unwrap_or(&1.0);
             (k, min_u, max_u, false)
         } else {
-            // Periodic uniform B-spline loop wraps `degree` vertices cleanly with zero corner seam!
             for i in 0..degree {
                 hom.push(hom[i]);
             }
@@ -3315,58 +3818,162 @@ fn evaluate_nurbs_bspline_custom(
         (k.clone(), k[degree], k[hom.len()], false)
     };
 
-    let n_ctrl = hom.len();
+    Some(PreparedNurbsBasis {
+        hom,
+        degree,
+        knots,
+        u_min,
+        u_max,
+        append_wrap_end,
+    })
+}
+
+fn find_nurbs_knot_span(n: usize, p: usize, u: f32, knots: &[f32]) -> usize {
+    if u >= knots[n + 1] {
+        return n;
+    }
+    if u <= knots[p] {
+        let mut s = p;
+        while s < n && knots[s + 1] <= u {
+            s += 1;
+        }
+        return s;
+    }
+    let mut low = p;
+    let mut high = n + 1;
+    let mut mid = (low + high) / 2;
+    for _ in 0..64 {
+        if u >= knots[mid] && u < knots[mid + 1] {
+            return mid;
+        }
+        if u < knots[mid] {
+            high = mid;
+        } else {
+            low = mid;
+        }
+        let next_mid = (low + high) / 2;
+        if next_mid == mid {
+            break;
+        }
+        mid = next_mid;
+    }
+    mid.clamp(p, n)
+}
+
+fn eval_prepared_nurbs_at_u(b: &PreparedNurbsBasis, u: f32) -> Vec3 {
+    let n_ctrl = b.hom.len();
+    if n_ctrl == 0 {
+        return Vec3::ZERO;
+    }
+    if !b.append_wrap_end && (u - b.u_max).abs() <= 1e-5 {
+        let last = b.hom[n_ctrl - 1];
+        let w = last.w.abs().max(1e-6);
+        return Vec3::new(last.x / w, last.y / w, last.z / w);
+    }
+    let span_w = (b.u_max - b.u_min).max(1.0);
+    let u_eval = if (u - b.u_max).abs() <= 1e-5 {
+        b.u_max - 1e-5 * span_w
+    } else {
+        u.clamp(b.u_min, b.u_max)
+    };
+
+    let p = b.degree.min(30);
+    let span = find_nurbs_knot_span(n_ctrl - 1, p, u_eval, &b.knots);
+    let mut basis = [0.0_f32; 32];
+    let mut left = [0.0_f32; 32];
+    let mut right = [0.0_f32; 32];
+    basis[0] = 1.0;
+
+    for j in 1..=p {
+        left[j] = u_eval - b.knots[span + 1 - j];
+        right[j] = b.knots[span + j] - u_eval;
+        let mut saved = 0.0_f32;
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r];
+            let temp = if denom.abs() > 1e-7 {
+                basis[r] / denom
+            } else {
+                0.0
+            };
+            basis[r] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        basis[j] = saved;
+    }
+
+    let mut accum = Vec4::ZERO;
+    for r in 0..=p {
+        let idx = span + r - p;
+        if let Some(&cp) = b.hom.get(idx) {
+            accum += cp * basis[r];
+        }
+    }
+    let w = accum.w.abs().max(1e-6);
+    Vec3::new(accum.x / w, accum.y / w, accum.z / w)
+}
+
+/// Evaluates fixed 3D knot points **`(u_k, multiplicity, C(u_k))`** sitting directly ON a `Control Pt NURBS` curve.
+pub fn evaluate_nurbs_knot_points(all_points: &[Vec3], seg: &CurveSegment) -> Vec<(f32, usize, Vec3)> {
+    if seg.effective_kind() != CurvePrimitiveKind::BSplineNurbs {
+        return Vec::new();
+    }
+    let ctrl: Vec<Vec3> = seg
+        .point_indices
+        .iter()
+        .filter_map(|&i| all_points.get(i).copied())
+        .collect();
+    let Some(b) = prepare_nurbs_basis_data(
+        &ctrl,
+        &seg.weights,
+        seg.effective_nurbs_degree(),
+        &seg.nurbs_knots,
+        seg.closed,
+    ) else {
+        return Vec::new();
+    };
+    let mut grouped: Vec<(f32, usize)> = Vec::new();
+    for &u in &b.knots[b.degree..=b.hom.len()] {
+        if u + 1e-5 < b.u_min || u - 1e-5 > b.u_max {
+            continue;
+        }
+        if let Some(last) = grouped.last_mut()
+            && (u - last.0).abs() <= 1e-4
+        {
+            last.1 += 1;
+        } else {
+            grouped.push((u, 1));
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(u, mult)| (u, mult, eval_prepared_nurbs_at_u(&b, u)))
+        .collect()
+}
+
+/// Evaluates Control Point NURBS with configurable Degree `n`, Custom/Auto Knot vector, and Weights.
+fn evaluate_nurbs_bspline_custom(
+    ctrl: &[Vec3],
+    weights: &[f32],
+    target_deg: usize,
+    custom_knots: &[f32],
+    closed: bool,
+    world_per_px: f32,
+) -> Vec<Vec3> {
+    let Some(b) = prepare_nurbs_basis_data(ctrl, weights, target_deg, custom_knots, closed) else {
+        return ctrl.to_vec();
+    };
     let approx_len = polyline_length(ctrl);
-    let steps = adaptive_steps_for_length(approx_len, world_per_px, (n_ctrl * 16).max(32), 256);
+    let steps = adaptive_steps_for_length(approx_len, world_per_px, (b.hom.len() * 16).max(32), 256);
     let mut out = Vec::with_capacity(steps + 2);
     for s in 0..=steps {
         let t = s as f32 / steps as f32;
-        let u = u_min + (u_max - u_min) * t;
-        if s == steps && !append_wrap_end {
-            let last = hom[n_ctrl - 1];
-            out.push(Vec3::new(last.x / last.w, last.y / last.w, last.z / last.w));
-            continue;
-        }
-        let u_eval = if s == steps {
-            u_max - 1e-5 * (u_max - u_min).max(1.0)
-        } else {
-            u
-        };
-        let mut accum = Vec4::ZERO;
-        for (i, &cp) in hom.iter().enumerate() {
-            let basis = cox_de_boor(i, degree, u_eval, &knots);
-            accum += cp * basis;
-        }
-        let w = accum.w.abs().max(1e-6);
-        out.push(Vec3::new(accum.x / w, accum.y / w, accum.z / w));
+        let u = b.u_min + (b.u_max - b.u_min) * t;
+        out.push(eval_prepared_nurbs_at_u(&b, u));
     }
-    if append_wrap_end && out.len() >= 2 {
+    if b.append_wrap_end && out.len() >= 2 {
         out.push(out[0]);
     }
     out
-}
-
-fn cox_de_boor(i: usize, p: usize, u: f32, knots: &[f32]) -> f32 {
-    if p == 0 {
-        return if u >= knots[i] && u < knots[i + 1] {
-            1.0
-        } else {
-            0.0
-        };
-    }
-    let d1 = knots[i + p] - knots[i];
-    let c1 = if d1.abs() > 1e-6 {
-        ((u - knots[i]) / d1) * cox_de_boor(i, p - 1, u, knots)
-    } else {
-        0.0
-    };
-    let d2 = knots[i + p + 1] - knots[i + 1];
-    let c2 = if d2.abs() > 1e-6 {
-        ((knots[i + p + 1] - u) / d2) * cox_de_boor(i + 1, p - 1, u, knots)
-    } else {
-        0.0
-    };
-    c1 + c2
 }
 
 fn evaluate_center_arc(ctrl: &[Vec3], normal_hint: Vec3, world_per_px: f32) -> Vec<Vec3> {
@@ -3666,57 +4273,171 @@ mod tests {
     }
 
     #[test]
-    fn trim_split_blend_pin_points_to_edges_and_produce_clean_geometry() {
+    fn auto_degree_and_nurbs_knot_points_stay_exact_on_curve() {
         let mut s = SketchData::default();
         s.support = SketchPlaneSupport::XY;
-        // Edge 1: straight line (0,0)->(4,0)
+        let p0 = s.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = s.add_point(Vec3::new(1.0, 2.0, 0.0));
+        let p2 = s.add_point(Vec3::new(2.5, 2.0, 0.0));
+        let p3 = s.add_point(Vec3::new(4.0, 0.0, 0.0));
+        let p4 = s.add_point(Vec3::new(5.5, 1.5, 0.0));
+        let g = s
+            .group_points(&[p0, p1, p2, p3, p4], Some(CurvePrimitiveKind::BSplineNurbs))
+            .unwrap();
+        s.segments[0].nurbs_degree = 2;
+        s.segments[0].auto_degree = true;
+        assert_eq!(s.segments[0].effective_nurbs_degree(), 4);
+
+        s.segments[0].auto_degree = false;
+        let pts_w = s.vec3_points();
+        let knot_pts = evaluate_nurbs_knot_points(&pts_w, &s.segments[0]);
+        // Degree 2 on 5 pts -> uniform knots [0,0,0, 1/3, 2/3, 1,1,1] => 4 unique domain knots (0, 1/3, 2/3, 1)
+        assert_eq!(knot_pts.len(), 4);
+        let curve = s.evaluated_segments_with_options(Vec3::Z, 0.005, false);
+        assert_eq!(curve.len(), 1);
+        for (_, _, kp) in &knot_pts {
+            let d = closest_point_distance_to_polyline(&curve[0].polyline, *kp);
+            assert!(d < 0.02, "knot point {kp:?} should lie cleanly on NURBS curve (d={d})");
+        }
+        let _ = g;
+    }
+
+    #[test]
+    fn closed_rational_bezier_and_knot_drag_work_cleanly() {
+        let mut s = SketchData::default();
+        s.support = SketchPlaneSupport::XY;
+        let p0 = s.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = s.add_point(Vec3::new(2.0, 0.0, 0.0));
+        let p2 = s.add_point(Vec3::new(2.0, 2.0, 0.0));
+        let p3 = s.add_point(Vec3::new(0.0, 2.0, 0.0));
+        let gid = s
+            .group_points(&[p0, p1, p2, p3], Some(CurvePrimitiveKind::BezierNurbs))
+            .unwrap();
+        assert!(s.toggle_segment_closed(gid));
+        let closed_curve = s.evaluated_segments_with_options(Vec3::Z, 0.01, false);
+        assert_eq!(closed_curve.len(), 1);
+        let poly = &closed_curve[0].polyline;
+        assert!(poly.len() > 20);
+        assert!(
+            poly.first().unwrap().distance(*poly.last().unwrap()) < 1e-4,
+            "Closed rational bezier start & end must meet identically"
+        );
+
+        // Switch to NURBS and drag interior knot smoothly without breaking monotonicity
+        assert!(s.change_segment_kind(gid, CurvePrimitiveKind::BSplineNurbs));
+        let _ = s.toggle_segment_closed(gid);
+        s.segments[0].nurbs_degree = 2;
+        let pts_w = s.vec3_points();
+        let k0 = evaluate_nurbs_knot_points(&pts_w, &s.segments[0]);
+        let old_u = k0[1].0;
+        let moved_u = s.segments[0].move_nurbs_knot_at_u(old_u, 0.25).unwrap();
+        assert!((moved_u - 0.25).abs() < 1e-4);
+        let k1 = evaluate_nurbs_knot_points(&pts_w, &s.segments[0]);
+        assert!(k1[1].2.distance(k0[1].2) > 0.05);
+    }
+
+    #[test]
+    fn multipass_split_perpendicular_guideline_and_pure_blend_work_cleanly() {
+        let mut s = SketchData::default();
+        s.support = SketchPlaneSupport::XY;
+        // Edge 1: straight line (0,0)->(4,0) and control point off-edge (2,2)
         let a0 = s.add_point(Vec3::new(0.0, 0.0, 0.0));
         let a1 = s.add_point(Vec3::new(4.0, 0.0, 0.0));
-        let g_a = s.group_points(&[a0, a1], Some(CurvePrimitiveKind::Line)).unwrap();
+        let g_a = s.group_points(&[a0, a1], Some(CurvePrimitiveKind::Polyline)).unwrap();
 
-        // Trim between x=1 and x=3 -> turns [1,3] into dotted construction in edit, hidden on exit!
-        let ta = s.add_point(Vec3::new(1.0, 2.0, 0.0));
-        let tb = s.add_point(Vec3::new(3.0, -5.0, 0.0));
-        let trim_id = s.create_trim(EdgeTargetRef::Segment(g_a), ta, tb, Vec3::Z).unwrap();
-        // Both points snapped cleanly onto Edge 1 (y == 0)
-        assert!((s.points[ta][1]).abs() < 1e-5);
-        assert!((s.points[tb][1]).abs() < 1e-5);
-        // Sliding moves strictly along Edge 1 even with far off-axis cursor!
-        assert!(s.slide_pinned_point(ta, Vec3::new(1.5, 99.0, 0.0), Vec3::Z));
-        assert!((s.points[ta][0] - 1.5).abs() < 1e-3);
-        assert!((s.points[ta][1]).abs() < 1e-5);
+        // Multi-pass Split #1: contact vertex at (1,0), then pass #2 off-edge vertex at (3, 1.5)!
+        let c1 = s.add_point(Vec3::new(1.0, 0.0, 0.0));
+        let off_pt = s.add_point(Vec3::new(3.0, 1.5, 0.0));
+        let sp_id = s.create_split(EdgeTargetRef::Segment(g_a), &[c1], Vec3::Z).unwrap();
+        let sp_id2 = s
+            .create_split(EdgeTargetRef::SplitPiece { split_id: sp_id, piece_idx: 1 }, &[off_pt], Vec3::Z)
+            .unwrap();
+        assert_eq!(sp_id, sp_id2);
+        assert_eq!(s.splits.len(), 1);
+        assert_eq!(s.splits[0].marks.len(), 2);
+        // Contact vertex pinned & on curve; off-edge vertex stays free at y=1.5 with perpendicular mark!
+        assert!((s.points[off_pt][1] - 1.5).abs() < 1e-5);
+        assert!(s.splits[0].marks.iter().any(|m| m.point_idx == off_pt && m.is_perpendicular));
 
-        let edit_view = s.evaluated_segments_with_options(Vec3::Z, 0.01, true);
-        assert_eq!(edit_view.len(), 3); // solid [0..1.5], dotted [1.5..3], solid [3..4]
-        assert!(edit_view.iter().any(|e| e.is_construction));
+        // Remove Mark from c1 leaves off_pt mark intact (2 pieces instead of 3)
+        assert_eq!(s.remove_split_marks_for_points(&[c1], Vec3::Z), 1);
+        assert_eq!(s.splits[0].marks.len(), 1);
 
-        let exit_view = s.evaluated_segments_with_options(Vec3::Z, 0.01, false);
-        assert_eq!(exit_view.len(), 2); // dotted fake-cut span hidden on exit!
-        assert!(s.ungroup_trim(trim_id));
-
-        // Split Edge 1 at ta -> 2 pieces, then Chain piece 0 + Edge 2 with auto G2 blend!
+        // Unified Blend holds pure references only; deleting Blend leaves ZERO orphan points!
         let b0 = s.add_point(Vec3::new(5.0, 2.0, 0.0));
         let b1 = s.add_point(Vec3::new(8.0, 2.0, 0.0));
-        let g_b = s.group_points(&[b0, b1], Some(CurvePrimitiveKind::Line)).unwrap();
-        let sp_id = s.create_split(EdgeTargetRef::Segment(g_a), &[ta], Vec3::Z).unwrap();
-
-        let blend_p = s.add_point(Vec3::new(5.0, 2.0, 0.0));
+        let g_b = s.group_points(&[b0, b1], Some(CurvePrimitiveKind::Polyline)).unwrap();
+        let pts_before_blend = s.points.len();
         let bl_id = s
-            .create_blend(
-                EdgeTargetRef::SplitPiece {
-                    split_id: sp_id,
-                    piece_idx: 0,
-                },
-                ta,
+            .create_blend_between_edges(
+                EdgeTargetRef::SplitPiece { split_id: sp_id, piece_idx: 0 },
                 EdgeTargetRef::Segment(g_b),
-                blend_p,
-                3,
+                2,
                 Vec3::Z,
             )
             .unwrap();
+        assert_eq!(s.points.len(), pts_before_blend);
         let out = s.evaluated_segments_with_options(Vec3::Z, 0.01, false);
         assert!(out.iter().any(|e| e.target == HandleTarget::Blend(bl_id)));
         assert!(s.ungroup_blend(bl_id));
+        assert_eq!(s.points.len(), pts_before_blend);
         assert!(s.ungroup_split(sp_id));
+    }
+
+    #[test]
+    fn group_drag_drop_x2_insert_replace_and_remove_preserve_points() {
+        let mut s = SketchData::default();
+        let a0 = s.add_point(Vec3::ZERO);
+        let a1 = s.add_point(Vec3::X);
+        let b0 = s.add_point(Vec3::Y);
+        let b1 = s.add_point(Vec3::new(1.0, 1.0, 0.0));
+        let ga = s.group_points(&[a0, a1], Some(CurvePrimitiveKind::Polyline)).unwrap();
+        let gb = s.group_points(&[b0, b1], Some(CurvePrimitiveKind::Polyline)).unwrap();
+
+        // Drag a0 from Group A between b0 and b1 in Group B -> keeps in A, inserts in B with x2 badge!
+        assert!(s.insert_open_point_into_segment(gb, a0, Some(1)));
+        assert_eq!(s.point_reference_count(a0), 2);
+        assert_eq!(s.segments[0].point_indices, vec![a0, a1]);
+        assert_eq!(s.segments[1].point_indices, vec![b0, a0, b1]);
+
+        // Drag a1 ONTO b0 in Group B -> replaces/ejects b0 to Open Point and shares a1 (x2)!
+        assert!(s.replace_point_in_segment(gb, 0, a1));
+        assert_eq!(s.point_reference_count(a1), 2);
+        assert_eq!(s.open_point_indices(), vec![b0]);
+        assert_eq!(s.segments[1].point_indices, vec![a1, a0, b1]);
+
+        // Drag shared x2 point a0 OUT of Group A -> removes from A ONLY (no duplicate Open Point since still in B)!
+        assert!(s.remove_point_from_segment(ga, 0));
+        assert_eq!(s.point_reference_count(a0), 1);
+        assert_eq!(s.open_point_indices(), vec![b0]);
+        assert_eq!(s.segments[0].point_indices, vec![a1]);
+        assert_eq!(s.segments[1].point_indices, vec![a1, a0, b1]);
+    }
+
+    #[test]
+    fn high_degree_nurbs_evaluates_fast_and_smoothly() {
+        let mut s = SketchData::default();
+        s.support = SketchPlaneSupport::XY;
+        let pts: Vec<usize> = (0..18)
+            .map(|i| {
+                let t = i as f32 * 0.45;
+                s.add_point(Vec3::new(t, (t * 0.8).sin() * 2.0, 0.0))
+            })
+            .collect();
+        let _gid = s.group_points(&pts, Some(CurvePrimitiveKind::BSplineNurbs)).unwrap();
+        s.segments[0].auto_degree = false;
+        s.segments[0].nurbs_degree = 12;
+
+        let start = std::time::Instant::now();
+        let entries = s.evaluated_segments_with_options(Vec3::Z, 0.005, true);
+        let elapsed = start.elapsed();
+
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].polyline.len() >= 16);
+        assert!(
+            elapsed.as_millis() < 50,
+            "O(p^2) NURBS evaluation took {:?}, expected well under 50ms",
+            elapsed
+        );
     }
 }

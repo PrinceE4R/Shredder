@@ -1,10 +1,12 @@
 struct GridUniform {
-    // xy = vignette focus on XY floor plane, z = vignette fade radius, w = camera view scale
+    // xy = vignette focus on active grid plane (XY / XZ / YZ), z = vignette fade radius, w = camera view scale
     grid_params: vec4<f32>,
     // x = 1.0 in light mode / 0.0 in dark mode, y = minor alpha, z = major alpha, w = axis alpha
     color_params: vec4<f32>,
     // xyz = grid line sRGB tint
     grid_rgb: vec4<f32>,
+    // x = plane mode (0 = XY ground, 1 = XZ Front/Back, 2 = YZ Left/Right)
+    plane_params: vec4<f32>,
 };
 
 @group(3) @binding(0) var<uniform> grid: GridUniform;
@@ -20,7 +22,13 @@ fn grid_line_factor(p: vec2<f32>, fw: vec2<f32>, step_size: f32) -> f32 {
 
 @fragment
 fn fragment(@location(0) world_position: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = world_position.xy;
+    let plane_mode = u32(grid.plane_params.x + 0.5);
+    var p = world_position.xy;
+    if plane_mode == 1u {
+        p = world_position.xz;
+    } else if plane_mode == 2u {
+        p = world_position.yz;
+    }
     let focus = grid.grid_params.xy;
     let fade_radius = max(grid.grid_params.z, 0.0002);
     let view_scale = max(grid.grid_params.w, 1e-5);
@@ -58,23 +66,40 @@ fn fragment(@location(0) world_position: vec4<f32>) -> @location(0) vec4<f32> {
     var color = grid.grid_rgb.xyz;
     var alpha = max(a0, max(a1, a2)) * fade;
 
-    // Hairline X (red) and Y (green) world axes on the XY floor plane (Z-up)
-    let x_axis = 1.0 - clamp(abs(p.y) / (fw.y * 1.15), 0.0, 1.0);
-    let y_axis = 1.0 - clamp(abs(p.x) / (fw.x * 1.15), 0.0, 1.0);
+    // Hairline world axes oriented cleanly to the active grid plane:
+    // mode 0 (XY): u=X(red), v=Y(green)
+    // mode 1 (XZ): u=X(red), v=Z(blue)
+    // mode 2 (YZ): u=Y(green), v=Z(blue)
+    let u_axis = 1.0 - clamp(abs(p.y) / (fw.y * 1.15), 0.0, 1.0);
+    let v_axis = 1.0 - clamp(abs(p.x) / (fw.x * 1.15), 0.0, 1.0);
     let axis_fade = 1.0 - smoothstep(fade_radius * 0.42, fade_radius * 1.15, dist);
     let axis_base_a = grid.color_params.w;
 
-    if x_axis > 0.01 {
-        let a = x_axis * axis_base_a * axis_fade;
+    let col_x = mix(vec3<f32>(0.80, 0.16, 0.18), vec3<f32>(0.76, 0.18, 0.20), light_mode);
+    let col_y = mix(vec3<f32>(0.12, 0.68, 0.34), vec3<f32>(0.12, 0.50, 0.27), light_mode);
+    let col_z = mix(vec3<f32>(0.14, 0.48, 0.90), vec3<f32>(0.14, 0.44, 0.80), light_mode);
+
+    var u_col = col_x;
+    var v_col = col_y;
+    if plane_mode == 1u {
+        u_col = col_x;
+        v_col = col_z;
+    } else if plane_mode == 2u {
+        u_col = col_y;
+        v_col = col_z;
+    }
+
+    if u_axis > 0.01 {
+        let a = u_axis * axis_base_a * axis_fade;
         if a > alpha {
-            color = mix(vec3<f32>(0.80, 0.16, 0.18), vec3<f32>(0.76, 0.18, 0.20), light_mode);
+            color = u_col;
             alpha = a;
         }
     }
-    if y_axis > 0.01 {
-        let a = y_axis * axis_base_a * axis_fade;
+    if v_axis > 0.01 {
+        let a = v_axis * axis_base_a * axis_fade;
         if a > alpha {
-            color = mix(vec3<f32>(0.12, 0.68, 0.34), vec3<f32>(0.12, 0.50, 0.27), light_mode);
+            color = v_col;
             alpha = a;
         }
     }
