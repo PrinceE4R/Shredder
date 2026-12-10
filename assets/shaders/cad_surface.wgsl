@@ -4,6 +4,7 @@ struct CadMatUniform {
     cam_right_sel: vec4<f32>,
     cam_up_pad: vec4<f32>,
     env_params: vec4<f32>,
+    time_params: vec4<f32>,
 };
 
 @group(3) @binding(0) var<uniform> mat: CadMatUniform;
@@ -270,25 +271,50 @@ fn fragment(in: FragIn, @builtin(front_facing) is_front: bool) -> @location(0) v
             srgb = mix(metallic_base, proc_env, 0.52 + 0.34 * clearcoat_fresnel) + vec3<f32>(ls.y * 0.78);
         }
     } else {
-        // Hologram (kind == 14): translucent electric cyan / violet Fresnel hologram with crisp scanline modulation
-        let ls = studio_lighting(n, v, 72.0, 0.55);
-        let holo_fres = pow(1.0 - ndotv, 1.65);
-        let scan_coord = in.world_position.z * 28.0 + dot(in.world_position.xyz, mat.cam_up_pad.xyz) * 18.0;
-        let scan_primary = 0.80 + 0.20 * smoothstep(-0.25, 0.25, sin(scan_coord));
-        let scan_band = 0.88 + 0.12 * sin(scan_coord * 0.21 + nv.y * 4.5);
-        let cyan_core = vec3<f32>(0.08, 0.74, 0.98);
-        let ice_rim = vec3<f32>(0.42, 0.96, 1.0);
-        let violet_shift = vec3<f32>(0.58, 0.32, 1.0);
-        let irid_mix = clamp(0.5 + 0.5 * sin(ndotv * 4.2 + nv.x * 2.4 - nv.y * 1.8), 0.0, 1.0);
-        let rim_col = mix(ice_rim, violet_shift, irid_mix * 0.65);
-        var holo_col = mix(cyan_core * (0.45 + 0.45 * ls.x), rim_col * 1.15, clamp(0.18 + 0.82 * holo_fres, 0.0, 1.0));
-        holo_col = holo_col * scan_primary * scan_band + vec3<f32>(0.70, 0.98, 1.0) * (ls.y * 0.85);
+        // Hologram (kind == 14): slowly animating volumetric scan beam, 3D projection lattice, & chromatic Fresnel rim
+        let t = mat.time_params.x;
+        let ls = studio_lighting(n, v, 84.0, 0.62);
+        let holo_fres = pow(1.0 - ndotv, 1.85);
+
+        let sweep_phase = fract(in.world_position.z * 0.42 - t * 0.24);
+        let scan_beam = smoothstep(0.0, 0.10, sweep_phase) * (1.0 - smoothstep(0.10, 0.42, sweep_phase));
+        let ripple = 0.5 + 0.5 * sin(in.world_position.z * 5.2 + dot(in.world_position.xy, vec2<f32>(2.4, -1.9)) - t * 1.35);
+        let fine_scan = 0.78 + 0.22 * smoothstep(-0.22, 0.22, sin(in.world_position.z * 44.0 - t * 3.1));
+
+        let cell = abs(fract(in.world_position.xyz * 4.0) - vec3<f32>(0.5));
+        let grid_line = smoothstep(0.43, 0.495, max(max(cell.x, cell.y), cell.z));
+
+        let irid = rainbow_spectral(ndotv * 0.42 + t * 0.06 + nv.x * 0.16 - nv.y * 0.14);
+        let rim_base = mix(
+            vec3<f32>(0.22, 0.96, 1.0),
+            vec3<f32>(0.76, 0.30, 1.0),
+            clamp(0.25 + 0.55 * sin(t * 0.7 + nv.y * 3.2), 0.0, 1.0),
+        );
+        let rim_col = mix(rim_base, irid, 0.26);
+        let core_col = select(vec3<f32>(0.18, 0.24, 0.86), vec3<f32>(0.04, 0.58, 0.92), is_front);
+        let shimmer = 0.94 + 0.06 * sin(t * 6.4 + sin(t * 2.3) * 1.8);
+
+        var holo = mix(
+            core_col * (0.45 + 0.45 * ls.x),
+            rim_col * 1.15,
+            clamp(0.18 + 0.85 * holo_fres, 0.0, 1.0),
+        );
+        holo = holo * fine_scan * mix(0.86, 1.12, ripple) * shimmer;
+        holo += grid_line * rim_col * (0.14 + 0.44 * holo_fres + 0.36 * scan_beam);
+        holo += scan_beam * mix(vec3<f32>(0.42, 0.96, 1.0), irid, 0.32) * (0.28 + 0.45 * holo_fres);
+        holo += vec3<f32>(0.78, 0.98, 1.0) * (ls.y * 0.85);
+
         if has_env {
-            let hdri_spec = sample_hdri_srgb(refl_dir, 1.6);
-            holo_col += hdri_spec * vec3<f32>(0.32, 0.86, 1.0) * (0.14 + 0.28 * holo_fres) * env_strength;
+            let hdri_spec = sample_hdri_srgb(refl_dir, 1.5);
+            holo += hdri_spec * vec3<f32>(0.36, 0.88, 1.0) * (0.12 + 0.26 * holo_fres) * env_strength;
         }
-        srgb = clamp(holo_col, vec3<f32>(0.0), vec3<f32>(1.0));
-        alpha = clamp(0.16 + 0.62 * holo_fres + ls.y * 0.32 + (scan_primary - 0.80) * 0.30, 0.16, 0.88);
+        srgb = clamp(holo, vec3<f32>(0.0), vec3<f32>(1.0));
+        let face_base_a = select(0.10, 0.16, is_front);
+        alpha = clamp(
+            face_base_a + 0.60 * holo_fres + scan_beam * 0.24 + grid_line * 0.16 + ls.y * 0.28,
+            0.12,
+            0.92,
+        );
     }
 
     return vec4<f32>(srgb_to_linear_rgb(srgb), alpha);

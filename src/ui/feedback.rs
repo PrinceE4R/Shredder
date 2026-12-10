@@ -147,9 +147,10 @@ impl ShredderToastQueue {
         }
         ctx.request_repaint();
 
+        let top_h = (ctx.viewport_rect().height() * 0.064).clamp(46.0, 58.0);
         Area::new("shredder_toasts".into())
             .order(Order::Foreground)
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-22.0, -22.0))
+            .anchor(Align2::CENTER_TOP, vec2(0.0, top_h + 12.0))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 for toast in &self.items {

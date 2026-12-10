@@ -16,7 +16,8 @@ use crate::cad_plane::DatumPlaneData;
 use crate::cad_sketch::SketchData;
 use crate::cad_tools::{ActiveToolState, PendingProjectLoad};
 use crate::cad_tools_ui::{
-    render_bottom_tool_bar, render_right_tool_card, render_viewport_tool_overlays,
+    render_bottom_tool_bar, render_inline_constraint_editor, render_right_tool_card,
+    render_viewport_tool_overlays,
 };
 use crate::hdri::{GlobalHdriState, HdriAction, HdriActionQueue, HdriPreviewTextures, HdriToastQueue};
 use crate::project_file::{
@@ -35,7 +36,9 @@ use crate::view_cube::{
     HdriToolbarContext, WORKSPACE_MODE_OBSERVE, WORKSPACE_MODE_SKETCH, normalize_workspace_mode,
     render_viewport_toolbar,
 };
-use crate::viewport::{ViewPreset, ViewportCameraState, ViewportDisplayState, ViewportInputGate};
+use crate::viewport::{
+    MainViewportCamera, ViewPreset, ViewportCameraState, ViewportDisplayState, ViewportInputGate,
+};
 
 const LOGO_SVG: &str = include_str!("../assets/logos/ShredderLogo.svg");
 const LOGO_TEXT_SVG: &str = include_str!("../assets/logos/ShredderLogoText.svg");
@@ -230,6 +233,7 @@ pub struct AppUiMiscParams<'w> {
 pub struct CadToolsUiParams<'w, 's> {
     tool: Option<ResMut<'w, ActiveToolState>>,
     load_queue: Option<ResMut<'w, PendingProjectLoad>>,
+    main_cam: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<MainViewportCamera>>,
     cad_objects: Query<
         'w,
         's,
@@ -542,19 +546,34 @@ pub fn viewport_ui_system(
             pos2(vp.right() - margin - side_w, dock_top),
             pos2(vp.right() - margin, dock_bottom),
         );
-        right_edge = right_rect.left();
-        ui_rects.push(right_rect);
-        draw_frosted_bar(ctx, "shredder_right_bar", right_rect, card_rounding, blur_tex);
-
-        let need_planes = tool_params
+        let in_edit_ws = tool_params
             .tool
             .as_ref()
-            .is_some_and(|t| t.mode == crate::cad_tools::BottomToolMode::Sketch);
+            .is_some_and(|t| t.in_edit_workspace());
+        if in_edit_ws {
+            right_edge = right_rect.left();
+            ui_rects.push(right_rect);
+            draw_frosted_bar(ctx, "shredder_right_bar", right_rect, card_rounding, blur_tex);
+        }
+
+        let need_planes = in_edit_ws
+            && tool_params
+                .tool
+                .as_ref()
+                .is_some_and(|t| t.mode == crate::cad_tools::BottomToolMode::Sketch);
         let scene_planes: Vec<(String, DatumPlaneData, bool)> = if need_planes {
             tool_params
                 .cad_objects
                 .iter()
-                .filter_map(|(_, o, _, pl)| pl.map(|p| (o.name.clone(), p.clone(), o.selected)))
+                .filter_map(|(_, o, _, pl)| {
+                    pl.map(|p| {
+                        let mut d = p.clone();
+                        if d.uid == 0 {
+                            d.uid = o.created_order.max(1);
+                        }
+                        (o.name.clone(), d, o.selected)
+                    })
+                })
                 .collect()
         } else {
             Vec::new()
@@ -581,17 +600,23 @@ pub fn viewport_ui_system(
             );
         }
 
-        if let Some(ref mut tool) = tool_params.tool {
+        if in_edit_ws
+            && let Some(ref mut tool) = tool_params.tool
+        {
             render_right_tool_card(ctx, right_rect, tool, &scene_planes);
         }
     }
 
-    // Bottom capsule bar centered safely in the open span between Left and Right bars
+    // Bottom capsule bar appears ONLY while actively editing / drawing a Sketch
+    let show_bottom_bar = tool_params
+        .tool
+        .as_ref()
+        .is_some_and(|t| t.in_edit_workspace() && t.sketch_draft.is_some());
     let open_span = (right_edge - left_edge - margin * 2.0).max(120.0);
-    let bottom_w = open_span.min((vp_w * 0.44).clamp(180.0, 560.0));
+    let bottom_w = open_span.min((vp_w * 0.44).clamp(240.0, 560.0));
     let bottom_h = (vp_h * 0.068).clamp(40.0, 56.0);
     let mut bottom_top_y = None;
-    if vp_h - top_h > bottom_h + margin * 3.0 {
+    if show_bottom_bar && vp_h - top_h > bottom_h + margin * 3.0 {
         let center_x = (left_edge + right_edge) * 0.5;
         let bottom_rect = Rect::from_min_max(
             pos2(center_x - bottom_w * 0.5, vp.bottom() - margin - bottom_h),
@@ -611,8 +636,16 @@ pub fn viewport_ui_system(
         }
     }
 
-    if let Some(ref tool) = tool_params.tool {
-        render_viewport_tool_overlays(ctx, tool, bottom_top_y);
+    if let Some(ref mut tool) = tool_params.tool {
+        let cam_proj = tool_params
+            .main_cam
+            .single()
+            .ok()
+            .map(|(c, g)| (c, g, cam_copy.orthographic, cam_copy.distance));
+        render_viewport_tool_overlays(ctx, tool, bottom_top_y, cam_proj);
+        if let Some(inline_rect) = render_inline_constraint_editor(ctx, tool, cam_proj) {
+            ui_rects.push(inline_rect);
+        }
     }
 
     if let Some(menu_rect) = render_object_context_menu(
@@ -1062,6 +1095,10 @@ pub fn viewport_ui_system(
     }
     chrome.toasts.show(ctx);
 
+    if let Some(target_pos) = crate::ui::take_pending_cursor_warp(ctx) {
+        window.set_cursor_position(Some(Vec2::new(target_pos.x, target_pos.y)));
+    }
+
     if theme_copy != *theme {
         *theme = theme_copy;
     }
@@ -1310,6 +1347,7 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
                 ("Draw / Select Toggle", "Tab (in Sketch mode)"),
                 ("Open Point / End Draw", "Shift+LMB / Enter or Esc"),
                 ("Group / Chain", "J or Ctrl+G (+Shift Ungroup)"),
+                ("Merge Vertices", "M (2 vertices selected)"),
                 ("Free Bezier Handle", "Alt + Drag Handle"),
                 ("Edit / Clipboard", "Del · Ctrl+X / C / V / Z / Y / A"),
             ];

@@ -131,6 +131,8 @@ pub struct CadMatUniform {
     pub cam_up_pad: Vec4,
     /// `(env_intensity, env_rotation_rad, env_exposure, has_env)`
     pub env_params: Vec4,
+    /// `(time_sec, anim_speed, phase, 0.0)`
+    pub time_params: Vec4,
 }
 
 impl Default for CadMatUniform {
@@ -141,6 +143,7 @@ impl Default for CadMatUniform {
             cam_right_sel: Vec4::new(0.7, 0.7, 0.0, 0.0),
             cam_up_pad: Vec4::new(-0.5, 0.5, 0.7, 8.0),
             env_params: Vec4::new(1.0, 0.0, 1.0, 0.0),
+            time_params: Vec4::ZERO,
         }
     }
 }
@@ -422,19 +425,26 @@ fn shade_preview_sample(
             (base.lerp(refl, 0.72) + Vec3::splat(s * 0.85), 1.0)
         }
         CadMaterialKind::Hologram => {
-            let s = spec_with(72.0, 0.65);
-            let holo_fres = (1.0 - ndotv).powf(1.65);
-            let scan_coord = dy * 22.0;
-            let scan_wave = 0.78 + 0.22 * (scan_coord.sin() * 0.5 + 0.5);
-            let irid = ((ndotv * 4.2 + n.x * 2.4 - n.y * 1.8).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-            let cyan_core = Vec3::new(0.08, 0.74, 0.98);
-            let violet_rim = Vec3::new(0.42, 0.96, 1.0).lerp(Vec3::new(0.58, 0.32, 1.0), irid * 0.65);
-            let col = cyan_core
-                .lerp(violet_rim * 1.12, (0.20 + 0.80 * holo_fres).clamp(0.0, 1.0))
-                * scan_wave
-                * (0.72 + 0.35 * diff)
-                + Vec3::new(0.65, 0.98, 1.0) * (s * 0.85);
-            let a = (0.28 + 0.62 * holo_fres + s * 0.35).clamp(0.24, 0.95);
+            let s = spec_with(84.0, 0.65);
+            let holo_fres = (1.0 - ndotv).powf(1.8);
+            let scan_beam = (1.0 - ((dy - 0.15).abs() * 4.5).clamp(0.0, 1.0)).powf(1.8);
+            let fine_scan = 0.80 + 0.20 * ((dy * 24.0).sin() * 0.5 + 0.5);
+            let gx = (dx * 4.0).fract().abs();
+            let gy = (dy * 4.0).fract().abs();
+            let grid_hit = if gx < 0.09 || gx > 0.91 || gy < 0.09 || gy > 0.91 { 1.0 } else { 0.0 };
+            let irid = spectral(ndotv * 0.42 + n.x * 0.16 - n.y * 0.14);
+            let rim_col = Vec3::new(0.22, 0.96, 1.0)
+                .lerp(Vec3::new(0.74, 0.30, 1.0), ((n.y * 3.0).sin() * 0.5 + 0.5) * 0.55)
+                .lerp(irid, 0.24);
+            let mut col = Vec3::new(0.04, 0.58, 0.92)
+                .lerp(rim_col * 1.15, (0.20 + 0.82 * holo_fres).clamp(0.0, 1.0))
+                * fine_scan
+                * (0.70 + 0.36 * diff);
+            col += rim_col * grid_hit * (0.16 + 0.42 * holo_fres + 0.25 * scan_beam);
+            col += Vec3::new(0.45, 0.96, 1.0).lerp(irid, 0.3) * scan_beam * 0.38;
+            col += Vec3::new(0.75, 0.98, 1.0) * (s * 0.85);
+            let a = (0.24 + 0.60 * holo_fres + scan_beam * 0.20 + grid_hit * 0.12 + s * 0.30)
+                .clamp(0.22, 0.96);
             (col.clamp(Vec3::ZERO, Vec3::ONE), a)
         }
     }

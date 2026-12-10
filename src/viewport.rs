@@ -15,7 +15,10 @@ use bevy::{
     shader::ShaderRef,
     window::RequestRedraw,
 };
-use bevy_egui::{EguiContexts, EguiStartupSet, egui::Pos2};
+use bevy_egui::{
+    EguiContexts, EguiStartupSet,
+    egui::{Color32, Pos2},
+};
 
 use crate::{
     hdri::{
@@ -89,6 +92,7 @@ impl Plugin for ShredderViewportPlugin {
                     (
                         handle_viewport_navigation,
                         crate::cad_tools::handle_cad_gizmo_box_sketch_plane_interaction,
+                        crate::cad_tools::sync_dependent_sketches_to_planes,
                         handle_cad_viewport_picking,
                         animate_viewport_camera,
                         sync_infinite_grid_and_theme,
@@ -605,6 +609,26 @@ impl ViewportCameraState {
         self.target_orientation = orientation_for_view_dir(dir);
     }
 
+    /// Aligns the camera perpendicularly toward a working plane with local `+right` horizontal and `+up` vertical.
+    pub fn align_to_plane(&mut self, origin: Vec3, right: Vec3, up: Vec3, normal: Vec3) {
+        let n_u = normal.normalize_or_zero();
+        if n_u == Vec3::ZERO {
+            return;
+        }
+        let mut r_u = (right - n_u * right.dot(n_u)).normalize_or_zero();
+        if r_u.length_squared() < 1e-6 {
+            r_u = up.cross(n_u).normalize_or_zero();
+        }
+        if r_u.length_squared() < 1e-6 {
+            self.snap_to_dir(n_u);
+            self.target_pivot = origin;
+            return;
+        }
+        let u_v = n_u.cross(r_u).normalize_or_zero();
+        self.target_orientation = Quat::from_mat3(&Mat3::from_cols(r_u, u_v, n_u)).normalize();
+        self.target_pivot = origin;
+    }
+
     pub fn is_aligned_to_dir(&self, dir: Vec3) -> bool {
         let n = dir.normalize_or_zero();
         if n == Vec3::ZERO {
@@ -1054,11 +1078,20 @@ fn animate_viewport_camera(
     mut startup_frames: Local<u8>,
     mut did_sync_cam: Local<bool>,
     mut cam_state: ResMut<ViewportCameraState>,
+    mut tool: Option<ResMut<crate::cad_tools::ActiveToolState>>,
     mut cam_query: Query<(&mut Transform, &mut Projection), With<MainViewportCamera>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if *startup_frames < 12 {
         *startup_frames += 1;
+        redraw.write(RequestRedraw);
+    }
+
+    if let Some((o, u, v, n)) = tool
+        .as_deref_mut()
+        .and_then(|t| t.pending_align_to_plane.take())
+    {
+        cam_state.align_to_plane(o, u, v, n);
         redraw.write(RequestRedraw);
     }
 
@@ -1971,11 +2004,21 @@ struct OverlaySyncKey {
     win_h: f32,
     edge_width_px: f32,
     vert_radius_px: f32,
+    selected: bool,
     show_wire: bool,
     show_bound: bool,
     show_verts: bool,
     sketch_px_bucket: i32,
     in_edit: bool,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct OverlaySyncAssets<'w> {
+    time: Res<'w, Time>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    std_materials: ResMut<'w, Assets<StandardMaterial>>,
+    cad_materials: ResMut<'w, Assets<CadSurfaceMaterial>>,
+    redraw: MessageWriter<'w, RequestRedraw>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2016,9 +2059,7 @@ fn sync_cad_objects_and_overlays(
             Without<CadEdgeOverlayTag>,
         ),
     >,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut std_materials: ResMut<Assets<StandardMaterial>>,
-    mut cad_materials: ResMut<Assets<CadSurfaceMaterial>>,
+    mut assets: OverlaySyncAssets<'_>,
 ) {
     if let Some(ref mut reset) = cache_reset
         && reset.0
@@ -2026,7 +2067,12 @@ fn sync_cad_objects_and_overlays(
         sync_cache.clear();
         reset.0 = false;
     }
-    let win_h = windows.single().map(|w| w.height()).unwrap_or(800.0);
+    let (win_h, win_focused) = windows
+        .single()
+        .map(|w| (w.height(), w.focused))
+        .unwrap_or((800.0, false));
+    let elapsed_secs = assets.time.elapsed_secs();
+    let mut any_hologram_anim = false;
     let (cam_pos, cam_fwd, cam_right, cam_up) = if let Ok(cam_tf) = cam_query.single() {
         (
             cam_tf.translation,
@@ -2106,6 +2152,10 @@ fn sync_cad_objects_and_overlays(
             ),
             None => (8.0, 0.0, 1.0, 0.0, None),
         };
+        let is_holo = show_surf && mat_kind == crate::materials::CadMaterialKind::Hologram;
+        if is_holo {
+            any_hologram_anim = true;
+        }
         let next_u = CadMatUniform {
             cam_pos_ortho: Vec4::new(
                 cam_pos.x,
@@ -2122,18 +2172,20 @@ fn sync_cad_objects_and_overlays(
             ),
             cam_up_pad: Vec4::new(cam_up.x, cam_up.y, cam_up.z, max_mip),
             env_params: Vec4::new(1.0, env_rot, env_exp, has_env),
+            time_params: Vec4::new(if is_holo { elapsed_secs } else { 0.0 }, 1.0, 0.0, 0.0),
         };
-        let needs_mat_write = cad_materials.get(&cad_mat_h.0).is_some_and(|cur| {
+        let needs_mat_write = assets.cad_materials.get(&cad_mat_h.0).is_some_and(|cur| {
             cur.uniform.cam_pos_ortho != next_u.cam_pos_ortho
                 || cur.uniform.cam_fwd_kind != next_u.cam_fwd_kind
                 || cur.uniform.cam_right_sel != next_u.cam_right_sel
                 || cur.uniform.cam_up_pad != next_u.cam_up_pad
                 || cur.uniform.env_params != next_u.env_params
+                || cur.uniform.time_params != next_u.time_params
                 || active_env_tex
                     .as_ref()
                     .is_some_and(|t| cur.env_texture != *t)
         });
-        if needs_mat_write && let Some(mut mat) = cad_materials.get_mut(&cad_mat_h.0) {
+        if needs_mat_write && let Some(mut mat) = assets.cad_materials.get_mut(&cad_mat_h.0) {
             mat.uniform = next_u;
             if let Some(t) = active_env_tex {
                 mat.env_texture = t;
@@ -2143,6 +2195,11 @@ fn sync_cad_objects_and_overlays(
         let model = gtf.to_matrix();
         let (_, rot, _) = gtf.to_scale_rotation_translation();
         let edge_width_px = obj.effective_edge_width();
+        let effective_edge_px = if obj.selected {
+            (edge_width_px * 1.65).max(edge_width_px + 1.2)
+        } else {
+            edge_width_px
+        };
         let vert_radius_px = obj.effective_vertex_radius();
         let show_wire = !being_edited
             && !hidden_out_of_edit
@@ -2169,8 +2226,9 @@ fn sync_cad_objects_and_overlays(
             ortho: cam_state.orthographic,
             distance: cam_state.distance,
             win_h,
-            edge_width_px,
+            edge_width_px: effective_edge_px,
             vert_radius_px,
+            selected: obj.selected,
             show_wire,
             show_bound,
             show_verts,
@@ -2182,25 +2240,37 @@ fn sync_cad_objects_and_overlays(
             sync_cache.insert(entity, next_key);
         }
 
+        let sel_gold = Color32::from_rgb(255, 198, 56);
         let (bound_col, wire_col) = match obj.edge_color_override {
             Some([r, g, b]) => {
-                let custom = Color::srgb_u8(r, g, b);
+                let (br, bg, bb) = if obj.selected {
+                    let c = lerp_color(Color32::from_rgb(r, g, b), sel_gold, 0.42);
+                    (c.r(), c.g(), c.b())
+                } else {
+                    (r, g, b)
+                };
+                let custom = Color::srgb_u8(br, bg, bb);
                 let dim = Color::srgb(
-                    (r as f32 / 255.0) * 0.72 + 0.14,
-                    (g as f32 / 255.0) * 0.72 + 0.14,
-                    (b as f32 / 255.0) * 0.72 + 0.14,
+                    (br as f32 / 255.0) * 0.72 + 0.14,
+                    (bg as f32 / 255.0) * 0.72 + 0.14,
+                    (bb as f32 / 255.0) * 0.72 + 0.14,
                 );
                 (custom, dim)
             }
             None => {
                 let b_c = if obj.selected {
-                    lerp_color(default_bound_c, pal.text_primary, 0.28)
+                    lerp_color(pal.accent_primary, sel_gold, 0.48)
                 } else {
                     default_bound_c
                 };
+                let w_c = if obj.selected {
+                    lerp_color(default_wire_c, b_c, 0.35)
+                } else {
+                    default_wire_c
+                };
                 (
                     color32_to_srgba(b_c, 1.0),
-                    color32_to_srgba(default_wire_c, 1.0),
+                    color32_to_srgba(w_c, 1.0),
                 )
             }
         };
@@ -2216,12 +2286,12 @@ fn sync_cad_objects_and_overlays(
                 *vis = next_vis;
             }
             if show_wire {
-                if let Some(mut m) = std_materials.get_mut(&mat_h.0)
+                if let Some(mut m) = assets.std_materials.get_mut(&mat_h.0)
                     && m.base_color != wire_col
                 {
                     m.base_color = wire_col;
                 }
-                if geom_dirty && let Some(mut mesh) = meshes.get_mut(&mesh_h.0) {
+                if geom_dirty && let Some(mut mesh) = assets.meshes.get_mut(&mesh_h.0) {
                     update_edge_quad_mesh(
                         &mut mesh,
                         &topo.wireframe_edges,
@@ -2251,12 +2321,12 @@ fn sync_cad_objects_and_overlays(
                 *vis = next_vis;
             }
             if show_bound {
-                if let Some(mut m) = std_materials.get_mut(&mat_h.0)
+                if let Some(mut m) = assets.std_materials.get_mut(&mat_h.0)
                     && m.base_color != bound_col
                 {
                     m.base_color = bound_col;
                 }
-                if geom_dirty && let Some(mut mesh) = meshes.get_mut(&mesh_h.0) {
+                if geom_dirty && let Some(mut mesh) = assets.meshes.get_mut(&mesh_h.0) {
                     update_edge_quad_mesh(
                         &mut mesh,
                         &topo.boundary_edges,
@@ -2267,7 +2337,7 @@ fn sync_cad_objects_and_overlays(
                         cam_state.orthographic,
                         cam_state.distance,
                         win_h,
-                        edge_width_px,
+                        effective_edge_px,
                         1.4,
                         2.1,
                     );
@@ -2299,7 +2369,7 @@ fn sync_cad_objects_and_overlays(
             }
             if !updated_mat {
                 updated_mat = true;
-                if let Some(mut m) = std_materials.get_mut(&mat_h.0)
+                if let Some(mut m) = assets.std_materials.get_mut(&mat_h.0)
                     && m.base_color != vert_col
                 {
                     m.base_color = vert_col;
@@ -2326,6 +2396,10 @@ fn sync_cad_objects_and_overlays(
                 ball_tf.scale = Vec3::splat(r_world);
             }
         }
+    }
+
+    if any_hologram_anim && win_focused {
+        assets.redraw.write(RequestRedraw);
     }
 }
 
@@ -2524,5 +2598,17 @@ mod tests {
         cam.orthographic = false;
         cam.orientation = ViewPreset::Right.orientation();
         assert_eq!(cam.active_grid_plane_mode(), 0); // Perspective -> ground XY only
+
+        // Align camera perpendicular to a tilted Datum Plane with local X right & Y up
+        let p_origin = Vec3::new(1.0, 2.0, 3.0);
+        let rot = Quat::from_rotation_x(0.6);
+        let right = rot * Vec3::X;
+        let up = rot * Vec3::Y;
+        let normal = rot * Vec3::Z;
+        cam.align_to_plane(p_origin, right, up, normal);
+        assert!(cam.target_pivot.distance(p_origin) < 1e-4);
+        assert!((cam.target_orientation * Vec3::NEG_Z).dot(-normal) > 0.999);
+        assert!((cam.target_orientation * Vec3::X).dot(right) > 0.999);
+        assert!((cam.target_orientation * Vec3::Y).dot(up) > 0.999);
     }
 }

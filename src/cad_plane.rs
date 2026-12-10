@@ -97,6 +97,8 @@ impl PlaneReference {
 #[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DatumPlaneData {
+    #[serde(default)]
+    pub uid: u64,
     pub mode: DatumPlaneAttachMode,
     pub references: Vec<PlaneReference>,
     pub offset_local: [f32; 3],
@@ -108,6 +110,7 @@ pub struct DatumPlaneData {
 impl Default for DatumPlaneData {
     fn default() -> Self {
         Self {
+            uid: 0,
             mode: DatumPlaneAttachMode::Auto,
             references: Vec::new(),
             offset_local: [0.0, 0.0, 0.0],
@@ -320,13 +323,13 @@ impl DatumPlaneData {
             (Vec3::new(0.0, -hy, 0.0), Vec3::new(0.0, hy, 0.0), n),
         ];
         CadTopology {
-            vertices: vec![(p0, n), (p1, n), (p2, n), (p3, n)],
+            vertices: vec![(p0, n), (p1, n), (p2, n), (p3, n), (Vec3::ZERO, n)],
             wireframe_edges,
             boundary_edges,
             triangles: vec![[p0, p1, p2], [p0, p2, p3]],
             bounds_center: Vec3::ZERO,
             bounds_radius: (hx * hx + hy * hy).sqrt().max(0.5),
-            vert_curvature: vec![[0.0, 0.0]; 4],
+            vert_curvature: vec![[0.0, 0.0]; 5],
             source_mesh: Some(self.build_local_quad_mesh()),
         }
     }

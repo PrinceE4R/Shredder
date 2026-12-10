@@ -432,12 +432,19 @@ impl<'a> ShredderNumberField<'a> {
 
         if self.enabled {
             let drag_accum_id = id.with("drag_accum");
+            let jump_id = id.with("wrap_jump");
             if response.hovered() || response.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
 
             if response.dragged() {
-                let dx = response.drag_delta().x;
+                let vp = ui.ctx().viewport_rect();
+                let raw_dx = response.drag_delta().x;
+                let mut pending = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<PendingScrubWrapJump>(jump_id));
+                let dx = compensate_wrapped_drag_delta(raw_dx, vp.width(), &mut pending);
+
                 let mut accum = ui
                     .ctx()
                     .data_mut(|d| d.get_temp::<f32>(drag_accum_id))
@@ -457,8 +464,33 @@ impl<'a> ShredderNumberField<'a> {
                     }
                 }
                 ui.ctx().data_mut(|d| d.insert_temp(drag_accum_id, accum));
+
+                if pending.is_none()
+                    && let Some(ptr) = ui.ctx().input(|i| i.pointer.latest_pos())
+                    && let Some(target_x) =
+                        compute_horizontal_wrap_target(ptr.x, dx, vp.left(), vp.right())
+                {
+                    let target_pos = Pos2::new(target_x, ptr.y.clamp(vp.top() + 8.0, vp.bottom() - 8.0));
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(pending_cursor_warp_id(), target_pos));
+                    pending = Some(PendingScrubWrapJump {
+                        expected_jump_dx: target_x - ptr.x,
+                        ttl: 5,
+                    });
+                }
+
+                ui.ctx().data_mut(|d| {
+                    if let Some(p) = pending {
+                        d.insert_temp(jump_id, p);
+                    } else {
+                        d.remove::<PendingScrubWrapJump>(jump_id);
+                    }
+                });
             } else {
-                ui.ctx().data_mut(|d| d.remove::<f32>(drag_accum_id));
+                ui.ctx().data_mut(|d| {
+                    d.remove::<f32>(drag_accum_id);
+                    d.remove::<PendingScrubWrapJump>(jump_id);
+                });
                 if response.clicked() {
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(editing_id, true);
@@ -524,5 +556,104 @@ fn format_number(v: f32, decimals: usize) -> String {
         format!("{:.0}", v)
     } else {
         format!("{:.*}", decimals, v)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingScrubWrapJump {
+    pub expected_jump_dx: f32,
+    pub ttl: u8,
+}
+
+fn pending_cursor_warp_id() -> egui::Id {
+    egui::Id::new("shredder_pending_cursor_warp")
+}
+
+/// Consumes any cursor-warp target requested by `ShredderNumberField` scrubbing.
+pub fn take_pending_cursor_warp(ctx: &egui::Context) -> Option<Pos2> {
+    let id = pending_cursor_warp_id();
+    let pos = ctx.data(|d| d.get_temp::<Pos2>(id));
+    if pos.is_some() {
+        ctx.data_mut(|d| d.remove::<Pos2>(id));
+    }
+    pos
+}
+
+/// Returns the wrapped cursor X coordinate if the pointer reaches the left/right viewport edge
+/// while scrubbing in that outward direction (Blender-style infinite drag).
+pub(crate) fn compute_horizontal_wrap_target(
+    ptr_x: f32,
+    dx: f32,
+    vp_left: f32,
+    vp_right: f32,
+) -> Option<f32> {
+    let width = vp_right - vp_left;
+    if width < 80.0 {
+        return None;
+    }
+    let edge = 8.0_f32;
+    let inset = 16.0_f32;
+    if ptr_x >= vp_right - edge && dx >= 0.0 {
+        Some(vp_left + inset)
+    } else if ptr_x <= vp_left + edge && dx <= 0.0 {
+        Some(vp_right - inset)
+    } else {
+        None
+    }
+}
+
+/// Removes the synthetic OS cursor-warp jump delta when the wrap event arrives.
+pub(crate) fn compensate_wrapped_drag_delta(
+    raw_dx: f32,
+    vp_width: f32,
+    pending: &mut Option<PendingScrubWrapJump>,
+) -> f32 {
+    if let Some(p) = *pending {
+        let jump_thresh = (vp_width * 0.35).max(40.0);
+        if raw_dx.abs() >= jump_thresh && raw_dx.signum() == p.expected_jump_dx.signum() {
+            *pending = None;
+            return raw_dx - p.expected_jump_dx;
+        }
+        if p.ttl > 1 {
+            *pending = Some(PendingScrubWrapJump { ttl: p.ttl - 1, ..p });
+        } else {
+            *pending = None;
+        }
+    }
+    raw_dx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn horizontal_cursor_wrap_and_jump_compensation_work() {
+        // Right edge moving right -> wraps to left inset (16px)
+        assert_eq!(
+            compute_horizontal_wrap_target(1915.0, 4.0, 0.0, 1920.0),
+            Some(16.0)
+        );
+        // Right edge moving left -> does not wrap back prematurely
+        assert_eq!(
+            compute_horizontal_wrap_target(1915.0, -3.0, 0.0, 1920.0),
+            None
+        );
+        // Left edge moving left -> wraps to right inset
+        assert_eq!(
+            compute_horizontal_wrap_target(4.0, -2.0, 0.0, 1920.0),
+            Some(1904.0)
+        );
+
+        // Synthetic jump arriving 1 frame late cancels out while preserving user's +3px delta
+        let mut pending = Some(PendingScrubWrapJump {
+            expected_jump_dx: 16.0 - 1915.0,
+            ttl: 5,
+        });
+        assert_eq!(compensate_wrapped_drag_delta(2.5, 1920.0, &mut pending), 2.5);
+        assert!(pending.is_some());
+        let real_dx = compensate_wrapped_drag_delta((16.0 - 1915.0) + 3.0, 1920.0, &mut pending);
+        assert!((real_dx - 3.0).abs() < 1e-4);
+        assert!(pending.is_none());
     }
 }

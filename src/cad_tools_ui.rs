@@ -1,24 +1,27 @@
-use bevy::prelude::Vec3;
+use bevy::prelude::{Camera, GlobalTransform, Vec3};
 use bevy_egui::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect, Sense,
-    Stroke, StrokeKind, UiBuilder, pos2, vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect,
+    Response, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
 };
 use egui_phosphor::fill as icons;
 
 use crate::cad_plane::{DatumPlaneAttachMode, DatumPlaneData};
 use crate::cad_sketch::{
-    BezierHandleMode, CurvePrimitiveKind, CurveSegment, EdgeTargetRef, HandleTarget,
-    SketchPlaneSupport, format_knots_list, parse_knots_str,
+    BezierHandleMode, ConstraintAnchor, ConstraintChannel, CurvePrimitiveKind, CurveSegment,
+    EdgeTargetRef, HandleTarget, SketchConstraintKind, SketchPlaneSupport, format_knots_list,
+    normalize_angle_360, parse_knots_str,
 };
 use crate::cad_tools::{
     ActiveToolState, AxisDir, BottomToolMode, SketchDraftSession, SketchSelectionFocus,
-    SketchSubtool, SnapKind, selected_bezier_handle_world,
+    SketchSubtool, SnapKind, constraint_world_label_anchor, project_world_to_screen,
+    selected_bezier_handle_world,
 };
+use crate::viewport::world_per_pixel_at;
 use crate::ui::{
     DropdownPlacement, ExpandMode, ShredderAccent, ShredderBadge, ShredderButton,
-    ShredderDropdown, ShredderNumberField, ShredderPillButton, ShredderSlider, ShredderSwitch,
-    ShredderTextField, active_palette, icon_font, lerp_color, metrics, shredder_divider,
-    text_font,
+    ShredderCheckbox, ShredderDropdown, ShredderNumberField, ShredderPillButton, ShredderSlider,
+    ShredderSwitch, ShredderTextField, active_palette, icon_font, lerp_color, metrics,
+    shredder_divider, text_font,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,31 +59,23 @@ enum PointDropAction {
     },
 }
 
-/// Renders the floating Bottom Capsule Bar:
-/// - Empty during Observe Mode (clean viewport inspection).
-/// - Strictly the three primary modes (`Select`, `Draw`, `Plane`) centered with fixed slots during Sketch Mode.
+/// Renders the floating Bottom Capsule Bar ONLY while actively editing / drawing a Sketch.
+/// Empty/hidden in Observe Mode, idle Sketch Mode, and Datum Plane editing.
 pub fn render_bottom_tool_bar(ctx: &egui::Context, bottom_rect: Rect, tool: &mut ActiveToolState) {
-    if !tool.in_edit_workspace() {
+    if !tool.in_edit_workspace() || tool.sketch_draft.is_none() {
         return;
     }
 
-    let is_draw_active = tool.mode == BottomToolMode::Sketch
-        && tool
-            .sketch_draft
-            .as_ref()
-            .is_some_and(|s| s.subtool == SketchSubtool::Draw);
-    let is_select_active = tool.mode == BottomToolMode::Select
-        || (tool.mode == BottomToolMode::Sketch
-            && tool
-                .sketch_draft
-                .as_ref()
-                .is_some_and(|s| s.subtool == SketchSubtool::Select));
-    let is_plane_active = tool.mode == BottomToolMode::Plane;
+    let subtool = tool
+        .sketch_draft
+        .as_ref()
+        .map(|s| s.subtool)
+        .unwrap_or(SketchSubtool::Draw);
 
     let btn_h = (bottom_rect.height() - 12.0).clamp(28.0, 38.0);
-    let gap = ((bottom_rect.width() - 48.0 - btn_h * 3.0) * 0.5).clamp(22.0, btn_h * 1.45);
-    let total_idle_w = btn_h * 3.0 + gap * 2.0;
-    let lead = ((bottom_rect.width() - total_idle_w) * 0.5).max(16.0);
+    let gap = ((bottom_rect.width() - 48.0 - btn_h * 5.0) / 4.0).clamp(12.0, btn_h * 1.15);
+    let total_idle_w = btn_h * 5.0 + gap * 4.0;
+    let lead = ((bottom_rect.width() - total_idle_w) * 0.5).max(14.0);
 
     egui::Area::new(Id::new("shredder_bottom_bar_content"))
         .order(egui::Order::Middle)
@@ -97,63 +92,69 @@ pub fn render_bottom_tool_bar(ctx: &egui::Context, bottom_rect: Rect, tool: &mut
 
                     if ShredderButton::new(icons::CURSOR, "Select")
                         .accent(ShredderAccent::Blue)
-                        .active(is_select_active)
+                        .active(subtool == SketchSubtool::Select)
                         .height(btn_h)
                         .expand_mode(ExpandMode::FromCenter)
-                        .tooltip("Select & Edit Objects, Points, Groups & Handles (Tab in Sketch)")
+                        .tooltip("Select & Edit Points, Groups, & Handles (Tab in Sketch)")
                         .show(ui)
                         .clicked()
+                        && let Some(ref mut sk) = tool.sketch_draft
                     {
-                        if tool.mode == BottomToolMode::Sketch {
-                            if let Some(ref mut sk) = tool.sketch_draft {
-                                sk.finish_draw_stroke();
-                                sk.subtool = SketchSubtool::Select;
-                            }
-                        } else if tool.mode != BottomToolMode::Select {
-                            tool.switch_mode_requested = Some(BottomToolMode::Select);
-                        }
+                        sk.finish_draw_stroke();
+                        sk.subtool = SketchSubtool::Select;
                     }
 
                     if ShredderButton::new(icons::PEN_NIB, "Draw")
                         .accent(ShredderAccent::Blue)
-                        .active(is_draw_active)
+                        .active(subtool == SketchSubtool::Draw)
                         .height(btn_h)
                         .expand_mode(ExpandMode::FromCenter)
-                        .tooltip("Draw Sketch Points (Creates Polyline Point Group · Select & J to Group)")
+                        .tooltip("Draw Sketch Points & Polyline Groups")
                         .show(ui)
                         .clicked()
+                        && let Some(ref mut sk) = tool.sketch_draft
                     {
-                        if tool.mode == BottomToolMode::Sketch {
-                            if let Some(ref mut sk) = tool.sketch_draft {
-                                sk.subtool = SketchSubtool::Draw;
-                            }
-                        } else {
-                            tool.requested_sketch_subtool = Some(SketchSubtool::Draw);
-                            tool.switch_mode_requested = Some(BottomToolMode::Sketch);
-                        }
+                        sk.subtool = SketchSubtool::Draw;
                     }
 
-                    if ShredderButton::new(icons::PARALLELOGRAM, "Plane")
+                    let _ = ShredderButton::new(icons::TEXT_T, "Text")
                         .accent(ShredderAccent::Blue)
-                        .active(is_plane_active)
+                        .enabled(false)
                         .height(btn_h)
                         .expand_mode(ExpandMode::FromCenter)
-                        .tooltip("Datum Plane · Automated Multi-Reference Attachment")
+                        .tooltip("Sketch Text · Not available yet")
+                        .show(ui);
+
+                    if ShredderButton::new(icons::RULER, "Ruler")
+                        .accent(ShredderAccent::Blue)
+                        .active(subtool == SketchSubtool::Ruler)
+                        .height(btn_h)
+                        .expand_mode(ExpandMode::FromCenter)
+                        .tooltip("Constraints Ruler · 2 pts + Enter = Distance, 3 pts + Enter = Angle")
                         .show(ui)
                         .clicked()
+                        && let Some(ref mut sk) = tool.sketch_draft
                     {
-                        if is_plane_active {
-                            tool.confirm_plane_requested = true;
-                        } else {
-                            tool.switch_mode_requested = Some(BottomToolMode::Plane);
-                        }
+                        sk.finish_draw_stroke();
+                        sk.subtool = SketchSubtool::Ruler;
                     }
+
+                    let _ = ShredderButton::new(icons::SPIRAL, "Warp")
+                        .accent(ShredderAccent::Blue)
+                        .enabled(false)
+                        .height(btn_h)
+                        .expand_mode(ExpandMode::FromCenter)
+                        .tooltip("Sketchwarp · Not available yet")
+                        .show(ui);
                 },
             );
         });
 }
 
-/// Renders the Right Floating Card context tool panel (`SKETCH` or `DATUM PLANE`)
+/// Renders the Right Floating Card context tool panel:
+/// - `Create New` (`New Sketch` + `Datum Plane`) when idle (outside active edit draft)
+/// - `SKETCH` (`DRAWING` or `CONSTRAINTS` panel) when editing/drawing a Sketch
+/// - `DATUM PLANE` when editing/creating a Datum Plane
 /// and records Undo diffs cleanly for every UI mutation/drag gesture.
 pub fn render_right_tool_card(
     ctx: &egui::Context,
@@ -161,10 +162,17 @@ pub fn render_right_tool_card(
     tool: &mut ActiveToolState,
     scene_planes: &[(String, DatumPlaneData, bool)],
 ) {
-    let track_undo = tool.mode != BottomToolMode::Select
-        && (tool.ui_drag_checkpoint.is_some()
-            || ctx.is_pointer_over_egui()
-            || ctx.egui_wants_keyboard_input());
+    if !tool.in_edit_workspace() {
+        return;
+    }
+    if tool.sketch_draft.is_none() && tool.plane_draft.is_none() {
+        render_create_new_right_card(ctx, right_rect, tool);
+        return;
+    }
+
+    let track_undo = tool.ui_drag_checkpoint.is_some()
+        || ctx.is_pointer_over_egui()
+        || ctx.egui_wants_keyboard_input();
     let pre_sk_data = if track_undo {
         tool.sketch_draft.as_ref().map(|s| s.data.clone())
     } else {
@@ -176,10 +184,10 @@ pub fn render_right_tool_card(
         None
     };
 
-    match tool.mode {
-        BottomToolMode::Select => {}
-        BottomToolMode::Sketch => render_sketch_right_card(ctx, right_rect, tool, scene_planes),
-        BottomToolMode::Plane => render_plane_right_card(ctx, right_rect, tool),
+    if tool.sketch_draft.is_some() {
+        render_sketch_right_card(ctx, right_rect, tool, scene_planes);
+    } else if tool.plane_draft.is_some() {
+        render_plane_right_card(ctx, right_rect, tool);
     }
 
     if !track_undo {
@@ -211,6 +219,121 @@ pub fn render_right_tool_card(
             tool.pending_ui_undo_diff.push((sk_diff, pl_diff));
         }
     }
+}
+
+fn render_create_new_right_card(ctx: &egui::Context, right_rect: Rect, tool: &mut ActiveToolState) {
+    let pal = active_palette(ctx);
+    let pad = metrics::CARD_RADIUS;
+    let inner = Rect::from_min_max(
+        pos2(right_rect.left() + pad, right_rect.top() + pad),
+        pos2(right_rect.right() - pad, right_rect.bottom() - pad),
+    );
+    if inner.width() < 120.0 || inner.height() < 110.0 {
+        return;
+    }
+
+    egui::Area::new(Id::new("shredder_right_create_new_card"))
+        .order(egui::Order::Middle)
+        .fixed_pos(inner.min)
+        .default_size(inner.size())
+        .constrain_to(right_rect)
+        .show(ctx, |ui| {
+            let content_w = inner.width().max(110.0);
+            ui.set_min_size(vec2(content_w, inner.height()));
+            ui.set_max_size(vec2(content_w, inner.height()));
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            ui.label(
+                egui::RichText::new("Create New")
+                    .font(text_font(15.0))
+                    .strong()
+                    .color(pal.text_primary),
+            );
+            shredder_divider(ui);
+
+            let new_sketch_resp = render_create_action_row(
+                ui,
+                content_w,
+                "create_new_sketch_btn",
+                icons::PEN_NIB,
+                "New Sketch",
+            )
+            .on_hover_text("Create a new Parametric Sketch (enters Sketch Mode)");
+            if new_sketch_resp.clicked() {
+                tool.workspace_mode = 2;
+                tool.requested_sketch_subtool = Some(SketchSubtool::Draw);
+                tool.switch_mode_requested = Some(BottomToolMode::Sketch);
+            }
+
+            let new_plane_resp = render_create_action_row(
+                ui,
+                content_w,
+                "create_new_plane_btn",
+                icons::PARALLELOGRAM,
+                "Datum Plane",
+            )
+            .on_hover_text("Create a new Datum Plane (enters Sketch Mode)");
+            if new_plane_resp.clicked() {
+                tool.workspace_mode = 2;
+                tool.switch_mode_requested = Some(BottomToolMode::Plane);
+            }
+        });
+}
+
+fn render_create_action_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    id_salt: &str,
+    icon: &str,
+    label: &str,
+) -> Response {
+    let pal = active_palette(ui.ctx());
+    let row_h = 38.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(Id::new(id_salt), resp.hovered(), metrics::ANIM_DURATION);
+    let bg = if resp.is_pointer_button_down_on() {
+        pal.surface_pressed
+    } else {
+        lerp_color(pal.surface, pal.accent_primary, t * 0.85)
+    };
+    let fg = if t > 0.45 {
+        pal.accent_fg
+    } else {
+        pal.text_primary
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::from(metrics::SQUIRCLE_RADIUS + 2.0), bg);
+
+    let ig = ui
+        .painter()
+        .layout_no_wrap(icon.to_owned(), icon_font(15.0), fg);
+    ui.painter().galley(
+        pos2(rect.left() + 14.0, rect.center().y - ig.size().y * 0.5),
+        ig,
+        fg,
+    );
+    let lg = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), text_font(12.5), fg);
+    ui.painter().galley(
+        pos2(rect.left() + 38.0, rect.center().y - lg.size().y * 0.5),
+        lg,
+        fg,
+    );
+    let pg = ui
+        .painter()
+        .layout_no_wrap(icons::PLUS.to_owned(), icon_font(14.0), fg);
+    ui.painter().galley(
+        pos2(rect.right() - 14.0 - pg.size().x, rect.center().y - pg.size().y * 0.5),
+        pg,
+        fg,
+    );
+    resp
 }
 
 fn render_card_shell<F>(
@@ -347,9 +470,10 @@ fn render_sketch_right_card(
         return;
     }
 
-    let mut snap_enabled = tool.snap_enabled;
-    let mut snap_to_grid = tool.snap_to_grid;
+    let mut snap_masks = tool.snap_masks;
     let mut toast_msg: Option<(String, ShredderAccent)> = None;
+    let mut align_plane_req: Option<(Vec3, Vec3, Vec3, Vec3)> = None;
+    let mut blend_req = false;
 
     let (confirmed, cancelled) = render_card_shell(
         ctx,
@@ -362,9 +486,9 @@ fn render_sketch_right_card(
                 return;
             };
             let content_w = body_rect.width();
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 7.0;
 
-            // --- TOP SECTION: Plane selector, Sketch Name, Snap switch ---
+            // --- TOP SECTION: Plane selector, Dependent switch, Sketch Name, Snap checkboxes ---
             let mut drop_idx = sk.data.support.dropdown_index();
             let prev_idx = drop_idx;
             let row_top = ui.allocate_ui_with_layout(
@@ -419,6 +543,8 @@ fn render_sketch_right_card(
                                 u_axis: u.to_array(),
                                 v_axis: v.to_array(),
                                 normal: n.to_array(),
+                                plane_uid: (pdata.uid != 0).then_some(pdata.uid),
+                                dependent: true,
                             };
                             sk.data.project_all_points();
                         } else {
@@ -447,6 +573,58 @@ fn render_sketch_right_card(
                         ShredderAccent::Blue
                     })
                     .show(ui);
+
+                if !sk.eyedropper_active
+                    && let Some(frame) = sk.data.support.frame()
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                        if let SketchPlaneSupport::CustomPlane {
+                            plane_uid,
+                            dependent,
+                            ..
+                        } = &mut sk.data.support
+                            && plane_uid.is_some()
+                        {
+                            let (dep_lbl, dep_icon, dep_acc) = if *dependent {
+                                ("Dependent", icons::LINK, ShredderAccent::Green)
+                            } else {
+                                ("Independent", icons::LINK_BREAK, ShredderAccent::Blue)
+                            };
+                            if ShredderPillButton::new(dep_lbl)
+                                .icon(dep_icon)
+                                .accent(dep_acc)
+                                .selected(*dependent)
+                                .height(22.0)
+                                .show(ui)
+                                .on_hover_text("Dependent follows the parent Datum Plane automatically; Independent copies its own local plane")
+                                .clicked()
+                            {
+                                *dependent = !*dependent;
+                            }
+                        }
+                        if ShredderPillButton::new("View to Plane")
+                            .icon(icons::CUBE_FOCUS)
+                            .accent(ShredderAccent::Blue)
+                            .height(22.0)
+                            .show(ui)
+                            .on_hover_text("Align camera perpendicular to the working plane")
+                            .clicked()
+                        {
+                            align_plane_req = Some(frame);
+                        }
+                    });
+                }
+            } else if let Some(frame) = sk.data.support.frame()
+                && ShredderPillButton::new("View to Plane")
+                    .icon(icons::CUBE_FOCUS)
+                    .accent(ShredderAccent::Blue)
+                    .height(22.0)
+                    .show(ui)
+                    .on_hover_text("Align camera perpendicular to the working plane")
+                    .clicked()
+            {
+                align_plane_req = Some(frame);
             }
 
             ShredderTextField::new(&mut sk.name)
@@ -454,110 +632,153 @@ fn render_sketch_right_card(
                 .width(content_w)
                 .show(ui);
 
-            ui.horizontal(|ui| {
-                ui.set_width(content_w);
-                ui.label(
-                    egui::RichText::new("Snap")
-                        .font(text_font(12.5))
-                        .color(pal.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ShredderSwitch::new(&mut snap_enabled).size(24.0).show(ui);
-                });
-            });
-
-            ui.horizontal(|ui| {
-                ui.set_width(content_w);
-                ui.label(
-                    egui::RichText::new("Snap to Grid")
-                        .font(text_font(12.5))
-                        .color(pal.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ShredderSwitch::new(&mut snap_to_grid).size(24.0).show(ui);
-                });
-            });
-
-            shredder_divider(ui);
-
-            // --- MIDDLE SECTION: SKETCH ITEMS (Flat Point Groups, Blends, Splits, Open Points) ---
-            let open_pts = sk.data.open_point_indices();
-            let top_seg_count = sk.data.segments.len();
-            let item_count = sk.data.splits.len()
-                + sk.data.blends.len()
-                + top_seg_count
-                + open_pts.len();
-            let can_group = !sk.selected_points.is_empty();
-
-            ui.horizontal(|ui| {
-                ui.set_width(content_w);
-                ui.label(
-                    egui::RichText::new("SKETCH ITEMS")
-                        .font(text_font(11.0))
-                        .strong()
-                        .color(pal.text_muted),
-                );
-                ShredderBadge::new(&format!("{item_count}"))
-                    .accent(ShredderAccent::Blue)
-                    .show(ui);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if can_group
-                        && ShredderPillButton::new("Group (J)")
-                            .accent(ShredderAccent::Blue)
-                            .height(22.0)
-                            .show(ui)
-                            .clicked()
-                    {
-                        match sk.group_selection() {
-                            Ok(msg) => toast_msg = Some((msg, ShredderAccent::Green)),
-                            Err(err) => toast_msg = Some((err.to_owned(), ShredderAccent::Blue)),
-                        }
-                    }
-                });
-            });
-
-            let list_avail_h = (body_rect.height() * 0.36).clamp(112.0, 230.0);
-            Frame::NONE
-                .fill(pal.card_bottom)
-                .corner_radius(CornerRadius::from(14.0))
-                .inner_margin(Margin::same(8))
-                .stroke(Stroke::NONE)
+            // Multi-row separate Snap checkboxes grid
+            ui.label(
+                egui::RichText::new("SNAP")
+                    .font(text_font(10.5))
+                    .strong()
+                    .color(pal.text_muted),
+            );
+            let col_w = ((content_w - 6.0) * 0.5).floor().max(72.0);
+            egui::Grid::new("sketch_snap_checks_grid")
+                .num_columns(2)
+                .spacing(vec2(6.0, 4.0))
+                .min_col_width(col_w)
                 .show(ui, |ui| {
-                    let box_w = (content_w - 16.0).max(110.0);
-                    ui.set_min_size(vec2(box_w, (list_avail_h - 16.0).max(72.0)));
-                    ui.set_max_size(vec2(box_w, (list_avail_h - 16.0).max(72.0)));
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("sketch_items_tree_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let inner_w = ui.available_width().max(100.0);
-                            ui.set_min_width(inner_w);
-                            ui.spacing_mut().item_spacing.y = 4.0;
-
-                            if item_count == 0 {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Use Draw to click & place points in 3D",
-                                    )
-                                    .font(text_font(11.0))
-                                    .color(pal.text_muted),
-                                );
-                            } else {
-                                render_sketch_items_tree(ui, inner_w, sk, &mut toast_msg);
-                            }
-                        });
+                    ShredderCheckbox::new(&mut snap_masks.vertex, "Vertex")
+                        .box_size(16.0)
+                        .show(ui);
+                    ShredderCheckbox::new(&mut snap_masks.midpoint, "Midpoint")
+                        .box_size(16.0)
+                        .show(ui);
+                    ui.end_row();
+                    ShredderCheckbox::new(&mut snap_masks.intersect, "Intersect")
+                        .box_size(16.0)
+                        .show(ui);
+                    ShredderCheckbox::new(&mut snap_masks.edge, "Edge")
+                        .box_size(16.0)
+                        .show(ui);
+                    ui.end_row();
+                    ShredderCheckbox::new(&mut snap_masks.surface, "Surface")
+                        .box_size(16.0)
+                        .show(ui);
+                    ShredderCheckbox::new(&mut snap_masks.grid, "Grid")
+                        .box_size(16.0)
+                        .show(ui);
+                    ui.end_row();
+                    ShredderCheckbox::new(&mut snap_masks.axes, "Axes")
+                        .box_size(16.0)
+                        .show(ui);
+                    ui.label("");
+                    ui.end_row();
                 });
 
-            // --- BOTTOM CONTEXTUAL STRIP (Natural height inside outer scrollable body; never clipped) ---
             shredder_divider(ui);
-            render_contextual_bottom_strip(ui, content_w, sk, &mut toast_msg);
+
+            // --- PANEL SWITCH: DRAWING vs CONSTRAINTS ---
+            let in_ruler = sk.subtool == SketchSubtool::Ruler;
+            ui.horizontal(|ui| {
+                ui.set_width(content_w);
+                ui.label(
+                    egui::RichText::new(if in_ruler { "CONSTRAINTS" } else { "DRAWING" })
+                        .font(text_font(11.5))
+                        .strong()
+                        .color(pal.accent_primary),
+                );
+            });
+
+            if in_ruler {
+                render_sketch_constraints_section(ui, content_w, body_rect.height(), sk, &mut toast_msg);
+            } else {
+                // --- DRAWING: SKETCH ITEMS + GROUP SETTINGS ---
+                let open_pts = sk.data.open_point_indices();
+                let top_seg_count = sk.data.segments.len();
+                let item_count = sk.data.splits.len()
+                    + sk.data.blends.len()
+                    + top_seg_count
+                    + open_pts.len();
+                let can_group = !sk.selected_points.is_empty();
+
+                ui.horizontal(|ui| {
+                    ui.set_width(content_w);
+                    ui.label(
+                        egui::RichText::new("SKETCH ITEMS")
+                            .font(text_font(11.0))
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    ShredderBadge::new(&format!("{item_count}"))
+                        .accent(ShredderAccent::Blue)
+                        .show(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if can_group
+                            && ShredderPillButton::new("Group (J)")
+                                .accent(ShredderAccent::Blue)
+                                .height(22.0)
+                                .show(ui)
+                                .clicked()
+                        {
+                            match sk.group_selection() {
+                                Ok(msg) => toast_msg = Some((msg, ShredderAccent::Green)),
+                                Err(err) => toast_msg = Some((err.to_owned(), ShredderAccent::Blue)),
+                            }
+                        }
+                    });
+                });
+
+                let list_avail_h = (body_rect.height() * 0.34).clamp(108.0, 220.0);
+                Frame::NONE
+                    .fill(pal.card_bottom)
+                    .corner_radius(CornerRadius::from(14.0))
+                    .inner_margin(Margin::same(8))
+                    .stroke(Stroke::NONE)
+                    .show(ui, |ui| {
+                        let box_w = (content_w - 16.0).max(110.0);
+                        ui.set_min_size(vec2(box_w, (list_avail_h - 16.0).max(70.0)));
+                        ui.set_max_size(vec2(box_w, (list_avail_h - 16.0).max(70.0)));
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("sketch_items_tree_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let inner_w = ui.available_width().max(100.0);
+                                ui.set_min_width(inner_w);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+
+                                if item_count == 0 {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Use Draw to click & place points in 3D",
+                                        )
+                                        .font(text_font(11.0))
+                                        .color(pal.text_muted),
+                                    );
+                                } else {
+                                    render_sketch_items_tree(ui, inner_w, sk, &mut toast_msg);
+                                }
+                            });
+                    });
+
+                shredder_divider(ui);
+                render_contextual_bottom_strip(
+                    ui,
+                    content_w,
+                    sk,
+                    &mut toast_msg,
+                    &mut blend_req,
+                );
+            }
         },
     );
 
-    tool.snap_enabled = snap_enabled;
-    tool.snap_to_grid = snap_to_grid;
+    tool.snap_masks = snap_masks;
+    if align_plane_req.is_some() {
+        tool.pending_align_to_plane = align_plane_req;
+    }
+    if blend_req {
+        tool.pending_blend_requested = true;
+    }
     if let Some((msg, acc)) = toast_msg {
         tool.push_toast(msg, acc);
     }
@@ -566,6 +787,702 @@ fn render_sketch_right_card(
     } else if cancelled {
         tool.cancel_sketch_requested = true;
     }
+}
+
+fn render_sketch_constraints_section(
+    ui: &mut egui::Ui,
+    content_w: f32,
+    body_h: f32,
+    sk: &mut SketchDraftSession,
+    toast_msg: &mut Option<(String, ShredderAccent)>,
+) {
+    let pal = active_palette(ui.ctx());
+    let c_count = sk.data.constraints.len();
+    let anchors = sk.effective_ruler_anchors();
+
+    ui.horizontal(|ui| {
+        ui.set_width(content_w);
+        ui.label(
+            egui::RichText::new("SKETCH CONSTRAINTS")
+                .font(text_font(11.0))
+                .strong()
+                .color(pal.text_muted),
+        );
+        ShredderBadge::new(&format!("{c_count}"))
+            .accent(ShredderAccent::Blue)
+            .show(ui);
+    });
+
+    let list_avail_h = (body_h * 0.28).clamp(88.0, 190.0);
+    let mut clicked_cn: Option<u64> = None;
+    let mut delete_cn: Option<u64> = None;
+    let cn_snap = sk.data.constraints.clone();
+    let cn_order: Vec<u64> = cn_snap.iter().map(|c| c.id).collect();
+    let mod_shift = ui.input(|i| i.modifiers.shift);
+    let mod_ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+
+    Frame::NONE
+        .fill(pal.card_bottom)
+        .corner_radius(CornerRadius::from(14.0))
+        .inner_margin(Margin::same(8))
+        .stroke(Stroke::NONE)
+        .show(ui, |ui| {
+            let box_w = (content_w - 16.0).max(110.0);
+            ui.set_min_size(vec2(box_w, (list_avail_h - 16.0).max(60.0)));
+            ui.set_max_size(vec2(box_w, (list_avail_h - 16.0).max(60.0)));
+
+            egui::ScrollArea::vertical()
+                .id_salt("sketch_constraints_list_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let inner_w = ui.available_width().max(100.0);
+                    ui.set_min_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    if cn_snap.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Pick 1+ Pt to Lock, 2 anchors for Dim, or 3 for Angle",
+                            )
+                            .font(text_font(11.0))
+                            .color(pal.text_muted),
+                        );
+                    } else {
+                        for (idx, cn) in cn_snap.iter().enumerate() {
+                            let is_sel = sk.selected_constraint_id == Some(cn.id)
+                                || sk.selected_constraint_ids.contains(&cn.id);
+                            let ref_tag = if cn.is_reference { " · Ref" } else { "" };
+                            let a_lbl = cn.pt_a.short_label();
+                            let b_lbl = cn.pt_b.short_label();
+                            let (row_icon, title) = match cn.kind {
+                                SketchConstraintKind::Distance => (
+                                    icons::RULER,
+                                    format!("Dim #{} · {a_lbl}-{b_lbl}{ref_tag}", idx + 1),
+                                ),
+                                SketchConstraintKind::Angle => {
+                                    let c_lbl = cn
+                                        .pt_c
+                                        .unwrap_or(ConstraintAnchor::Point(0))
+                                        .short_label();
+                                    (
+                                        icons::RULER,
+                                        format!(
+                                            "Angle #{} · {a_lbl}-{b_lbl}-{c_lbl}{ref_tag}",
+                                            idx + 1
+                                        ),
+                                    )
+                                }
+                                SketchConstraintKind::Fixed => (
+                                    icons::LOCK,
+                                    format!("Lock #{} · {a_lbl}{ref_tag}", idx + 1),
+                                ),
+                            };
+                            let (_exp, row_resp, rm_clicked, _) = paint_group_header_row(
+                                ui,
+                                inner_w,
+                                ("cn_row", cn.id),
+                                false,
+                                row_icon,
+                                &title,
+                                false,
+                                is_sel,
+                                true,
+                            );
+                            if rm_clicked {
+                                delete_cn = Some(cn.id);
+                            } else if row_resp.clicked() {
+                                clicked_cn = Some(cn.id);
+                            }
+                        }
+                    }
+                });
+        });
+
+    if let Some(cid) = delete_cn {
+        for cn in &mut sk.data.constraints {
+            for ch in [
+                ConstraintChannel::Direct,
+                ConstraintChannel::X,
+                ConstraintChannel::Y,
+                ConstraintChannel::Z,
+                ConstraintChannel::Angle,
+            ] {
+                if cn.ref_for_channel(ch).is_some_and(|r| r.source_id == cid) {
+                    cn.set_ref_for_channel(ch, None);
+                }
+            }
+        }
+        sk.data.constraints.retain(|c| c.id != cid);
+        sk.selected_constraint_ids.retain(|&id| id != cid);
+        if sk.selected_constraint_id == Some(cid) {
+            if let Some(&next_id) = sk.selected_constraint_ids.last() {
+                let ids = sk.selected_constraint_ids.clone();
+                sk.select_constraint(next_id);
+                sk.selected_constraint_ids = ids;
+            } else {
+                sk.clear_selection();
+            }
+        }
+        *toast_msg = Some(("Constraint removed".to_owned(), ShredderAccent::Blue));
+    } else if let Some(cid) = clicked_cn {
+        if let Some((dst_id, dst_ch)) = sk.picking_constraint_driver {
+            match sk.data.link_constraint_channel(dst_id, dst_ch, cid) {
+                Ok(src_ch) => {
+                    sk.data.sync_pinned_points(Vec3::Z);
+                    sk.picking_constraint_driver = None;
+                    sk.select_constraint(dst_id);
+                    *toast_msg = Some((
+                        format!(
+                            "Linked {} to constraint ({})",
+                            dst_ch.short_label(),
+                            src_ch.short_label()
+                        ),
+                        ShredderAccent::Green,
+                    ));
+                }
+                Err(err) => {
+                    sk.picking_constraint_driver = None;
+                    *toast_msg = Some((err.to_owned(), ShredderAccent::Blue));
+                }
+            }
+        } else {
+            sk.select_constraint_in_list(&cn_order, cid, mod_shift, mod_ctrl);
+        }
+    }
+
+    shredder_divider(ui);
+
+    // --- CONSTRAINT SETTINGS ---
+    let in_plane = sk.data.support.frame().is_some();
+
+    Frame::NONE
+        .fill(pal.card_bottom.gamma_multiply(0.95))
+        .corner_radius(CornerRadius::from(12.0))
+        .inner_margin(Margin::same(8))
+        .stroke(Stroke::NONE)
+        .show(ui, |ui| {
+            let inner_w = (content_w - 16.0).max(100.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            let can_create_dim = anchors.len() == 2
+                && sk
+                    .data
+                    .find_existing_distance_constraint(anchors[0], anchors[1])
+                    .is_none();
+            let can_create_ang = anchors.len() == 3
+                && sk
+                    .data
+                    .find_existing_angle_constraint(anchors[0], anchors[1], anchors[2])
+                    .is_none();
+            let add_btn_lbl = if can_create_dim {
+                Some("+ Dis (Enter)")
+            } else if can_create_ang {
+                Some("+ Angle (Enter)")
+            } else {
+                None
+            };
+            let has_selected_vertex = anchors.iter().any(|a| a.point_idx().is_some())
+                || !sk.selected_points.is_empty();
+
+            let Some(sel_cid) = sk.selected_constraint_id else {
+                ui.label(
+                    egui::RichText::new("CONSTRAINT SETTINGS")
+                        .font(text_font(10.5))
+                        .strong()
+                        .color(pal.text_muted),
+                );
+                if add_btn_lbl.is_some() || has_selected_vertex {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        if let Some(lbl) = add_btn_lbl
+                            && ShredderPillButton::new(lbl)
+                                .accent(ShredderAccent::Green)
+                                .height(22.0)
+                                .show(ui)
+                                .clicked()
+                        {
+                            match sk.create_constraint_from_selection() {
+                                Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
+                                Err(e) => *toast_msg = Some((e.to_owned(), ShredderAccent::Blue)),
+                            }
+                        }
+                        if has_selected_vertex
+                            && ShredderPillButton::new("Fix Position")
+                                .icon(icons::LOCK)
+                                .accent(ShredderAccent::Blue)
+                                .height(22.0)
+                                .show(ui)
+                                .on_hover_text("Lock selected vertex(es) at their current coordinates")
+                                .clicked()
+                        {
+                            match sk.create_fixed_from_selection() {
+                                Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
+                                Err(e) => *toast_msg = Some((e.to_owned(), ShredderAccent::Blue)),
+                            }
+                        }
+                    });
+                }
+                let hint = match anchors.len() {
+                    0 => "Click 1 to select, Shift-click 2 for Dis or 3 for Angle",
+                    1 => "Click Fix Position, or Shift-click more anchors for Dis/Angle",
+                    2 => "Click + Dis (Enter), press Enter, or Fix Position",
+                    _ => "Click + Angle (Enter), press Enter, or Fix Position",
+                };
+                ui.label(
+                    egui::RichText::new(hint)
+                        .font(text_font(11.0))
+                        .color(pal.text_muted),
+                );
+                return;
+            };
+
+            let Some(mut cn) = sk
+                .data
+                .constraints
+                .iter()
+                .find(|c| c.id == sel_cid)
+                .cloned()
+            else {
+                sk.selected_constraint_id = None;
+                return;
+            };
+
+            let hdr = match cn.kind {
+                SketchConstraintKind::Distance => format!(
+                    "DIS · {} - {}",
+                    cn.pt_a.short_label(),
+                    cn.pt_b.short_label()
+                ),
+                SketchConstraintKind::Angle => format!(
+                    "ANGLE · {} - {} - {}",
+                    cn.pt_a.short_label(),
+                    cn.pt_b.short_label(),
+                    cn.pt_c.unwrap_or(ConstraintAnchor::Point(0)).short_label()
+                ),
+                SketchConstraintKind::Fixed => format!("FIX POS · {}", cn.pt_a.short_label()),
+            };
+            ui.label(
+                egui::RichText::new(hdr)
+                    .font(text_font(10.5))
+                    .strong()
+                    .color(pal.text_muted),
+            );
+            if add_btn_lbl.is_some() || has_selected_vertex {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    if let Some(lbl) = add_btn_lbl
+                        && ShredderPillButton::new(lbl)
+                            .accent(ShredderAccent::Green)
+                            .height(20.0)
+                            .show(ui)
+                            .clicked()
+                    {
+                        match sk.create_constraint_from_selection() {
+                            Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
+                            Err(e) => *toast_msg = Some((e.to_owned(), ShredderAccent::Blue)),
+                        }
+                    }
+                    if has_selected_vertex
+                        && ShredderPillButton::new("Fix Position")
+                            .icon(icons::LOCK)
+                            .accent(ShredderAccent::Blue)
+                            .height(20.0)
+                            .show(ui)
+                            .on_hover_text("Lock selected vertex(es) at their current coordinates")
+                            .clicked()
+                    {
+                        match sk.create_fixed_from_selection() {
+                            Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
+                            Err(e) => *toast_msg = Some((e.to_owned(), ShredderAccent::Blue)),
+                        }
+                    }
+                });
+            }
+
+            if sk.picking_constraint_driver.is_some_and(|(id, _)| id == cn.id) {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Pick dimension in 3D or list...")
+                            .font(text_font(10.5))
+                            .color(pal.accent_primary),
+                    );
+                    if ShredderPillButton::new("Cancel")
+                        .accent(ShredderAccent::Red)
+                        .height(20.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        sk.picking_constraint_driver = None;
+                    }
+                });
+            }
+
+            let mut solve_needed = false;
+            let mut changed = false;
+            let mut picking_req = sk.picking_constraint_driver;
+
+            let dropper_width = |picking: Option<(u64, ConstraintChannel)>,
+                                 cn_id: u64,
+                                 ch: ConstraintChannel,
+                                 ref_opt: Option<crate::cad_sketch::ConstraintValueRef>|
+             -> f32 {
+                if picking == Some((cn_id, ch)) {
+                    82.0
+                } else if ref_opt.is_some() {
+                    68.0
+                } else {
+                    58.0
+                }
+            };
+            let render_dropper = |ui: &mut egui::Ui,
+                                  ch: ConstraintChannel,
+                                  ref_opt: Option<crate::cad_sketch::ConstraintValueRef>,
+                                  picking: &mut Option<(u64, ConstraintChannel)>,
+                                  cn_slot: &mut crate::cad_sketch::SketchConstraint,
+                                  did_change: &mut bool,
+                                  need_solve: &mut bool,
+                                  toast: &mut Option<(String, ShredderAccent)>| {
+                let is_picking = *picking == Some((cn_slot.id, ch));
+                let is_linked = ref_opt.is_some();
+                let (btn_lbl, btn_accent, tip) = if is_picking {
+                    (
+                        "Picking...".to_owned(),
+                        ShredderAccent::Blue,
+                        "Picking target dimension... (click again or Esc to cancel)".to_owned(),
+                    )
+                } else if let Some(rv) = ref_opt {
+                    let n = cn_order
+                        .iter()
+                        .position(|&id| id == rv.source_id)
+                        .map_or(0, |i| i + 1);
+                    (
+                        format!("Ref #{n}"),
+                        ShredderAccent::Green,
+                        format!(
+                            "Linked to Constraint #{n} ({}) · Click to unlink",
+                            rv.source_channel.short_label()
+                        ),
+                    )
+                } else {
+                    (
+                        "Pick".to_owned(),
+                        ShredderAccent::Blue,
+                        "Pick another dimension arrow/pill or list item to instance".to_owned(),
+                    )
+                };
+                let resp = ShredderPillButton::new(&btn_lbl)
+                    .icon(icons::EYEDROPPER)
+                    .accent(btn_accent)
+                    .selected(is_picking || is_linked)
+                    .height(26.0)
+                    .show(ui)
+                    .on_hover_text(tip);
+                if resp.clicked() {
+                    if is_picking {
+                        *picking = None;
+                    } else if is_linked {
+                        cn_slot.set_ref_for_channel(ch, None);
+                        *did_change = true;
+                        *need_solve = !cn_slot.is_reference;
+                        *toast = Some(("Unlinked dimension reference".to_owned(), ShredderAccent::Blue));
+                    } else {
+                        *picking = Some((cn_slot.id, ch));
+                        *toast = Some((
+                            "Dropper active · Click another dimension arrow, pill, or list row".to_owned(),
+                            ShredderAccent::Blue,
+                        ));
+                    }
+                }
+            };
+
+            match cn.kind {
+                SketchConstraintKind::Distance => {
+                    let mode_label = if in_plane {
+                        "Direct (Radii) instead of Local X/Y"
+                    } else {
+                        "Direct (Radii)"
+                    };
+                    if ShredderCheckbox::new(&mut cn.direct, mode_label)
+                        .box_size(16.0)
+                        .show(ui)
+                        .changed()
+                    {
+                        let pts = sk.data.vec3_points();
+                        if let (Some(pa), Some(pb)) = (
+                            sk.data.resolve_anchor_pos(cn.pt_a, &pts),
+                            sk.data.resolve_anchor_pos(cn.pt_b, &pts),
+                        ) {
+                            let d = pb - pa;
+                            if cn.direct {
+                                cn.target_direct = d.length().max(0.0);
+                            } else {
+                                let (ax_x, ax_y, ax_z) = sk.data.constraint_local_axes();
+                                cn.target_x = d.dot(ax_x);
+                                cn.target_y = d.dot(ax_y);
+                                cn.target_z = d.dot(ax_z);
+                                if in_plane {
+                                    cn.enable_x = true;
+                                    cn.enable_y = true;
+                                    cn.enable_z = false;
+                                }
+                            }
+                        }
+                        changed = true;
+                        solve_needed = !cn.is_reference;
+                    }
+
+                    if cn.direct {
+                        let ref_d = cn.ref_direct;
+                        let drop_btn_w =
+                            dropper_width(picking_req, cn.id, ConstraintChannel::Direct, ref_d);
+                        let field_w = (inner_w - drop_btn_w - 6.0).max(52.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add_enabled_ui(ref_d.is_none(), |ui| {
+                                if ShredderNumberField::new(&mut cn.target_direct)
+                                    .prefix("Dis ")
+                                    .unit("mm")
+                                    .range(0.0, 10000.0)
+                                    .speed(0.02)
+                                    .decimals(2)
+                                    .width(field_w)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .changed()
+                                {
+                                    changed = true;
+                                    solve_needed = !cn.is_reference;
+                                }
+                            });
+                            render_dropper(
+                                ui,
+                                ConstraintChannel::Direct,
+                                ref_d,
+                                &mut picking_req,
+                                &mut cn,
+                                &mut changed,
+                                &mut solve_needed,
+                                toast_msg,
+                            );
+                        });
+                        if cn.target_direct <= 1e-5 {
+                            ui.label(
+                                egui::RichText::new("0.00 = Coincident parametric snap")
+                                    .font(text_font(10.0))
+                                    .color(pal.accent_primary),
+                            );
+                        }
+                    } else {
+                        let x_lbl = if in_plane { "X*" } else { "X" };
+                        let y_lbl = if in_plane { "Y*" } else { "Y" };
+                        let ref_x = cn.ref_x;
+                        let ref_y = cn.ref_y;
+                        let ref_z = cn.ref_z;
+
+                        let dw_x = dropper_width(picking_req, cn.id, ConstraintChannel::X, ref_x);
+                        let dw_y = dropper_width(picking_req, cn.id, ConstraintChannel::Y, ref_y);
+                        let dw_z = dropper_width(picking_req, cn.id, ConstraintChannel::Z, ref_z);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let nw = (inner_w - 34.0 - dw_x - 10.0).max(46.0);
+                            changed |= ShredderCheckbox::new(&mut cn.enable_x, x_lbl)
+                                .box_size(16.0)
+                                .show(ui)
+                                .changed();
+                            ui.add_enabled_ui(cn.enable_x && ref_x.is_none(), |ui| {
+                                changed |= ShredderNumberField::new(&mut cn.target_x)
+                                    .unit("mm")
+                                    .speed(0.02)
+                                    .decimals(2)
+                                    .width(nw)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .changed();
+                            });
+                            render_dropper(
+                                ui,
+                                ConstraintChannel::X,
+                                ref_x,
+                                &mut picking_req,
+                                &mut cn,
+                                &mut changed,
+                                &mut solve_needed,
+                                toast_msg,
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let nw = (inner_w - 34.0 - dw_y - 10.0).max(46.0);
+                            changed |= ShredderCheckbox::new(&mut cn.enable_y, y_lbl)
+                                .box_size(16.0)
+                                .show(ui)
+                                .changed();
+                            ui.add_enabled_ui(cn.enable_y && ref_y.is_none(), |ui| {
+                                changed |= ShredderNumberField::new(&mut cn.target_y)
+                                    .unit("mm")
+                                    .speed(0.02)
+                                    .decimals(2)
+                                    .width(nw)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .changed();
+                            });
+                            render_dropper(
+                                ui,
+                                ConstraintChannel::Y,
+                                ref_y,
+                                &mut picking_req,
+                                &mut cn,
+                                &mut changed,
+                                &mut solve_needed,
+                                toast_msg,
+                            );
+                        });
+                        if !in_plane {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let nw = (inner_w - 34.0 - dw_z - 10.0).max(46.0);
+                                changed |= ShredderCheckbox::new(&mut cn.enable_z, "Z")
+                                    .box_size(16.0)
+                                    .show(ui)
+                                    .changed();
+                                ui.add_enabled_ui(cn.enable_z && ref_z.is_none(), |ui| {
+                                    changed |= ShredderNumberField::new(&mut cn.target_z)
+                                        .unit("mm")
+                                        .speed(0.02)
+                                        .decimals(2)
+                                        .width(nw)
+                                        .height(26.0)
+                                        .show(ui)
+                                        .changed();
+                                });
+                                render_dropper(
+                                    ui,
+                                    ConstraintChannel::Z,
+                                    ref_z,
+                                    &mut picking_req,
+                                    &mut cn,
+                                    &mut changed,
+                                    &mut solve_needed,
+                                    toast_msg,
+                                );
+                            });
+                        }
+                        if changed {
+                            solve_needed = !cn.is_reference;
+                        }
+                    }
+                }
+                SketchConstraintKind::Angle => {
+                    let ref_a = cn.ref_angle;
+                    let drop_w =
+                        dropper_width(picking_req, cn.id, ConstraintChannel::Angle, ref_a);
+                    let field_w = (inner_w - drop_w - 6.0).max(52.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_enabled_ui(ref_a.is_none(), |ui| {
+                            if ShredderNumberField::new(&mut cn.target_angle_deg)
+                                .prefix("Angle ")
+                                .unit("°")
+                                .range(-3600.0, 3600.0)
+                                .speed(0.5)
+                                .decimals(1)
+                                .width(field_w)
+                                .height(26.0)
+                                .show(ui)
+                                .changed()
+                            {
+                                cn.target_angle_deg = normalize_angle_360(cn.target_angle_deg);
+                                changed = true;
+                                solve_needed = !cn.is_reference;
+                            }
+                        });
+                        render_dropper(
+                            ui,
+                            ConstraintChannel::Angle,
+                            ref_a,
+                            &mut picking_req,
+                            &mut cn,
+                            &mut changed,
+                            &mut solve_needed,
+                            toast_msg,
+                        );
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        let inv_lbl = if cn.inverted {
+                            "Inverted (CW)"
+                        } else {
+                            "Invert (Conjugate)"
+                        };
+                        if ShredderPillButton::new(inv_lbl)
+                            .icon(icons::ARROW_COUNTER_CLOCKWISE)
+                            .accent(ShredderAccent::Blue)
+                            .selected(cn.inverted)
+                            .height(22.0)
+                            .show(ui)
+                            .on_hover_text("Flip angle to conjugate (360° - θ) sweeping in the opposite direction")
+                            .clicked()
+                        {
+                            cn.target_angle_deg = normalize_angle_360(360.0 - cn.target_angle_deg);
+                            cn.inverted = !cn.inverted;
+                            changed = true;
+                        }
+                    });
+                }
+                SketchConstraintKind::Fixed => {
+                    ui.label(
+                        egui::RichText::new("Locked Coordinates")
+                            .font(text_font(10.5))
+                            .color(pal.text_muted),
+                    );
+                    let f_w = inner_w.max(64.0);
+                    for (axis_lbl, idx) in [("X ", 0usize), ("Y ", 1usize), ("Z ", 2usize)] {
+                        if ShredderNumberField::new(&mut cn.fixed_pos[idx])
+                            .prefix(axis_lbl)
+                            .unit("mm")
+                            .speed(0.02)
+                            .decimals(3)
+                            .width(f_w)
+                            .height(24.0)
+                            .show(ui)
+                            .changed()
+                        {
+                            cn.fixed_pos = sk
+                                .data
+                                .support
+                                .project_point(Vec3::from_array(cn.fixed_pos))
+                                .to_array();
+                            changed = true;
+                            solve_needed = !cn.is_reference;
+                        }
+                    }
+                }
+            }
+
+            if ShredderCheckbox::new(&mut cn.is_reference, "Reference (Arrow Only)")
+                .box_size(16.0)
+                .show(ui)
+                .changed()
+            {
+                changed = true;
+                solve_needed = !cn.is_reference;
+            }
+
+            sk.picking_constraint_driver = picking_req;
+            if changed
+                && let Some(slot) = sk.data.constraints.iter_mut().find(|c| c.id == sel_cid)
+            {
+                *slot = cn;
+                if solve_needed {
+                    sk.data.solve_constraints(&[]);
+                    sk.data.sync_pinned_points(Vec3::Z);
+                }
+            }
+        });
 }
 
 fn render_sketch_items_tree(
@@ -581,20 +1498,19 @@ fn render_sketch_items_tree(
         .data_mut(|d| d.get_temp::<Option<ReorderDragState>>(drag_mem_id).flatten());
     let primary_down = ui.input(|i| i.pointer.primary_down());
     let ptr_pos = ui.input(|i| i.pointer.interact_pos());
-    let additive = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl);
+    let shift = ui.input(|i| i.modifiers.shift);
+    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
 
     let split_snapshot = sk.data.splits.clone();
     let blend_snapshot = sk.data.blends.clone();
     let seg_snapshot = sk.data.segments.clone();
     let open_pts = sk.data.open_point_indices();
 
+    let mut visible_rows: Vec<(String, TreeRowKey)> = Vec::new();
     let mut toggle_split_expand: Option<u64> = None;
+    let mut toggle_blend_expand: Option<u64> = None;
     let mut toggle_seg_expand: Option<u64> = None;
-    let mut clicked_split: Option<u64> = None;
-    let mut clicked_split_piece: Option<(u64, usize)> = None;
-    let mut clicked_blend: Option<u64> = None;
-    let mut clicked_seg: Option<u64> = None;
-    let mut clicked_point: Option<usize> = None;
+    let mut clicked_row: Option<(usize, String, TreeRowKey)> = None;
     let mut ungroup_split: Option<u64> = None;
     let mut ungroup_blend: Option<u64> = None;
     let mut remove_seg: Option<u64> = None;
@@ -610,6 +1526,9 @@ fn render_sketch_items_tree(
 
     // 1. Splits (flat top-level items with pieces & marks)
     for (si, sp) in split_snapshot.iter().enumerate() {
+        let sp_ctx = format!("sp:{}", sp.id);
+        let sp_row_idx = visible_rows.len();
+        visible_rows.push((sp_ctx.clone(), TreeRowKey::Split(sp.id)));
         let sp_sel = sk.selection_focus == SketchSelectionFocus::Split(sp.id)
             || matches!(
                 sk.selection_focus,
@@ -638,11 +1557,14 @@ fn render_sketch_items_tree(
         } else if rm_clicked {
             ungroup_split = Some(sp.id);
         } else if row_resp.clicked() {
-            clicked_split = Some(sp.id);
+            clicked_row = Some((sp_row_idx, sp_ctx, TreeRowKey::Split(sp.id)));
         }
 
         if sp.expanded {
             for p_i in 0..piece_cnt {
+                let pc_ctx = format!("spc:{}:{p_i}", sp.id);
+                let pc_row_idx = visible_rows.len();
+                visible_rows.push((pc_ctx.clone(), TreeRowKey::SplitPiece(sp.id, p_i)));
                 let p_sel = sk.selected_split_pieces.contains(&(sp.id, p_i))
                     || sk.selection_focus
                         == SketchSelectionFocus::SplitPiece {
@@ -679,12 +1601,19 @@ fn render_sketch_items_tree(
                         pal.text_primary,
                     );
                     if resp.clicked() {
-                        clicked_split_piece = Some((sp.id, p_i));
+                        clicked_row = Some((
+                            pc_row_idx,
+                            pc_ctx,
+                            TreeRowKey::SplitPiece(sp.id, p_i),
+                        ));
                     }
                 });
             }
             if !sp.marks.is_empty() {
-                for m in &sp.marks {
+                for (mi, m) in sp.marks.iter().enumerate() {
+                    let mk_ctx = format!("mk:{}:{mi}:{}", sp.id, m.point_idx);
+                    let mk_row_idx = visible_rows.len();
+                    visible_rows.push((mk_ctx.clone(), TreeRowKey::Point(m.point_idx)));
                     let row_w = (width - 14.0).max(80.0);
                     let pt_sel = sk.selected_points.contains(&m.point_idx)
                         && sk.selection_focus == SketchSelectionFocus::Points;
@@ -711,12 +1640,16 @@ fn render_sketch_items_tree(
                             pal.text_muted,
                         );
                         if resp.clicked() {
-                            clicked_point = Some(m.point_idx);
+                            clicked_row =
+                                Some((mk_row_idx, mk_ctx, TreeRowKey::Point(m.point_idx)));
                         }
                     });
                 }
             } else {
-                for &pi in &sp.split_points {
+                for (mi, &pi) in sp.split_points.iter().enumerate() {
+                    let mk_ctx = format!("mk:{}:{mi}:{pi}", sp.id);
+                    let mk_row_idx = visible_rows.len();
+                    visible_rows.push((mk_ctx.clone(), TreeRowKey::Point(pi)));
                     let t_val = sk.data.point_pins.get(&pi).map(|p| p.t).unwrap_or(0.5);
                     let row_w = (width - 14.0).max(80.0);
                     let pt_sel = sk.selected_points.contains(&pi)
@@ -743,7 +1676,7 @@ fn render_sketch_items_tree(
                             pal.text_muted,
                         );
                         if resp.clicked() {
-                            clicked_point = Some(pi);
+                            clicked_row = Some((mk_row_idx, mk_ctx, TreeRowKey::Point(pi)));
                         }
                     });
                 }
@@ -751,8 +1684,11 @@ fn render_sketch_items_tree(
         }
     }
 
-    // 2. Blend Curves (flat, pure-reference objects)
+    // 2. Blend Curves (with owned Endpoint 1 & Endpoint 2 vertices)
     for (bi, bl) in blend_snapshot.iter().enumerate() {
+        let bl_ctx = format!("bl:{}", bl.id);
+        let bl_row_idx = visible_rows.len();
+        visible_rows.push((bl_ctx.clone(), TreeRowKey::Blend(bl.id)));
         let bl_sel = sk.selection_focus == SketchSelectionFocus::Blend(bl.id);
         let title = format!(
             "Blend #{} · G{}/G{} ({:.0}%->{:.0}%)",
@@ -762,27 +1698,79 @@ fn render_sketch_items_tree(
             bl.t_a * 100.0,
             bl.t_b * 100.0
         );
-        let (_, row_resp, rm_clicked, _) = paint_group_header_row(
+        let (exp_clicked, row_resp, rm_clicked, _) = paint_group_header_row(
             ui,
             width,
             ("bl_row", bl.id),
-            false,
+            bl.expanded,
             icons::BEZIER_CURVE,
             &title,
             false,
             bl_sel,
             false,
         );
-        if rm_clicked {
+        if exp_clicked {
+            toggle_blend_expand = Some(bl.id);
+        } else if rm_clicked {
             ungroup_blend = Some(bl.id);
         } else if row_resp.clicked() {
-            clicked_blend = Some(bl.id);
+            clicked_row = Some((bl_row_idx, bl_ctx, TreeRowKey::Blend(bl.id)));
+        }
+
+        if bl.expanded {
+            for (side_idx, (ep_opt, t_val)) in [(bl.pt_a, bl.t_a), (bl.pt_b, bl.t_b)].into_iter().enumerate() {
+                let Some(pi) = ep_opt.filter(|&i| i < sk.data.points.len()) else {
+                    continue;
+                };
+                let ep_ctx = format!("bep:{}:{side_idx}:{pi}", bl.id);
+                let ep_row_idx = visible_rows.len();
+                visible_rows.push((ep_ctx.clone(), TreeRowKey::Point(pi)));
+                let pt_sel = sk.selected_points.contains(&pi)
+                    && sk.selection_focus == SketchSelectionFocus::Points;
+                let row_w = (width - 14.0).max(80.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let bg = if pt_sel {
+                        lerp_color(pal.surface_hover, pal.accent_primary, 0.25)
+                    } else if resp.hovered() {
+                        pal.surface_hover
+                    } else {
+                        pal.surface.gamma_multiply(0.32)
+                    };
+                    ui.painter().rect_filled(rect, CornerRadius::from(6.0), bg);
+                    let lg = ui.painter().layout_no_wrap(
+                        format!(
+                            "End {} · Pt {} · {:.0}%",
+                            side_idx + 1,
+                            pi + 1,
+                            t_val * 100.0
+                        ),
+                        text_font(11.0),
+                        if pt_sel { pal.text_primary } else { pal.text_muted },
+                    );
+                    ui.painter().galley(
+                        pos2(rect.left() + 10.0, rect.center().y - lg.size().y * 0.5),
+                        lg,
+                        if pt_sel { pal.text_primary } else { pal.text_muted },
+                    );
+                    if resp.clicked() {
+                        clicked_row = Some((ep_row_idx, ep_ctx, TreeRowKey::Point(pi)));
+                    }
+                });
+            }
         }
     }
 
     // 3. Flat Point Groups (supports reorder, drag-into from Open or Group A -> x2, replace -> x2)
     let mut group_box_rects: Vec<Rect> = Vec::new();
     for (gi, seg) in seg_snapshot.iter().enumerate() {
+        let seg_ctx = format!("gr:{}", seg.id);
+        let seg_row_idx = visible_rows.len();
+        visible_rows.push((seg_ctx.clone(), TreeRowKey::Group(seg.id)));
         let seg_sel = sk.selected_group_ids.contains(&seg.id)
             || sk.selection_focus == SketchSelectionFocus::Group(seg.id);
         let eff_kind = seg.effective_kind();
@@ -816,7 +1804,7 @@ fn render_sketch_items_tree(
         } else if rm_clicked {
             remove_seg = Some(seg.id);
         } else if row_resp.clicked() {
-            clicked_seg = Some(seg.id);
+            clicked_row = Some((seg_row_idx, seg_ctx, TreeRowKey::Group(seg.id)));
         }
 
         let children_rect_opt = if seg.expanded {
@@ -827,7 +1815,8 @@ fn render_sketch_items_tree(
                 14.0,
                 sk,
                 &mut drag_state,
-                &mut clicked_point,
+                &mut visible_rows,
+                &mut clicked_row,
                 &mut drop_action,
                 primary_down,
                 ptr_pos,
@@ -923,6 +1912,9 @@ fn render_sketch_items_tree(
 
     // 4. Loose Open Points (not inside any Point Group — draggable into any Group!)
     for &pt_idx in &open_pts {
+        let op_ctx = format!("op:{pt_idx}");
+        let op_row_idx = visible_rows.len();
+        visible_rows.push((op_ctx.clone(), TreeRowKey::Point(pt_idx)));
         let pt_sel = sk.selected_points.contains(&pt_idx)
             && sk.selection_focus == SketchSelectionFocus::Points;
         let is_dragged = open_drag_pt == Some(pt_idx);
@@ -991,7 +1983,7 @@ fn render_sketch_items_tree(
             pal.text_muted,
         );
         if resp.clicked() {
-            clicked_point = Some(pt_idx);
+            clicked_row = Some((op_row_idx, op_ctx, TreeRowKey::Point(pt_idx)));
         }
     }
 
@@ -1005,6 +1997,11 @@ fn render_sketch_items_tree(
         && let Some(sp) = sk.data.splits.iter_mut().find(|s| s.id == sid)
     {
         sp.expanded = !sp.expanded;
+    }
+    if let Some(bid) = toggle_blend_expand
+        && let Some(bl) = sk.data.blends.iter_mut().find(|b| b.id == bid)
+    {
+        bl.expanded = !bl.expanded;
     }
     if let Some(sid) = toggle_seg_expand
         && let Some(sg) = sk.data.segments.iter_mut().find(|s| s.id == sid)
@@ -1027,9 +2024,7 @@ fn render_sketch_items_tree(
     if let Some(bid) = ungroup_blend
         && sk.data.ungroup_blend(bid)
     {
-        if sk.selection_focus == SketchSelectionFocus::Blend(bid) {
-            sk.selection_focus = SketchSelectionFocus::None;
-        }
+        sk.clear_selection();
         *toast_msg = Some(("Blend removed".to_owned(), ShredderAccent::Blue));
     }
     if let Some(sid) = remove_seg
@@ -1097,22 +2092,138 @@ fn render_sketch_items_tree(
                 }
             }
         }
-    } else if let Some(sid) = clicked_split {
-        sk.select_split(sid);
-        sk.subtool = SketchSubtool::Select;
-    } else if let Some((sid, p_idx)) = clicked_split_piece {
-        sk.select_split_piece(sid, p_idx, additive);
-        sk.subtool = SketchSubtool::Select;
-    } else if let Some(bid) = clicked_blend {
-        sk.select_blend(bid);
-        sk.subtool = SketchSubtool::Select;
-    } else if let Some(sid) = clicked_seg {
-        sk.select_group(sid, additive);
-        sk.subtool = SketchSubtool::Select;
-    } else if let Some(pi) = clicked_point {
-        sk.toggle_point_selection(pi, additive);
-        sk.subtool = SketchSubtool::Select;
+    } else if let Some((row_idx, ctx_id, key)) = clicked_row {
+        apply_sketch_tree_click(sk, &visible_rows, row_idx, &ctx_id, key, shift, ctrl);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TreeRowKey {
+    Split(u64),
+    SplitPiece(u64, usize),
+    Blend(u64),
+    Group(u64),
+    Point(usize),
+}
+
+pub(crate) fn apply_sketch_tree_click(
+    sk: &mut SketchDraftSession,
+    visible_rows: &[(String, TreeRowKey)],
+    clicked_idx: usize,
+    clicked_ctx: &str,
+    key: TreeRowKey,
+    shift: bool,
+    ctrl: bool,
+) {
+    if shift && !visible_rows.is_empty() {
+        let anchor_idx = sk
+            .last_clicked_tree_item
+            .as_deref()
+            .and_then(|aid| visible_rows.iter().position(|(cid, _)| cid == aid))
+            .unwrap_or(clicked_idx);
+        let (lo, hi) = if anchor_idx <= clicked_idx {
+            (anchor_idx, clicked_idx)
+        } else {
+            (clicked_idx, anchor_idx)
+        };
+        let slice = &visible_rows[lo..=hi.min(visible_rows.len().saturating_sub(1))];
+        match key {
+            TreeRowKey::Point(pi) => {
+                if !ctrl {
+                    sk.selected_points.clear();
+                    sk.selected_group_ids.clear();
+                    sk.selected_chain_ids.clear();
+                    sk.selected_split_pieces.clear();
+                    sk.selected_handle = None;
+                    sk.selected_constraint_id = None;
+                    sk.selected_constraint_ids.clear();
+                }
+                for &(_, rkey) in slice {
+                    if let TreeRowKey::Point(p) = rkey
+                        && p < sk.data.points.len()
+                        && !sk.selected_points.contains(&p)
+                    {
+                        sk.selected_points.push(p);
+                    }
+                }
+                if pi < sk.data.points.len() && !sk.selected_points.contains(&pi) {
+                    sk.selected_points.push(pi);
+                }
+                sk.selected_anchors = sk
+                    .selected_points
+                    .iter()
+                    .map(|&i| ConstraintAnchor::Point(i))
+                    .collect();
+                sk.last_active_point = Some(pi);
+                sk.selection_focus = if sk.selected_points.is_empty() {
+                    SketchSelectionFocus::None
+                } else {
+                    SketchSelectionFocus::Points
+                };
+            }
+            TreeRowKey::Group(gid) => {
+                if !ctrl {
+                    sk.clear_selection();
+                }
+                for &(_, rkey) in slice {
+                    if let TreeRowKey::Group(g) = rkey
+                        && !sk.selected_group_ids.contains(&g)
+                    {
+                        sk.selected_group_ids.push(g);
+                    }
+                }
+                if !sk.selected_group_ids.contains(&gid) {
+                    sk.selected_group_ids.push(gid);
+                }
+                sk.selection_focus = SketchSelectionFocus::Group(gid);
+            }
+            TreeRowKey::SplitPiece(sid, p_idx) => {
+                if !ctrl {
+                    sk.clear_selection();
+                }
+                for &(_, rkey) in slice {
+                    if let TreeRowKey::SplitPiece(s, p) = rkey
+                        && !sk.selected_split_pieces.contains(&(s, p))
+                    {
+                        sk.selected_split_pieces.push((s, p));
+                    }
+                }
+                if !sk.selected_split_pieces.contains(&(sid, p_idx)) {
+                    sk.selected_split_pieces.push((sid, p_idx));
+                }
+                sk.selection_focus = SketchSelectionFocus::SplitPiece {
+                    split_id: sid,
+                    piece_idx: p_idx,
+                };
+            }
+            TreeRowKey::Split(sid) => sk.select_split(sid),
+            TreeRowKey::Blend(bid) => sk.select_blend(bid),
+        }
+        sk.subtool = SketchSubtool::Select;
+        return;
+    }
+
+    match key {
+        TreeRowKey::Split(sid) => {
+            if ctrl && sk.selection_focus == SketchSelectionFocus::Split(sid) {
+                sk.clear_selection();
+            } else {
+                sk.select_split(sid);
+            }
+        }
+        TreeRowKey::SplitPiece(sid, p_idx) => sk.select_split_piece(sid, p_idx, ctrl),
+        TreeRowKey::Blend(bid) => {
+            if ctrl && sk.selection_focus == SketchSelectionFocus::Blend(bid) {
+                sk.clear_selection();
+            } else {
+                sk.select_blend(bid);
+            }
+        }
+        TreeRowKey::Group(sid) => sk.select_group(sid, ctrl),
+        TreeRowKey::Point(pi) => sk.toggle_point_selection(pi, ctrl),
+    }
+    sk.last_clicked_tree_item = Some(clicked_ctx.to_owned());
+    sk.subtool = SketchSubtool::Select;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1123,7 +2234,8 @@ fn render_group_points_rows(
     indent: f32,
     sk: &SketchDraftSession,
     drag_state: &mut Option<ReorderDragState>,
-    clicked_point: &mut Option<usize>,
+    visible_rows: &mut Vec<(String, TreeRowKey)>,
+    clicked_row: &mut Option<(usize, String, TreeRowKey)>,
     drop_action: &mut Option<PointDropAction>,
     primary_down: bool,
     ptr_pos: Option<Pos2>,
@@ -1134,6 +2246,9 @@ fn render_group_points_rows(
     let row_w = (width - indent).max(80.0);
 
     for (local_i, &pt_idx) in seg.point_indices.iter().enumerate() {
+        let gp_ctx = format!("gp:{}:{local_i}:{pt_idx}", seg.id);
+        let gp_row_idx = visible_rows.len();
+        visible_rows.push((gp_ctx.clone(), TreeRowKey::Point(pt_idx)));
         let pt_sel = sk.selected_points.contains(&pt_idx)
             && sk.selection_focus == SketchSelectionFocus::Points;
         let is_dragged = drag_state.is_some_and(|d| {
@@ -1159,7 +2274,7 @@ fn render_group_points_rows(
                 });
             }
             if resp.clicked() {
-                *clicked_point = Some(pt_idx);
+                *clicked_row = Some((gp_row_idx, gp_ctx, TreeRowKey::Point(pt_idx)));
             }
 
             let bg = if is_dragged {
@@ -1468,6 +2583,7 @@ fn render_contextual_bottom_strip(
     width: f32,
     sk: &mut SketchDraftSession,
     toast_msg: &mut Option<(String, ShredderAccent)>,
+    blend_req: &mut bool,
 ) {
     let pal = active_palette(ui.ctx());
     Frame::NONE
@@ -1482,32 +2598,31 @@ fn render_contextual_bottom_strip(
             ui.spacing_mut().item_spacing.y = 6.0;
 
             let sel_edges = sk.selected_edge_refs();
-            if sel_edges.len() >= 2 && sk.selection_focus != SketchSelectionFocus::Points {
+            let total_curve_picks = sel_edges.len() + sk.selected_external_blends.len();
+            if total_curve_picks >= 2 && sk.selection_focus != SketchSelectionFocus::Points {
                 ui.label(
-                    egui::RichText::new(format!("{} CURVES SELECTED", sel_edges.len()))
+                    egui::RichText::new(format!("{total_curve_picks} CURVES SELECTED"))
                         .font(text_font(10.5))
                         .strong()
                         .color(pal.text_muted),
                 );
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                    if sel_edges.len() == 2
+                    if total_curve_picks == 2
                         && ShredderPillButton::new("Blend Curves")
                             .accent(ShredderAccent::Green)
                             .height(26.0)
                             .show(ui)
                             .clicked()
                     {
-                        match sk.create_blend_from_selection(Vec3::Z) {
-                            Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
-                            Err(e) => *toast_msg = Some((e.to_owned(), ShredderAccent::Blue)),
-                        }
+                        *blend_req = true;
                     }
-                    if ShredderPillButton::new("Construction (X)")
-                        .accent(ShredderAccent::Blue)
-                        .height(26.0)
-                        .show(ui)
-                        .clicked()
+                    if !sel_edges.is_empty()
+                        && ShredderPillButton::new("Construction (X)")
+                            .accent(ShredderAccent::Blue)
+                            .height(26.0)
+                            .show(ui)
+                            .clicked()
                         && let Some(msg) = sk.toggle_selected_construction()
                     {
                         *toast_msg = Some((msg.to_owned(), ShredderAccent::Blue));
@@ -1549,20 +2664,14 @@ fn render_contextual_bottom_strip(
                             });
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_enabled_ui(can_close, |ui| {
-                                    if ShredderSwitch::new(&mut closed).size(20.0).show(ui).changed() {
-                                        sk.data.toggle_segment_closed(gid);
-                                    }
-                                });
-                                ui.label(
-                                    egui::RichText::new("Closed")
-                                        .font(text_font(11.0))
-                                        .color(if can_close {
-                                            pal.text_primary
-                                        } else {
-                                            pal.disabled_fg
-                                        }),
-                                );
+                                if ShredderCheckbox::new(&mut closed, "Closed")
+                                    .box_size(16.0)
+                                    .enabled(can_close)
+                                    .show(ui)
+                                    .changed()
+                                {
+                                    sk.data.toggle_segment_closed(gid);
+                                }
                             });
                         });
 
@@ -1770,6 +2879,23 @@ fn render_contextual_bottom_strip(
                                     }
                                 }
                             }
+                            if sk.selected_points.len() == 2
+                                && ShredderPillButton::new("Merge (M)")
+                                    .icon(icons::GIT_MERGE)
+                                    .accent(ShredderAccent::Green)
+                                    .height(24.0)
+                                    .show(ui)
+                                    .on_hover_text("Merge Vertices (M) · Keep 1st, delete 2nd")
+                                    .clicked()
+                            {
+                                match sk.merge_selected_vertices() {
+                                    Ok(msg) => *toast_msg = Some((msg, ShredderAccent::Green)),
+                                    Err(err) => {
+                                        *toast_msg =
+                                            Some((err.to_owned(), ShredderAccent::Blue));
+                                    }
+                                }
+                            }
                             if can_split
                                 && ShredderPillButton::new("Mark Split")
                                     .accent(ShredderAccent::Green)
@@ -1795,20 +2921,61 @@ fn render_contextual_bottom_strip(
                             {
                                 *toast_msg = Some((m, ShredderAccent::Blue));
                             }
-                            if two_edges.is_some()
+                            let can_blend_pts = two_edges.is_some()
+                                || sk.selected_points.len() == 2
+                                || !sk.selected_external_blends.is_empty();
+                            if can_blend_pts
                                 && ShredderPillButton::new("Blend Curves")
                                     .accent(ShredderAccent::Green)
                                     .height(24.0)
                                     .show(ui)
                                     .clicked()
                             {
-                                match sk.create_blend_from_selection(Vec3::Z) {
-                                    Ok(m) => *toast_msg = Some((m, ShredderAccent::Green)),
-                                    Err(e) => {
-                                        *toast_msg =
-                                            Some((e.to_owned(), ShredderAccent::Blue));
-                                    }
-                                }
+                                *blend_req = true;
+                            }
+                        });
+                    }
+                    if !sk.selected_external_blends.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "CROSS-SKETCH REFS ({})",
+                                sk.selected_external_blends.len()
+                            ))
+                            .font(text_font(10.5))
+                            .strong()
+                            .color(pal.text_muted),
+                        );
+                        let ext_names: Vec<String> = sk
+                            .selected_external_blends
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| format!("{}. {}", i + 1, p.ext_ref.sketch_name))
+                            .collect();
+                        ui.label(
+                            egui::RichText::new(ext_names.join("  ->  "))
+                                .font(text_font(11.0))
+                                .color(pal.text_primary),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            if (sk.selected_external_blends.len() >= 2
+                                || !sk.selected_points.is_empty()
+                                || !sel_edges.is_empty())
+                                && ShredderPillButton::new("Blend Curves")
+                                    .accent(ShredderAccent::Green)
+                                    .height(24.0)
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                *blend_req = true;
+                            }
+                            if ShredderPillButton::new("Clear Refs")
+                                .accent(ShredderAccent::Blue)
+                                .height(24.0)
+                                .show(ui)
+                                .clicked()
+                            {
+                                sk.selected_external_blends.clear();
                             }
                         });
                     }
@@ -1895,7 +3062,7 @@ fn render_contextual_bottom_strip(
                 } => {
                     render_split_strip(ui, inner_w, split_id, Some(piece_idx), sk, toast_msg);
                 }
-                SketchSelectionFocus::None => {
+                SketchSelectionFocus::Constraint(_) | SketchSelectionFocus::None => {
                     ui.centered_and_justified(|ui| {
                         ui.label(
                             egui::RichText::new("Select a group, point, or handle")
@@ -1922,7 +3089,12 @@ fn render_point_xyzw_fields(
     let mut y = old_arr[1];
     let mut z = old_arr[2];
     let is_pinned = sk.data.is_point_pinned(pi);
-    let mut pin_t = sk.data.point_pins.get(&pi).map(|p| p.t).unwrap_or(0.5);
+    let blend_ep = sk.data.find_blend_endpoint_owner(pi);
+    let mut pin_t = if is_pinned {
+        sk.data.point_pins.get(&pi).map(|p| p.t).unwrap_or(0.5)
+    } else {
+        sk.data.blend_endpoint_t(pi).unwrap_or(0.5)
+    };
     let mut w = sk.data.point_weight(pi);
 
     let half_w = ((inner_w - 6.0) * 0.5).floor().max(54.0);
@@ -1963,7 +3135,7 @@ fn render_point_xyzw_fields(
             .height(26.0)
             .show(ui)
             .changed();
-        if is_pinned {
+        if is_pinned || blend_ep.is_some() {
             t_changed |= ShredderNumberField::new(&mut pin_t)
                 .prefix("t ")
                 .unit("")
@@ -1992,11 +3164,14 @@ fn render_point_xyzw_fields(
         let next_pos = sk.data.support.project_point(Vec3::new(x, y, z));
         if is_pinned {
             sk.data.slide_pinned_point(pi, next_pos, Vec3::Z);
+        } else if blend_ep.is_some() {
+            sk.data.slide_blend_endpoint(pi, next_pos, Vec3::Z);
         } else {
             let delta = next_pos - Vec3::from_array(old_arr);
             let sel_pts = sk.selected_points.clone();
             for s_idx in sel_pts {
                 if !sk.data.is_point_pinned(s_idx)
+                    && sk.data.find_blend_endpoint_owner(s_idx).is_none()
                     && let Some(slot) = sk.data.points.get_mut(s_idx)
                 {
                     let moved = sk
@@ -2014,8 +3189,19 @@ fn render_point_xyzw_fields(
         }
         sk.data.sync_pinned_points(Vec3::Z);
     } else if t_changed {
-        if let Some(pin) = sk.data.point_pins.get_mut(&pi) {
-            pin.t = pin_t.clamp(0.0, 1.0);
+        if is_pinned {
+            if let Some(pin) = sk.data.point_pins.get_mut(&pi) {
+                pin.t = pin_t.clamp(0.0, 1.0);
+            }
+        } else if let Some((bid, is_b)) = blend_ep
+            && let Some(bl) = sk.data.blends.iter_mut().find(|b| b.id == bid)
+        {
+            let tc = pin_t.clamp(0.0, 1.0);
+            if is_b {
+                bl.t_b = tc;
+            } else {
+                bl.t_a = tc;
+            }
         }
         sk.data.sync_pinned_points(Vec3::Z);
     }
@@ -2169,7 +3355,7 @@ fn render_blend_strip(
                 .clicked()
                 && sk.data.ungroup_blend(bid)
             {
-                sk.selection_focus = SketchSelectionFocus::None;
+                sk.clear_selection();
                 *toast_msg = Some(("Blend deleted".to_owned(), ShredderAccent::Blue));
             }
         });
@@ -2187,6 +3373,7 @@ fn render_blend_strip(
         && let Some(bl) = sk.data.blends.iter_mut().find(|b| b.id == bid)
     {
         bl.t_a = (end1_pct / 100.0).clamp(0.0, 1.0);
+        sk.data.sync_pinned_points(Vec3::Z);
     }
 
     let mut end2_pct = (bl_snap.t_b * 100.0).clamp(0.0, 100.0);
@@ -2200,6 +3387,7 @@ fn render_blend_strip(
         && let Some(bl) = sk.data.blends.iter_mut().find(|b| b.id == bid)
     {
         bl.t_b = (end2_pct / 100.0).clamp(0.0, 1.0);
+        sk.data.sync_pinned_points(Vec3::Z);
     }
 
     let half_w = ((inner_w - 6.0) * 0.5).floor().max(54.0);
@@ -2622,17 +3810,121 @@ fn render_plane_right_card(ctx: &egui::Context, right_rect: Rect, tool: &mut Act
     }
 }
 
-/// Paints 2D viewport HUD overlays: marquee box select, snap priority pill, and modal G/S/R readout.
+/// Paints 2D viewport HUD overlays: marquee box select, snap priority pill,
+/// 3D constraint dimension/angle labels, and modal G/S/R readout.
 pub fn render_viewport_tool_overlays(
     ctx: &egui::Context,
     tool: &ActiveToolState,
     bottom_bar_top_y: Option<f32>,
+    cam: Option<(&Camera, &GlobalTransform, bool, f32)>,
 ) {
     let pal = active_palette(ctx);
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Background,
         Id::new("shredder_viewport_tool_overlays"),
     ));
+
+    if let (Some((camera, cam_gtf, ortho, cam_dist)), Some(sk)) = (cam, tool.sketch_draft.as_ref()) {
+        let cam_pos = cam_gtf.translation();
+        let cam_fwd = cam_gtf.rotation() * Vec3::NEG_Z;
+        let cam_right = cam_gtf.rotation() * Vec3::X;
+        let cam_up = cam_gtf.rotation() * Vec3::Y;
+        let win_h = ctx.viewport_rect().height().max(120.0);
+        if !sk.data.constraints.is_empty() {
+            let pts = sk.data.vec3_points();
+            let fallback_n = sk.data.support.frame().map(|(_, _, _, n)| n).unwrap_or(-cam_fwd);
+            for cn in &sk.data.constraints {
+                if tool
+                    .inline_constraint_edit
+                    .as_ref()
+                    .is_some_and(|e| e.constraint_id == cn.id)
+                {
+                    continue;
+                }
+                let mid_approx = sk
+                    .data
+                    .resolve_anchor_pos(cn.pt_a, &pts)
+                    .zip(sk.data.resolve_anchor_pos(cn.pt_b, &pts))
+                    .map(|(a, b)| (a + b) * 0.5)
+                    .unwrap_or(Vec3::ZERO);
+                let px_w = world_per_pixel_at(mid_approx, cam_pos, cam_fwd, ortho, cam_dist, win_h);
+                let Some((world_p, label)) = constraint_world_label_anchor(
+                    cn,
+                    &sk.data,
+                    &pts,
+                    fallback_n,
+                    cam_right,
+                    cam_up,
+                    px_w,
+                ) else {
+                    continue;
+                };
+                let Some(sp) = project_world_to_screen(camera, cam_gtf, world_p) else {
+                    continue;
+                };
+                let is_sel = sk.selected_constraint_id == Some(cn.id)
+                    || sk.selected_constraint_ids.contains(&cn.id);
+                let fill = if is_sel {
+                    pal.accent_primary
+                } else if cn.is_reference {
+                    pal.surface.gamma_multiply(0.85)
+                } else {
+                    pal.card_top
+                };
+                let fg = if is_sel { pal.accent_fg } else { pal.text_primary };
+                let galley = painter.layout_no_wrap(label, text_font(10.5), fg);
+                let rect = Rect::from_center_size(sp, galley.size() + vec2(10.0, 4.0));
+                painter.rect_filled(rect, CornerRadius::from(metrics::pill_radius(rect.height())), fill);
+                painter.galley(rect.min + vec2(5.0, 2.0), galley, fg);
+            }
+        }
+        if sk.subtool == SketchSubtool::Ruler
+            && let Some(ptr) = ctx.pointer_hover_pos()
+        {
+            let origin_hover = sk
+                .data
+                .support
+                .frame()
+                .filter(|(po, ..)| po.distance_squared(Vec3::ZERO) > 1e-4)
+                .and_then(|(po, ..)| {
+                    project_world_to_screen(camera, cam_gtf, po)
+                        .filter(|sp| sp.distance(ptr) <= 14.0)
+                        .map(|sp| (sp, "Local Origin"))
+                })
+                .or_else(|| {
+                    project_world_to_screen(camera, cam_gtf, Vec3::ZERO)
+                        .filter(|sp| sp.distance(ptr) <= 14.0)
+                        .map(|sp| (sp, "Origin (0,0,0)"))
+                });
+            if let Some((sp, o_lbl)) = origin_hover {
+                let galley = painter.layout_no_wrap(o_lbl.to_owned(), text_font(11.0), Color32::WHITE);
+                let pill_pos = sp + vec2(14.0, -22.0);
+                let rect = Rect::from_min_size(pill_pos, galley.size() + vec2(14.0, 6.0));
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::from(metrics::pill_radius(rect.height())),
+                    Color32::from_rgb(0xD9, 0x8A, 0x08),
+                );
+                painter.galley(pill_pos + vec2(7.0, 3.0), galley, Color32::WHITE);
+            }
+        }
+        if sk.picking_constraint_driver.is_some() {
+            let vp = ctx.viewport_rect();
+            let hud_y = bottom_bar_top_y
+                .map(|y| y - 34.0)
+                .unwrap_or_else(|| vp.bottom() - 88.0);
+            let msg = "Dropper Active · Click target dimension arrow or list item to link (Esc cancels)";
+            let galley = painter.layout_no_wrap(msg.to_owned(), text_font(11.5), pal.accent_fg);
+            let sz = galley.size() + vec2(22.0, 10.0);
+            let rect = Rect::from_center_size(pos2(vp.center().x, hud_y), sz);
+            painter.rect_filled(
+                rect,
+                CornerRadius::from(metrics::pill_radius(sz.y)),
+                pal.accent_primary,
+            );
+            painter.galley(rect.min + vec2(11.0, 5.0), galley, pal.accent_fg);
+        }
+    }
 
     if let Some(bs) = tool.box_select
         && bs.is_active_drag()
@@ -2655,6 +3947,7 @@ pub fn render_viewport_tool_overlays(
         } else {
             match snap.kind {
                 SnapKind::Vertex => "Vertex Snap",
+                SnapKind::Midpoint => "Midpoint Snap",
                 SnapKind::Intersect => "Intersect Snap",
                 SnapKind::Grid => "Grid Snap",
                 SnapKind::Edge => "Edge Snap",
@@ -2673,6 +3966,7 @@ pub fn render_viewport_tool_overlays(
         } else {
             match snap.kind {
                 SnapKind::Vertex => pal.accent_secondary,
+                SnapKind::Midpoint => Color32::from_rgb(0x14, 0x9C, 0xBA),
                 SnapKind::Intersect => Color32::from_rgb(0xD8, 0x2B, 0xD8),
                 SnapKind::Grid => Color32::from_rgb(0x16, 0x9C, 0x62),
                 SnapKind::Edge | SnapKind::Surface => pal.accent_primary,
@@ -2708,6 +4002,239 @@ pub fn render_viewport_tool_overlays(
     }
 }
 
+/// Applies a parsed inline constraint edit value to `constraint_id` / `channel`,
+/// clears any linked Dropper reference on that channel, solves constraints, and queues undo.
+pub fn apply_inline_constraint_edit_value(
+    tool: &mut ActiveToolState,
+    constraint_id: u64,
+    channel: ConstraintChannel,
+    raw_value: &str,
+) -> Result<(), &'static str> {
+    let Ok(val) = raw_value.trim().parse::<f32>() else {
+        return Err("Invalid constraint value");
+    };
+    if !val.is_finite() {
+        return Err("Constraint value must be finite");
+    }
+    let Some(ref mut sk) = tool.sketch_draft else {
+        return Err("No active sketch draft");
+    };
+    let prev_data = sk.data.clone();
+    let Some(cn) = sk
+        .data
+        .constraints
+        .iter_mut()
+        .find(|c| c.id == constraint_id)
+    else {
+        return Err("Constraint no longer exists");
+    };
+    match channel {
+        ConstraintChannel::Direct => {
+            cn.direct = true;
+            cn.target_direct = val.max(0.0);
+        }
+        ConstraintChannel::X => {
+            cn.enable_x = true;
+            cn.target_x = val;
+        }
+        ConstraintChannel::Y => {
+            cn.enable_y = true;
+            cn.target_y = val;
+        }
+        ConstraintChannel::Z => {
+            cn.enable_z = true;
+            cn.target_z = val;
+        }
+        ConstraintChannel::Angle => {
+            cn.target_angle_deg = normalize_angle_360(val);
+        }
+    }
+    cn.set_ref_for_channel(channel, None);
+    sk.data.solve_constraints(&[]);
+    if sk.data != prev_data {
+        tool.pending_ui_undo_diff.push((Some(prev_data), None));
+    }
+    Ok(())
+}
+
+/// Renders the floating inline viewport editor when the user double-clicks a dimension/angle
+/// arrow or badge in the viewport. Returns the screen-space popup rect for viewport click exclusion.
+pub fn render_inline_constraint_editor(
+    ctx: &egui::Context,
+    tool: &mut ActiveToolState,
+    cam: Option<(&Camera, &GlobalTransform, bool, f32)>,
+) -> Option<Rect> {
+    let (cid, ch, cached_pos, was_just_opened) = {
+        let ed = tool.inline_constraint_edit.as_ref()?;
+        (ed.constraint_id, ed.channel, ed.screen_pos, ed.select_all_on_focus)
+    };
+
+    let live_pos = {
+        let Some(ref sk) = tool.sketch_draft else {
+            tool.inline_constraint_edit = None;
+            return None;
+        };
+        let Some(cn) = sk.data.constraints.iter().find(|c| c.id == cid) else {
+            tool.inline_constraint_edit = None;
+            return None;
+        };
+        if let Some((camera, cam_gtf, ortho, cam_dist)) = cam {
+            let pts = sk.data.vec3_points();
+            let fallback_n = sk.data.support.frame().map(|(_, _, _, n)| n).unwrap_or(Vec3::Z);
+            let cam_pos = cam_gtf.translation();
+            let cam_fwd = *cam_gtf.forward();
+            let cam_right = cam_gtf.rotation() * Vec3::X;
+            let cam_up = cam_gtf.rotation() * Vec3::Y;
+            let win_h = ctx.viewport_rect().height().max(1.0);
+            let mid = sk
+                .data
+                .resolve_anchor_pos(cn.pt_a, &pts)
+                .zip(sk.data.resolve_anchor_pos(cn.pt_b, &pts))
+                .map(|(a, b)| (a + b) * 0.5)
+                .unwrap_or(Vec3::ZERO);
+            let px_w = world_per_pixel_at(mid, cam_pos, cam_fwd, ortho, cam_dist, win_h);
+            constraint_world_label_anchor(
+                cn,
+                &sk.data,
+                &pts,
+                fallback_n,
+                cam_right,
+                cam_up,
+                px_w,
+            )
+            .and_then(|(wp, _)| project_world_to_screen(camera, cam_gtf, wp))
+            .unwrap_or(cached_pos)
+        } else {
+            cached_pos
+        }
+    };
+
+    if let Some(ref mut ed) = tool.inline_constraint_edit {
+        ed.screen_pos = live_pos;
+    }
+
+    let unit = match ch {
+        ConstraintChannel::Angle => "°",
+        ConstraintChannel::Direct
+        | ConstraintChannel::X
+        | ConstraintChannel::Y
+        | ConstraintChannel::Z => "mm",
+    };
+
+    let vp = ctx.viewport_rect();
+    let est_w = 248.0_f32;
+    let est_h = 40.0_f32;
+    let half_w = est_w * 0.5 + 8.0;
+    let half_h = est_h * 0.5 + 8.0;
+    let clamped_center = pos2(
+        live_pos
+            .x
+            .clamp(vp.left() + half_w, (vp.right() - half_w).max(vp.left() + half_w)),
+        live_pos
+            .y
+            .clamp(vp.top() + half_h, (vp.bottom() - half_h).max(vp.top() + half_h)),
+    );
+    let top_left = pos2(
+        clamped_center.x - est_w * 0.5,
+        clamped_center.y - est_h * 0.5,
+    );
+
+    let pal = active_palette(ctx);
+    let mut submit = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    let area_resp = egui::Area::new(Id::new("inline_constraint_editor_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(top_left)
+        .constrain_to(vp)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(pal.surface)
+                .stroke(Stroke::new(1.25, pal.accent_primary))
+                .corner_radius(CornerRadius::from(metrics::pill_radius(38.0)))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some(ref mut ed) = tool.inline_constraint_edit {
+                            let resp = ShredderTextField::new(&mut ed.buffer)
+                                .unit(unit)
+                                .width(114.0)
+                                .height(26.0)
+                                .force_active_style(true)
+                                .show(ui);
+                            if ed.select_all_on_focus {
+                                resp.request_focus();
+                                if resp.has_focus() {
+                                    if let Some(mut state) =
+                                        egui::TextEdit::load_state(ctx, resp.id)
+                                    {
+                                        let len = ed.buffer.chars().count();
+                                        state.cursor.set_char_range(Some(
+                                            egui::text::CCursorRange::two(
+                                                egui::text::CCursor::new(0),
+                                                egui::text::CCursor::new(len),
+                                            ),
+                                        ));
+                                        state.store(ctx, resp.id);
+                                    }
+                                    ed.select_all_on_focus = false;
+                                }
+                            }
+                            if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                submit = true;
+                            }
+                        }
+                        if ShredderPillButton::new("Set")
+                            .icon(icons::CHECK)
+                            .accent(ShredderAccent::Green)
+                            .height(26.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if ShredderPillButton::new("Esc")
+                            .icon(icons::X)
+                            .accent(ShredderAccent::Red)
+                            .height(26.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+        });
+
+    let popup_rect = area_resp.response.rect;
+    if !was_just_opened
+        && ctx.input(|i| i.pointer.primary_pressed())
+        && ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| !popup_rect.contains(p))
+    {
+        cancel = true;
+    }
+
+    if cancel {
+        tool.inline_constraint_edit = None;
+    } else if submit {
+        if let Some(ed) = tool.inline_constraint_edit.take() {
+            match apply_inline_constraint_edit_value(tool, ed.constraint_id, ed.channel, &ed.buffer)
+            {
+                Ok(()) => tool.push_toast("Constraint updated", ShredderAccent::Green),
+                Err(msg) => {
+                    tool.push_toast(msg, ShredderAccent::Red);
+                    tool.inline_constraint_edit = Some(ed);
+                }
+            }
+        }
+    }
+
+    Some(popup_rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2741,7 +4268,7 @@ mod tests {
             acc
         };
 
-        // 1. Observe mode -> bottom bar empty
+        // 1. Observe mode -> bottom bar and right Create New menu both remain hidden!
         let mut tool = ActiveToolState {
             workspace_mode: 1,
             mode: BottomToolMode::Select,
@@ -2754,12 +4281,29 @@ mod tests {
             },
             |ui| {
                 render_bottom_tool_bar(ui.ctx(), bottom_rect, &mut tool);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
             },
         );
         out_obs.textures_delta.clear();
         assert!(out_obs.shapes.is_empty());
 
-        // 2. Sketch Mode -> bottom bar has Select/Draw/Plane, Sketch Right Card fits inside right_rect
+        // 1b. Idle Edit/Sketch mode -> bottom bar empty; right card shows Create New inside right_rect!
+        tool.workspace_mode = 2;
+        let mut out_edit_idle = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                render_bottom_tool_bar(ui.ctx(), bottom_rect, &mut tool);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+            },
+        );
+        out_edit_idle.textures_delta.clear();
+        assert!(!out_edit_idle.shapes.is_empty());
+        assert!(collect_rects(&out_edit_idle.shapes).iter().all(|r| r.left() >= right_rect.left() - 0.5 && r.right() <= right_rect.right() + 0.5));
+
+        // 2. Sketch Mode (active edit) -> bottom bar has 5 tools, Sketch Right Card fits inside right_rect
         tool.workspace_mode = 2;
         tool.mode = BottomToolMode::Sketch;
         let mut draft = SketchDraftSession::default();
@@ -2784,7 +4328,7 @@ mod tests {
                 |ui| {
                     render_bottom_tool_bar(ui.ctx(), bottom_rect, &mut tool);
                     render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
-                    render_viewport_tool_overlays(ui.ctx(), &tool, Some(bottom_rect.top()));
+                    render_viewport_tool_overlays(ui.ctx(), &tool, Some(bottom_rect.top()), None);
                 },
             );
         }
@@ -2905,7 +4449,8 @@ mod tests {
         assert!(blend_rects.iter().all(|r| r.right() <= right_rect.right() + 0.5));
         assert!(blend_rects.iter().all(|r| r.left() >= right_rect.left() - 0.5));
 
-        // 5. Datum Plane Right Card & verify Dropper / all card shapes stay strictly inside right_rect
+        // 5. Datum Plane Right Card (bottom bar stays hidden) & verify all card shapes stay inside right_rect
+        let saved_sketch = tool.sketch_draft.take();
         tool.mode = BottomToolMode::Plane;
         tool.plane_draft = Some(PlaneDraftSession::default());
         let mut out_plane = ctx.run_ui(
@@ -2926,6 +4471,7 @@ mod tests {
             .collect();
         assert!(plane_rects.iter().all(|r| r.right() <= right_rect.right() + 0.5));
         assert!(all_rects.iter().filter(|r| r.left() >= right_rect.left() - 20.0).all(|r| r.right() <= right_rect.right() + 0.5));
+        tool.sketch_draft = saved_sketch;
 
         // 6. Small viewport height -> scrollable Sketch Right Card clips cleanly & still stays inside right_rect!
         let small_right = Rect::from_min_max(pos2(1140.0, 110.0), pos2(1424.0, 560.0));
@@ -2943,5 +4489,146 @@ mod tests {
         let small_rects = collect_rects(&out_small.shapes);
         assert!(small_rects.iter().all(|r| r.right() <= small_right.right() + 0.5));
         assert!(small_rects.iter().all(|r| r.left() >= small_right.left() - 0.5));
+
+        // 7. Ruler / Constraints Right Card panel switches cleanly and stays within bounds
+        if let Some(ref mut sk) = tool.sketch_draft {
+            sk.subtool = SketchSubtool::Ruler;
+            sk.selected_points = vec![0, 1];
+            let _ = sk.create_constraint_from_selection();
+        }
+        let mut out_ruler = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                render_bottom_tool_bar(ui.ctx(), bottom_rect, &mut tool);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_viewport_tool_overlays(ui.ctx(), &tool, Some(bottom_rect.top()), None);
+            },
+        );
+        out_ruler.textures_delta.clear();
+        let ruler_rects = collect_rects(&out_ruler.shapes);
+        assert!(
+            ruler_rects
+                .iter()
+                .filter(|r| r.left() >= right_rect.left() - 20.0)
+                .all(|r| r.right() <= right_rect.right() + 0.5 && r.left() >= right_rect.left() - 0.5)
+        );
+    }
+
+    #[test]
+    fn sketch_items_tree_shift_range_and_ctrl_toggle_match_explorer() {
+        let mut sk = SketchDraftSession::default();
+        let p0 = sk.data.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = sk.data.add_point(Vec3::new(1.0, 0.0, 0.0));
+        let p2 = sk.data.add_point(Vec3::new(2.0, 0.0, 0.0));
+        let p3 = sk.data.add_point(Vec3::new(3.0, 0.0, 0.0));
+        let rows = vec![
+            (format!("op:{p0}"), TreeRowKey::Point(p0)),
+            (format!("op:{p1}"), TreeRowKey::Point(p1)),
+            (format!("op:{p2}"), TreeRowKey::Point(p2)),
+            (format!("op:{p3}"), TreeRowKey::Point(p3)),
+        ];
+
+        // Plain click P1 -> Shift-click P4 selects [P1..P4]
+        apply_sketch_tree_click(&mut sk, &rows, 0, &rows[0].0, rows[0].1, false, false);
+        assert_eq!(sk.selected_points, vec![p0]);
+        apply_sketch_tree_click(&mut sk, &rows, 3, &rows[3].0, rows[3].1, true, false);
+        assert_eq!(sk.selected_points, vec![p0, p1, p2, p3]);
+        // Adjust Shift range back to P3 while anchor stays P1 -> [P1, P2, P3]
+        apply_sketch_tree_click(&mut sk, &rows, 2, &rows[2].0, rows[2].1, true, false);
+        assert_eq!(sk.selected_points, vec![p0, p1, p2]);
+        // Ctrl-click P2 toggles only P2 off -> [P1, P3]
+        apply_sketch_tree_click(&mut sk, &rows, 1, &rows[1].0, rows[1].1, false, true);
+        assert_eq!(sk.selected_points, vec![p0, p2]);
+    }
+
+    #[test]
+    fn inline_constraint_editor_and_dropper_pick_labels_work_cleanly() {
+        let ctx = egui::Context::default();
+        setup_shredder_ui(&ctx);
+        let mut tool = ActiveToolState::default();
+        tool.workspace_mode = 2;
+        tool.mode = BottomToolMode::Sketch;
+
+        let mut sk = SketchDraftSession::default();
+        sk.data.support = SketchPlaneSupport::XY;
+        let p0 = sk.data.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = sk.data.add_point(Vec3::new(2.0, 0.0, 0.0));
+        sk.data.constraints.push(crate::cad_sketch::SketchConstraint {
+            id: 1,
+            kind: SketchConstraintKind::Fixed,
+            pt_a: ConstraintAnchor::Point(p0),
+            fixed_pos: [0.0, 0.0, 0.0],
+            ..Default::default()
+        });
+        sk.data.constraints.push(crate::cad_sketch::SketchConstraint {
+            id: 2,
+            kind: SketchConstraintKind::Distance,
+            pt_a: ConstraintAnchor::Point(p0),
+            pt_b: ConstraintAnchor::Point(p1),
+            direct: true,
+            target_direct: 2.0,
+            ref_direct: Some(crate::cad_sketch::ConstraintValueRef {
+                source_id: 99,
+                source_channel: ConstraintChannel::Direct,
+            }),
+            ..Default::default()
+        });
+        sk.subtool = SketchSubtool::Ruler;
+        sk.selected_constraint_id = Some(2);
+        sk.picking_constraint_driver = Some((2, ConstraintChannel::Direct));
+        tool.sketch_draft = Some(sk);
+
+        tool.inline_constraint_edit = Some(crate::cad_tools::InlineConstraintEdit {
+            constraint_id: 2,
+            channel: ConstraintChannel::Direct,
+            screen_pos: pos2(520.0, 420.0),
+            buffer: "5.50".to_owned(),
+            select_all_on_focus: true,
+        });
+
+        let right_rect = Rect::from_min_max(pos2(1140.0, 110.0), pos2(1424.0, 820.0));
+        let mut inline_rect = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                inline_rect = render_inline_constraint_editor(ui.ctx(), &mut tool, None);
+            },
+        );
+        out.textures_delta.clear();
+        let ir = inline_rect.expect("inline constraint popup rendered");
+        assert!(ir.width() > 80.0 && ir.height() >= 26.0);
+        assert!(ir.right() <= 1440.0 && ir.left() >= 0.0);
+
+        let right_shapes: Vec<Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.rect.left() >= right_rect.left() - 20.0 => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            right_shapes
+                .iter()
+                .all(|r| r.right() <= right_rect.right() + 0.5 && r.left() >= right_rect.left() - 0.5),
+            "Dropper Picking pill overflowed right card bounds"
+        );
+
+        apply_inline_constraint_edit_value(&mut tool, 2, ConstraintChannel::Direct, "5.50")
+            .expect("apply inline edit");
+        let sk_after = tool.sketch_draft.as_ref().unwrap();
+        let cn = sk_after.data.constraints.iter().find(|c| c.id == 2).unwrap();
+        assert!((cn.target_direct - 5.5).abs() < 1e-4);
+        assert!(cn.ref_direct.is_none());
+        let pts = sk_after.data.vec3_points();
+        assert!(((pts[p1] - pts[p0]).length() - 5.5).abs() < 1e-3);
+        assert_eq!(tool.pending_ui_undo_diff.len(), 1);
     }
 }

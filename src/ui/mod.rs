@@ -28,7 +28,7 @@ pub use selection::{
 pub use slider::ShredderSlider;
 pub use switch::ShredderSwitch;
 pub use tabs::{ShredderTab, ShredderTabBar};
-pub use text_field::{ShredderNumberField, ShredderTextField};
+pub use text_field::{ShredderNumberField, ShredderTextField, take_pending_cursor_warp};
 pub use theme::{
     ShredderAccent, ShredderPalette, ShredderThemeState, active_palette, apply_theme_mode,
     apply_theme_state, color32_to_hsl, decode_theme_settings, encode_theme_settings,

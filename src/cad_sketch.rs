@@ -4,7 +4,10 @@ use bevy::{
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor},
+};
 
 use crate::viewport::CadTopology;
 
@@ -169,6 +172,10 @@ impl CurvePrimitiveKind {
 }
 
 /// Optional planar constraint / attachment target for a Sketch (`None (3D)`, base planes, or Datum Plane).
+fn default_true_flag() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum SketchPlaneSupport {
     #[default]
@@ -182,6 +189,10 @@ pub enum SketchPlaneSupport {
         u_axis: [f32; 3],
         v_axis: [f32; 3],
         normal: [f32; 3],
+        #[serde(default)]
+        plane_uid: Option<u64>,
+        #[serde(default = "default_true_flag")]
+        dependent: bool,
     },
 }
 
@@ -207,6 +218,26 @@ impl SketchPlaneSupport {
             Self::YZ => "YZ Plane".to_owned(),
             Self::XZ => "XZ Plane".to_owned(),
             Self::CustomPlane { plane_name, .. } => format!("Plane · {plane_name}"),
+        }
+    }
+
+    pub fn plane_uid(&self) -> Option<u64> {
+        match self {
+            Self::CustomPlane { plane_uid, .. } => *plane_uid,
+            _ => Option::None,
+        }
+    }
+
+    pub fn is_dependent(&self) -> bool {
+        match self {
+            Self::CustomPlane { dependent, .. } => *dependent,
+            _ => false,
+        }
+    }
+
+    pub fn set_dependent(&mut self, value: bool) {
+        if let Self::CustomPlane { dependent, .. } = self {
+            *dependent = value;
         }
     }
 
@@ -603,6 +634,16 @@ pub struct SketchTrim {
     pub expanded: bool,
 }
 
+/// Snapshot & live link to a curve edge residing in another Sketch (enables cross-sketch Blend curves).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalEdgeRef {
+    pub sketch_uid: u64,
+    pub sketch_name: String,
+    pub target: Option<EdgeTargetRef>,
+    pub cached_polyline: Vec<[f32; 3]>,
+}
+
 /// **Blend Curve** (`G^n` continuous bridge curve holding pure curve references + `0..1` endpoint parameters).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -610,15 +651,22 @@ pub struct SketchBlend {
     pub id: u64,
     pub edge_a: Option<EdgeTargetRef>,
     pub edge_b: Option<EdgeTargetRef>,
+    /// Optional external sketch edge reference on Side A (when bridging another sketch).
+    #[serde(default)]
+    pub ext_a: Option<ExternalEdgeRef>,
+    /// Optional external sketch edge reference on Side B (when bridging another sketch).
+    #[serde(default)]
+    pub ext_b: Option<ExternalEdgeRef>,
     /// Normalized position `0.0..=1.0` (`0%..100%`) along `edge_a` (Endpoint 1 -> Endpoint 2).
     #[serde(alias = "param_a")]
     pub t_a: f32,
     /// Normalized position `0.0..=1.0` (`0%..100%`) along `edge_b` (Endpoint 1 -> Endpoint 2).
     #[serde(alias = "param_b")]
     pub t_b: f32,
-    /// Legacy compatibility fields kept only for loading older `.shred` saves (`Option` ignored on new blends).
+    /// Sketch vertex index owning Blend Side A endpoint (always synced to `t_a` on Side A host).
     #[serde(default)]
     pub pt_a: Option<usize>,
+    /// Sketch vertex index owning Blend Side B endpoint (always synced to `t_b` on Side B host).
     #[serde(default)]
     pub pt_b: Option<usize>,
     /// Geometric continuity order on Side A (`G^0 .. G^6`).
@@ -643,6 +691,8 @@ impl Default for SketchBlend {
             id: 0,
             edge_a: Option::None,
             edge_b: Option::None,
+            ext_a: Option::None,
+            ext_b: Option::None,
             t_a: 1.0,
             t_b: 0.0,
             pt_a: Option::None,
@@ -659,8 +709,274 @@ impl Default for SketchBlend {
     }
 }
 
+/// Anchor point referenced by parametric constraints (`Point(idx)` in active sketch, World Origin, or active Plane Local Origin).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum ConstraintAnchor {
+    Point(usize),
+    WorldOrigin,
+    PlaneOrigin,
+}
+
+impl Default for ConstraintAnchor {
+    fn default() -> Self {
+        Self::Point(0)
+    }
+}
+
+impl From<usize> for ConstraintAnchor {
+    fn from(idx: usize) -> Self {
+        Self::Point(idx)
+    }
+}
+
+impl ConstraintAnchor {
+    pub fn point_idx(self) -> Option<usize> {
+        match self {
+            Self::Point(i) => Some(i),
+            Self::WorldOrigin | Self::PlaneOrigin => Option::None,
+        }
+    }
+
+    pub fn is_origin(self) -> bool {
+        matches!(self, Self::WorldOrigin | Self::PlaneOrigin)
+    }
+
+    pub fn short_label(self) -> String {
+        match self {
+            Self::Point(i) => format!("Pt {}", i + 1),
+            Self::WorldOrigin => "Origin".to_owned(),
+            Self::PlaneOrigin => "Local Origin".to_owned(),
+        }
+    }
+
+    pub fn remap_after_remove(self, remap: &[Option<usize>]) -> Option<Self> {
+        match self {
+            Self::Point(i) => remap.get(i).copied().flatten().map(Self::Point),
+            Self::WorldOrigin | Self::PlaneOrigin => Some(self),
+        }
+    }
+
+    pub fn remap_after_merge(self, keep_idx: usize, drop_idx: usize) -> Self {
+        match self {
+            Self::Point(i) if i == drop_idx => Self::Point(keep_idx),
+            other => other,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ConstraintAnchor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AnchorVisitor;
+        impl<'de> Visitor<'de> for AnchorVisitor {
+            type Value = ConstraintAnchor;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a point index, 'WorldOrigin', 'PlaneOrigin', or { Point: index }")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(ConstraintAnchor::Point(v as usize))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(ConstraintAnchor::Point(v.max(0) as usize))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "WorldOrigin" => Ok(ConstraintAnchor::WorldOrigin),
+                    "PlaneOrigin" => Ok(ConstraintAnchor::PlaneOrigin),
+                    _ => Err(E::unknown_variant(v, &["Point", "WorldOrigin", "PlaneOrigin"])),
+                }
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut out = Option::None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "Point" {
+                        let idx: usize = map.next_value()?;
+                        out = Some(ConstraintAnchor::Point(idx));
+                    } else {
+                        let _: de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                out.ok_or_else(|| de::Error::missing_field("Point"))
+            }
+        }
+        deserializer.deserialize_any(AnchorVisitor)
+    }
+}
+
+/// Scalar channel of a parametric constraint (for instancing/referencing via Dropper).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConstraintChannel {
+    #[default]
+    Direct,
+    X,
+    Y,
+    Z,
+    Angle,
+}
+
+impl ConstraintChannel {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Direct => "Dist",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+            Self::Angle => "Ang",
+        }
+    }
+}
+
+/// Reference linking one constraint scalar value to another constraint's live or target value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConstraintValueRef {
+    pub source_id: u64,
+    pub source_channel: ConstraintChannel,
+}
+
+/// Normalizes any angle in degrees cleanly into `[0.0, 360.0)` (`360 -> 0`, `670 -> 310`, `-30 -> 330`).
+pub fn normalize_angle_360(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut a = deg.rem_euclid(360.0);
+    if (a - 360.0).abs() < 1e-4 || a.abs() < 1e-4 {
+        a = 0.0;
+    }
+    a
+}
+
+/// Parametric geometric constraint kind inside a Sketch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SketchConstraintKind {
+    #[default]
+    Distance,
+    Angle,
+    Fixed,
+}
+
+/// Unified parametric sketch constraint covering:
+/// - **Distance / Radii / Local X-Y-Z delta** (`pt_a` <-> `pt_b`, `0.0` = coincident snap)
+/// - **Angle (`0..360°`, conjugate invert)** (`pt_a` -> corner `pt_b` -> `pt_c`)
+/// - **Fixed Position Lock** (`pt_a` pinned to `fixed_pos`)
+/// - **Scalar instancing / referencing** via Dropper (`ref_direct`, `ref_x`, `ref_y`, `ref_z`, `ref_angle`)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SketchConstraint {
+    pub id: u64,
+    pub kind: SketchConstraintKind,
+    pub pt_a: ConstraintAnchor,
+    pub pt_b: ConstraintAnchor,
+    pub pt_c: Option<ConstraintAnchor>,
+    /// True = constrain Euclidean distance `target_direct`; False = constrain enabled X/Y/Z axis deltas (local plane axes when attached to a plane).
+    pub direct: bool,
+    pub enable_x: bool,
+    pub enable_y: bool,
+    pub enable_z: bool,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub target_z: f32,
+    pub target_direct: f32,
+    pub target_angle_deg: f32,
+    /// When true on Angle constraints, measures CW (opposite sweep direction) instead of CCW around reference normal.
+    #[serde(default)]
+    pub inverted: bool,
+    /// Reference plane normal captured at creation for deterministic 3D `0..360°` orientation.
+    #[serde(default)]
+    pub ref_normal: Option<[f32; 3]>,
+    /// Locked 3D coordinate when `kind == SketchConstraintKind::Fixed`.
+    #[serde(default)]
+    pub fixed_pos: [f32; 3],
+    /// Optional perpendicular offset distance for Distance dimension bar (`None` = automatic).
+    #[serde(default)]
+    pub dim_offset: Option<f32>,
+    /// Optional driver reference links per channel (`Dropper` instancing).
+    #[serde(default)]
+    pub ref_direct: Option<ConstraintValueRef>,
+    #[serde(default)]
+    pub ref_x: Option<ConstraintValueRef>,
+    #[serde(default)]
+    pub ref_y: Option<ConstraintValueRef>,
+    #[serde(default)]
+    pub ref_z: Option<ConstraintValueRef>,
+    #[serde(default)]
+    pub ref_angle: Option<ConstraintValueRef>,
+    /// When true, displays 3D dimension/angle readout cleanly without solving/constraining vertices.
+    pub is_reference: bool,
+    #[serde(default)]
+    pub expanded: bool,
+}
+
+impl Default for SketchConstraint {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            kind: SketchConstraintKind::Distance,
+            pt_a: ConstraintAnchor::Point(0),
+            pt_b: ConstraintAnchor::Point(0),
+            pt_c: Option::None,
+            direct: true,
+            enable_x: true,
+            enable_y: true,
+            enable_z: false,
+            target_x: 0.0,
+            target_y: 0.0,
+            target_z: 0.0,
+            target_direct: 1.0,
+            target_angle_deg: 90.0,
+            inverted: false,
+            ref_normal: Option::None,
+            fixed_pos: [0.0; 3],
+            dim_offset: Option::None,
+            ref_direct: Option::None,
+            ref_x: Option::None,
+            ref_y: Option::None,
+            ref_z: Option::None,
+            ref_angle: Option::None,
+            is_reference: false,
+            expanded: false,
+        }
+    }
+}
+
+impl SketchConstraint {
+    pub fn ref_for_channel(&self, ch: ConstraintChannel) -> Option<ConstraintValueRef> {
+        match ch {
+            ConstraintChannel::Direct => self.ref_direct,
+            ConstraintChannel::X => self.ref_x,
+            ConstraintChannel::Y => self.ref_y,
+            ConstraintChannel::Z => self.ref_z,
+            ConstraintChannel::Angle => self.ref_angle,
+        }
+    }
+
+    pub fn set_ref_for_channel(&mut self, ch: ConstraintChannel, r: Option<ConstraintValueRef>) {
+        match ch {
+            ConstraintChannel::Direct => self.ref_direct = r,
+            ConstraintChannel::X => self.ref_x = r,
+            ConstraintChannel::Y => self.ref_y = r,
+            ConstraintChannel::Z => self.ref_z = r,
+            ConstraintChannel::Angle => self.ref_angle = r,
+        }
+    }
+
+    pub fn target_for_channel(&self, ch: ConstraintChannel) -> f32 {
+        match ch {
+            ConstraintChannel::Direct => self.target_direct,
+            ConstraintChannel::X => self.target_x,
+            ConstraintChannel::Y => self.target_y,
+            ConstraintChannel::Z => self.target_z,
+            ConstraintChannel::Angle => self.target_angle_deg,
+        }
+    }
+}
+
 /// Top-level Sketch data: planar support, vertex pool, pinned edge constraints,
-/// Curve Groups (Level 1), and Group-of-Groups operators (`Chain`, `Split`, `Trim`, `Blend`).
+/// Curve Groups (Level 1), Group-of-Groups operators (`Chain`, `Split`, `Trim`, `Blend`),
+/// and Parametric Constraints (`Distance`, `Angle`).
 #[derive(Component, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SketchData {
@@ -674,6 +990,7 @@ pub struct SketchData {
     pub splits: Vec<SketchSplit>,
     pub trims: Vec<SketchTrim>,
     pub blends: Vec<SketchBlend>,
+    pub constraints: Vec<SketchConstraint>,
     pub next_segment_id: u64,
 }
 
@@ -702,15 +1019,21 @@ impl SketchData {
         let max_sp = self.splits.iter().map(|s| s.id + 1).max().unwrap_or(0);
         let max_tr = self.trims.iter().map(|t| t.id + 1).max().unwrap_or(0);
         let max_bl = self.blends.iter().map(|b| b.id + 1).max().unwrap_or(0);
+        let max_cn = self.constraints.iter().map(|c| c.id + 1).max().unwrap_or(0);
         let id = self
             .next_segment_id
             .max(max_seg)
             .max(max_ch)
             .max(max_sp)
             .max(max_tr)
-            .max(max_bl);
+            .max(max_bl)
+            .max(max_cn);
         self.next_segment_id = id + 1;
         id
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty() && self.blends.is_empty() && self.segments.is_empty()
     }
 
     pub fn vec3_points(&self) -> Vec<Vec3> {
@@ -798,7 +1121,7 @@ impl SketchData {
         self.evaluate_target_raw_polyline_cached(target, &pts, n, world_per_px, &mut cache, 0)
     }
 
-    fn evaluate_target_raw_polyline_cached(
+    pub(crate) fn evaluate_target_raw_polyline_cached(
         &self,
         target: EdgeTargetRef,
         pts: &[Vec3],
@@ -1050,6 +1373,40 @@ impl SketchData {
             }
         }
 
+        // Sync blend endpoint vertices (`pt_a`, `pt_b`) cleanly onto their host edges & parameters.
+        self.ensure_blend_endpoint_points_internal(fallback_normal);
+        let pts = self.vec3_points();
+        let bl_count = self.blends.len();
+        for b_i in 0..bl_count {
+            let bl = self.blends[b_i].clone();
+            if let Some(ia) = bl.pt_a
+                && ia < self.points.len()
+                && let Some(poly_a) = self.evaluate_blend_side_polyline(
+                    bl.edge_a,
+                    bl.ext_a.as_ref(),
+                    &pts,
+                    fallback_normal,
+                    0.008,
+                )
+            {
+                let wp = sample_polyline_at_t(&poly_a, bl.t_a.clamp(0.0, 1.0));
+                self.points[ia] = self.support.project_point(wp).to_array();
+            }
+            if let Some(ib) = bl.pt_b
+                && ib < self.points.len()
+                && let Some(poly_b) = self.evaluate_blend_side_polyline(
+                    bl.edge_b,
+                    bl.ext_b.as_ref(),
+                    &pts,
+                    fallback_normal,
+                    0.008,
+                )
+            {
+                let wp = sample_polyline_at_t(&poly_b, bl.t_b.clamp(0.0, 1.0));
+                self.points[ib] = self.support.project_point(wp).to_array();
+            }
+        }
+
         // Sync split marks (pin t for contact splits, or perpendicular curve projection for off-edge / control pts)
         let sp_count = self.splits.len();
         for s_i in 0..sp_count {
@@ -1197,7 +1554,141 @@ impl SketchData {
             .flat_map(|s| s.point_indices.iter().copied())
             .collect();
         used.extend(self.point_pins.keys().copied());
+        for bl in &self.blends {
+            if let Some(a) = bl.pt_a {
+                used.insert(a);
+            }
+            if let Some(b) = bl.pt_b {
+                used.insert(b);
+            }
+        }
         used
+    }
+
+    /// Returns `Some((blend_id, is_side_b))` if `pt_idx` is an endpoint vertex owned by a Blend curve.
+    pub fn find_blend_endpoint_owner(&self, pt_idx: usize) -> Option<(u64, bool)> {
+        self.blends.iter().find_map(|b| {
+            if b.pt_a == Some(pt_idx) {
+                Some((b.id, false))
+            } else if b.pt_b == Some(pt_idx) {
+                Some((b.id, true))
+            } else {
+                Option::None
+            }
+        })
+    }
+
+    /// Returns the normalized `[0, 1]` host parameter of a blend endpoint point, if owned by a Blend.
+    pub fn blend_endpoint_t(&self, pt_idx: usize) -> Option<f32> {
+        let (bid, is_b) = self.find_blend_endpoint_owner(pt_idx)?;
+        let bl = self.blends.iter().find(|b| b.id == bid)?;
+        Some(if is_b { bl.t_b } else { bl.t_a })
+    }
+
+    /// Updates a Blend endpoint point by sliding `t_a` or `t_b` along its host curve toward `world_cursor`.
+    pub fn slide_blend_endpoint(
+        &mut self,
+        pt_idx: usize,
+        world_cursor: Vec3,
+        fallback_normal: Vec3,
+    ) -> bool {
+        let Some((bid, is_b)) = self.find_blend_endpoint_owner(pt_idx) else {
+            return false;
+        };
+        let pts = self.vec3_points();
+        let Some(b_pos) = self.blends.iter().position(|b| b.id == bid) else {
+            return false;
+        };
+        let (edge, ext) = if is_b {
+            (self.blends[b_pos].edge_b, self.blends[b_pos].ext_b.clone())
+        } else {
+            (self.blends[b_pos].edge_a, self.blends[b_pos].ext_a.clone())
+        };
+        let Some(poly) =
+            self.evaluate_blend_side_polyline(edge, ext.as_ref(), &pts, fallback_normal, 0.008)
+        else {
+            return false;
+        };
+        let (best_t, snapped_pos) = closest_arc_t_on_polyline(&poly, world_cursor);
+        let tc = best_t.clamp(0.0, 1.0);
+        if is_b {
+            self.blends[b_pos].t_b = tc;
+        } else {
+            self.blends[b_pos].t_a = tc;
+        }
+        if let Some(slot) = self.points.get_mut(pt_idx) {
+            *slot = self.support.project_point(snapped_pos).to_array();
+        }
+        true
+    }
+
+    fn evaluate_blend_side_polyline(
+        &self,
+        edge: Option<EdgeTargetRef>,
+        ext: Option<&ExternalEdgeRef>,
+        pts: &[Vec3],
+        fallback_normal: Vec3,
+        world_per_px: f32,
+    ) -> Option<Vec<Vec3>> {
+        let poly: Vec<Vec3> = if let Some(ext_ref) = ext
+            && ext_ref.cached_polyline.len() >= 2
+        {
+            ext_ref
+                .cached_polyline
+                .iter()
+                .map(|a| Vec3::from_array(*a))
+                .collect()
+        } else if let Some(tgt) = edge {
+            let mut raw_cache = HashMap::new();
+            let plane_n = self
+                .support
+                .frame()
+                .map(|(_, _, _, n)| n)
+                .unwrap_or(fallback_normal);
+            self.evaluate_target_raw_polyline_cached(tgt, pts, plane_n, world_per_px, &mut raw_cache, 0)
+        } else {
+            return Option::None;
+        };
+        (poly.len() >= 2).then_some(poly)
+    }
+
+    fn ensure_blend_endpoint_points_internal(&mut self, fallback_normal: Vec3) {
+        let len = self.blends.len();
+        for b_i in 0..len {
+            let need_a = self.blends[b_i].pt_a.is_none_or(|i| i >= self.points.len());
+            let need_b = self.blends[b_i].pt_b.is_none_or(|i| i >= self.points.len());
+            if !need_a && !need_b {
+                continue;
+            }
+            let pts = self.vec3_points();
+            let bl = self.blends[b_i].clone();
+            if need_a
+                && let Some(poly_a) = self.evaluate_blend_side_polyline(
+                    bl.edge_a,
+                    bl.ext_a.as_ref(),
+                    &pts,
+                    fallback_normal,
+                    0.008,
+                )
+            {
+                let wp = sample_polyline_at_t(&poly_a, bl.t_a.clamp(0.0, 1.0));
+                let idx = self.add_point(self.support.project_point(wp));
+                self.blends[b_i].pt_a = Some(idx);
+            }
+            if need_b
+                && let Some(poly_b) = self.evaluate_blend_side_polyline(
+                    bl.edge_b,
+                    bl.ext_b.as_ref(),
+                    &pts,
+                    fallback_normal,
+                    0.008,
+                )
+            {
+                let wp = sample_polyline_at_t(&poly_b, bl.t_b.clamp(0.0, 1.0));
+                let idx = self.add_point(self.support.project_point(wp));
+                self.blends[b_i].pt_b = Some(idx);
+            }
+        }
     }
 
     pub fn open_point_indices(&self) -> Vec<usize> {
@@ -1721,15 +2212,19 @@ impl SketchData {
         let pb = sample_polyline_at_t(&poly_b, tb);
         let chord = pa.distance(pb).max(0.2);
         let default_dist = (chord * 0.35).clamp(0.08, 12.0);
+        let idx_a = self.add_point(self.support.project_point(pa));
+        let idx_b = self.add_point(self.support.project_point(pb));
         let id = self.alloc_id();
         self.blends.push(SketchBlend {
             id,
             edge_a: Some(edge_a),
             edge_b: Some(edge_b),
+            ext_a: Option::None,
+            ext_b: Option::None,
             t_a: ta,
             t_b: tb,
-            pt_a: Option::None,
-            pt_b: Option::None,
+            pt_a: Some(idx_a),
+            pt_b: Some(idx_b),
             continuity_a: continuity_n,
             continuity_b: continuity_n,
             length_a: default_dist,
@@ -1770,6 +2265,80 @@ impl SketchData {
             }
         }
         self.create_blend_with_params(edge_a, best.1, edge_b, best.2, continuity_n, fallback_normal)
+    }
+
+    /// Creates a **Cross-Sketch G^n Blend** bridging any combination of internal edges and external sketch curves.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_cross_blend(
+        &mut self,
+        edge_a: Option<EdgeTargetRef>,
+        ext_a: Option<ExternalEdgeRef>,
+        t_a: f32,
+        edge_b: Option<EdgeTargetRef>,
+        ext_b: Option<ExternalEdgeRef>,
+        t_b: f32,
+        continuity_n: usize,
+        fallback_normal: Vec3,
+    ) -> Option<u64> {
+        if let (Some(ia), Some(ib)) = (edge_a, edge_b)
+            && ext_a.is_none()
+            && ext_b.is_none()
+        {
+            return self.create_blend_with_params(ia, t_a, ib, t_b, continuity_n, fallback_normal);
+        }
+        if let (Some(ea), Some(eb)) = (&ext_a, &ext_b)
+            && ea.sketch_uid != 0
+            && ea.sketch_uid == eb.sketch_uid
+            && ea.target == eb.target
+        {
+            return Option::None;
+        }
+        let poly_a: Vec<Vec3> = if let Some(ref ext) = ext_a {
+            ext.cached_polyline.iter().map(|a| Vec3::from_array(*a)).collect()
+        } else if let Some(ia) = edge_a {
+            self.evaluate_target_raw_polyline(ia, fallback_normal, 0.008)
+        } else {
+            return Option::None;
+        };
+        let poly_b: Vec<Vec3> = if let Some(ref ext) = ext_b {
+            ext.cached_polyline.iter().map(|a| Vec3::from_array(*a)).collect()
+        } else if let Some(ib) = edge_b {
+            self.evaluate_target_raw_polyline(ib, fallback_normal, 0.008)
+        } else {
+            return Option::None;
+        };
+        if poly_a.len() < 2 || poly_b.len() < 2 {
+            return Option::None;
+        }
+        let ta = t_a.clamp(0.0, 1.0);
+        let tb = t_b.clamp(0.0, 1.0);
+        let pa = sample_polyline_at_t(&poly_a, ta);
+        let pb = sample_polyline_at_t(&poly_b, tb);
+        let chord = pa.distance(pb).max(0.2);
+        let default_dist = (chord * 0.35).clamp(0.08, 12.0);
+        let idx_a = self.add_point(self.support.project_point(pa));
+        let idx_b = self.add_point(self.support.project_point(pb));
+        let id = self.alloc_id();
+        self.blends.push(SketchBlend {
+            id,
+            edge_a,
+            edge_b,
+            ext_a,
+            ext_b,
+            t_a: ta,
+            t_b: tb,
+            pt_a: Some(idx_a),
+            pt_b: Some(idx_b),
+            continuity_a: continuity_n,
+            continuity_b: continuity_n,
+            length_a: default_dist,
+            length_b: default_dist,
+            flip_a: false,
+            flip_b: false,
+            is_construction: false,
+            expanded: true,
+        });
+        Some(id)
     }
 
     /// Finds a common host curve (`EdgeTargetRef`) when 1+ selected points lie close to an edge (or already pinned).
@@ -1933,11 +2502,42 @@ impl SketchData {
         self.trims.len() != before
     }
 
-    /// Deletes ONLY the Blend object without touching points or source Point Groups.
+    /// Deletes ONLY the Blend object and cleans up any endpoint vertices exclusive to that Blend
+    /// (preserving shared points reused by any group, split, trim, constraint, or another blend).
     pub fn ungroup_blend(&mut self, blend_id: u64) -> bool {
-        let before = self.blends.len();
-        self.blends.retain(|b| b.id != blend_id);
-        self.blends.len() != before
+        let Some(pos) = self.blends.iter().position(|b| b.id == blend_id) else {
+            return false;
+        };
+        let removed = self.blends.remove(pos);
+        let mut victims = Vec::new();
+        for pt_opt in [removed.pt_a, removed.pt_b] {
+            if let Some(pi) = pt_opt
+                && pi < self.points.len()
+                && !self.is_point_referenced_outside_deleted_blend(pi)
+                && !victims.contains(&pi)
+            {
+                victims.push(pi);
+            }
+        }
+        if !victims.is_empty() {
+            self.remove_points(&victims);
+        }
+        true
+    }
+
+    fn is_point_referenced_outside_deleted_blend(&self, pt_idx: usize) -> bool {
+        self.segments.iter().any(|s| s.point_indices.contains(&pt_idx))
+            || self.point_pins.contains_key(&pt_idx)
+            || self.blends.iter().any(|b| b.pt_a == Some(pt_idx) || b.pt_b == Some(pt_idx))
+            || self.splits.iter().any(|sp| {
+                sp.marks.iter().any(|m| m.point_idx == pt_idx) || sp.split_points.contains(&pt_idx)
+            })
+            || self.trims.iter().any(|t| t.pt_a == pt_idx || t.pt_b == pt_idx)
+            || self.constraints.iter().any(|c| {
+                c.pt_a == ConstraintAnchor::Point(pt_idx)
+                    || c.pt_b == ConstraintAnchor::Point(pt_idx)
+                    || c.pt_c == Some(ConstraintAnchor::Point(pt_idx))
+            })
     }
 
     fn release_pins_for_target(&mut self, target: EdgeTargetRef) {
@@ -2470,17 +3070,63 @@ impl SketchData {
             tr.pt_b = nb;
             true
         });
-        let valid_segs: BTreeSet<u64> = self.segments.iter().map(|s| s.id).collect();
-        let valid_splits: BTreeSet<u64> = self.splits.iter().map(|s| s.id).collect();
-        self.blends.retain(|bl| {
-            let ok = |edge: Option<EdgeTargetRef>| match edge {
-                Some(EdgeTargetRef::Segment(id)) => valid_segs.contains(&id),
-                Some(EdgeTargetRef::SplitPiece { split_id, .. }) => {
-                    valid_splits.contains(&split_id)
-                }
-                _ => false,
+        self.constraints.retain_mut(|cn| {
+            let (Some(na), Some(nb)) = (
+                cn.pt_a.remap_after_remove(&remap),
+                cn.pt_b.remap_after_remove(&remap),
+            ) else {
+                return false;
             };
-            ok(bl.edge_a) && ok(bl.edge_b)
+            cn.pt_a = na;
+            cn.pt_b = nb;
+            match cn.kind {
+                SketchConstraintKind::Distance => na != nb,
+                SketchConstraintKind::Fixed => {
+                    cn.pt_b = na;
+                    true
+                }
+                SketchConstraintKind::Angle => {
+                    let Some(nc) = cn.pt_c.and_then(|c| c.remap_after_remove(&remap)) else {
+                        return false;
+                    };
+                    cn.pt_c = Some(nc);
+                    na != nb && nb != nc && na != nc
+                }
+            }
+        });
+        let valid_segs: BTreeSet<u64> = self.segments.iter().map(|s| s.id).collect();
+        let valid_chains: BTreeSet<u64> = self.chains.iter().map(|c| c.id).collect();
+        let valid_splits: BTreeSet<u64> = self.splits.iter().map(|s| s.id).collect();
+        self.blends.retain_mut(|bl| {
+            let side_ok = |edge: Option<EdgeTargetRef>, ext: Option<&ExternalEdgeRef>| {
+                if ext.is_some_and(|e| e.cached_polyline.len() >= 2) {
+                    return true;
+                }
+                match edge {
+                    Some(EdgeTargetRef::Segment(id)) => valid_segs.contains(&id),
+                    Some(EdgeTargetRef::Chain(id)) => valid_chains.contains(&id),
+                    Some(EdgeTargetRef::SplitPiece { split_id, .. }) => {
+                        valid_splits.contains(&split_id)
+                    }
+                    Option::None => false,
+                }
+            };
+            if !side_ok(bl.edge_a, bl.ext_a.as_ref()) || !side_ok(bl.edge_b, bl.ext_b.as_ref()) {
+                return false;
+            }
+            if let Some(old_a) = bl.pt_a {
+                let Some(new_a) = remap.get(old_a).copied().flatten() else {
+                    return false;
+                };
+                bl.pt_a = Some(new_a);
+            }
+            if let Some(old_b) = bl.pt_b {
+                let Some(new_b) = remap.get(old_b).copied().flatten() else {
+                    return false;
+                };
+                bl.pt_b = Some(new_b);
+            }
+            true
         });
 
         for ch in &mut self.chains {
@@ -2497,6 +3143,1255 @@ impl SketchData {
                 .collect();
         }
         self.prune_degenerate_chains();
+    }
+
+    /// Transforms points & custom handles when a Dependent sketch tracks an updated parent Datum Plane frame.
+    pub fn sync_to_plane_frame(
+        &mut self,
+        plane_name: String,
+        plane_uid: u64,
+        new_o: Vec3,
+        new_u: Vec3,
+        new_v: Vec3,
+        new_n: Vec3,
+    ) -> bool {
+        let Some((old_o, old_u, old_v, old_n)) = self.support.frame() else {
+            return false;
+        };
+        let uid_opt = (plane_uid != 0).then_some(plane_uid);
+        let unchanged = (old_o - new_o).length_squared() < 1e-9
+            && (old_u - new_u).length_squared() < 1e-9
+            && (old_v - new_v).length_squared() < 1e-9
+            && (old_n - new_n).length_squared() < 1e-9
+            && self.support.display_name() == format!("Plane · {plane_name}")
+            && self.support.plane_uid() == uid_opt;
+        if unchanged {
+            return false;
+        }
+
+        let xform_vec = |v: Vec3| -> Vec3 {
+            let cu = v.dot(old_u);
+            let cv = v.dot(old_v);
+            let cn = v.dot(old_n);
+            new_u * cu + new_v * cv + new_n * cn
+        };
+        for p in &mut self.points {
+            let rel = Vec3::from_array(*p) - old_o;
+            *p = (new_o + xform_vec(rel)).to_array();
+        }
+        for seg in &mut self.segments {
+            for h in &mut seg.handles {
+                h.in_offset = xform_vec(Vec3::from_array(h.in_offset)).to_array();
+                h.out_offset = xform_vec(Vec3::from_array(h.out_offset)).to_array();
+            }
+        }
+        for ch in &mut self.chains {
+            for h in &mut ch.spline_handles {
+                h.in_offset = xform_vec(Vec3::from_array(h.in_offset)).to_array();
+                h.out_offset = xform_vec(Vec3::from_array(h.out_offset)).to_array();
+            }
+        }
+        let dep = self.support.is_dependent();
+        self.support = SketchPlaneSupport::CustomPlane {
+            plane_name,
+            origin: new_o.to_array(),
+            u_axis: new_u.to_array(),
+            v_axis: new_v.to_array(),
+            normal: new_n.to_array(),
+            plane_uid: uid_opt.or_else(|| self.support.plane_uid()),
+            dependent: dep,
+        };
+        self.sync_pinned_points(new_n);
+        true
+    }
+
+    /// Merges two vertices (`keep_idx` survives; `drop_idx` is deleted and every curve/split/trim/constraint
+    /// reference is cleanly rewired onto `keep_idx`), enabling parametric coincident closures.
+    pub fn merge_vertices(&mut self, keep_idx: usize, drop_idx: usize) -> bool {
+        if keep_idx >= self.points.len()
+            || drop_idx >= self.points.len()
+            || keep_idx == drop_idx
+        {
+            return false;
+        }
+
+        if !self.point_pins.contains_key(&keep_idx)
+            && let Some(pin) = self.point_pins.get(&drop_idx).copied()
+        {
+            self.point_pins.insert(keep_idx, pin);
+        }
+        self.point_pins.remove(&drop_idx);
+
+        for seg in &mut self.segments {
+            let mut next_idx = Vec::with_capacity(seg.point_indices.len());
+            let mut next_w = Vec::with_capacity(seg.point_indices.len());
+            for (pos, &pi) in seg.point_indices.iter().enumerate() {
+                let mapped = if pi == drop_idx { keep_idx } else { pi };
+                if next_idx.last().copied() != Some(mapped) {
+                    next_idx.push(mapped);
+                    next_w.push(seg.weights.get(pos).copied().unwrap_or(1.0));
+                }
+            }
+            seg.point_indices = next_idx;
+            seg.weights = next_w;
+
+            let has_keep_h = seg.handles.iter().any(|h| h.point_idx == keep_idx);
+            if has_keep_h {
+                seg.handles.retain(|h| h.point_idx != drop_idx);
+            } else {
+                for h in &mut seg.handles {
+                    if h.point_idx == drop_idx {
+                        h.point_idx = keep_idx;
+                    }
+                }
+            }
+        }
+        for ch in &mut self.chains {
+            let has_keep_h = ch.spline_handles.iter().any(|h| h.point_idx == keep_idx);
+            if has_keep_h {
+                ch.spline_handles.retain(|h| h.point_idx != drop_idx);
+            } else {
+                for h in &mut ch.spline_handles {
+                    if h.point_idx == drop_idx {
+                        h.point_idx = keep_idx;
+                    }
+                }
+            }
+        }
+        for sp in &mut self.splits {
+            let mut seen = BTreeSet::new();
+            sp.marks.retain_mut(|m| {
+                if m.point_idx == drop_idx {
+                    m.point_idx = keep_idx;
+                }
+                seen.insert(m.point_idx)
+            });
+            let mut seen_pts = BTreeSet::new();
+            sp.split_points.retain_mut(|pi| {
+                if *pi == drop_idx {
+                    *pi = keep_idx;
+                }
+                seen_pts.insert(*pi)
+            });
+        }
+        self.trims.retain_mut(|tr| {
+            if tr.pt_a == drop_idx {
+                tr.pt_a = keep_idx;
+            }
+            if tr.pt_b == drop_idx {
+                tr.pt_b = keep_idx;
+            }
+            tr.pt_a != tr.pt_b
+        });
+        self.constraints.retain_mut(|cn| {
+            cn.pt_a = cn.pt_a.remap_after_merge(keep_idx, drop_idx);
+            cn.pt_b = cn.pt_b.remap_after_merge(keep_idx, drop_idx);
+            if let Some(c) = cn.pt_c {
+                cn.pt_c = Some(c.remap_after_merge(keep_idx, drop_idx));
+            }
+            match cn.kind {
+                SketchConstraintKind::Distance => cn.pt_a != cn.pt_b,
+                SketchConstraintKind::Fixed => true,
+                SketchConstraintKind::Angle => cn.pt_c.is_some_and(|c| {
+                    cn.pt_a != cn.pt_b && cn.pt_b != c && cn.pt_a != c
+                }),
+            }
+        });
+        for bl in &mut self.blends {
+            if bl.pt_a == Some(drop_idx) {
+                bl.pt_a = Some(keep_idx);
+            }
+            if bl.pt_b == Some(drop_idx) {
+                bl.pt_b = Some(keep_idx);
+            }
+        }
+
+        self.remove_points(&[drop_idx]);
+        true
+    }
+
+    /// Returns `(x_axis, y_axis, z_axis)` used by local Distance & Angle constraints (plane-local `(u, v, n)` when on a plane, else world XYZ).
+    pub fn constraint_local_axes(&self) -> (Vec3, Vec3, Vec3) {
+        if let Some((_, u, v, n)) = self.support.frame() {
+            (u.normalize_or_zero(), v.normalize_or_zero(), n.normalize_or_zero())
+        } else {
+            (Vec3::X, Vec3::Y, Vec3::Z)
+        }
+    }
+
+    /// Resolves any `ConstraintAnchor` (`Point`, `WorldOrigin`, or `PlaneOrigin`) into 3D coordinates.
+    pub fn resolve_anchor_pos(&self, anchor: ConstraintAnchor, pts: &[Vec3]) -> Option<Vec3> {
+        match anchor {
+            ConstraintAnchor::Point(idx) => pts.get(idx).copied(),
+            ConstraintAnchor::WorldOrigin => Some(Vec3::ZERO),
+            ConstraintAnchor::PlaneOrigin => {
+                Some(self.support.frame().map(|(o, ..)| o).unwrap_or(Vec3::ZERO))
+            }
+        }
+    }
+
+    pub fn is_valid_anchor(&self, anchor: ConstraintAnchor) -> bool {
+        match anchor {
+            ConstraintAnchor::Point(i) => i < self.points.len(),
+            ConstraintAnchor::WorldOrigin => true,
+            ConstraintAnchor::PlaneOrigin => self.support.frame().is_some(),
+        }
+    }
+
+    /// Resolves the deterministic reference normal for an Angle constraint.
+    pub fn angle_constraint_normal(
+        &self,
+        cn: &SketchConstraint,
+        pa: Vec3,
+        pb: Vec3,
+        pc: Vec3,
+        fallback_n: Vec3,
+    ) -> Vec3 {
+        if let Some((_, _, _, n)) = self.support.frame()
+            && n.length_squared() > 1e-6
+        {
+            return n.normalize();
+        }
+        if let Some(arr) = cn.ref_normal {
+            let rn = Vec3::from_array(arr);
+            if rn.length_squared() > 1e-6 {
+                return rn.normalize();
+            }
+        }
+        let cross = (pa - pb).cross(pc - pb);
+        if cross.length_squared() > 1e-8 {
+            cross.normalize()
+        } else if fallback_n.length_squared() > 1e-6 {
+            fallback_n.normalize()
+        } else {
+            Vec3::Z
+        }
+    }
+
+    /// Computes `[0, 360)` oriented degree angle for `cn` respecting `cn.inverted` sweep direction.
+    pub fn measured_angle_deg(
+        &self,
+        cn: &SketchConstraint,
+        pa: Vec3,
+        pb: Vec3,
+        pc: Vec3,
+        fallback_n: Vec3,
+    ) -> f32 {
+        let rot_n = self.angle_constraint_normal(cn, pa, pb, pc, fallback_n);
+        let u = pa - pb;
+        let v = pc - pb;
+        let u_p = (u - rot_n * u.dot(rot_n)).normalize_or_zero();
+        let v_p = (v - rot_n * v.dot(rot_n)).normalize_or_zero();
+        if u_p.length_squared() <= 1e-6 || v_p.length_squared() <= 1e-6 {
+            return normalize_angle_360(cn.target_angle_deg);
+        }
+        let ccw_rad = rot_n
+            .dot(u_p.cross(v_p))
+            .atan2(u_p.dot(v_p))
+            .rem_euclid(std::f32::consts::TAU);
+        let deg_ccw = ccw_rad.to_degrees();
+        let deg = if cn.inverted { 360.0 - deg_ccw } else { deg_ccw };
+        normalize_angle_360(deg)
+    }
+
+    /// Prevents duplicate Distance constraints on the exact same unordered anchor pair `{a, b}`.
+    pub fn find_existing_distance_constraint(
+        &self,
+        a: ConstraintAnchor,
+        b: ConstraintAnchor,
+    ) -> Option<u64> {
+        self.constraints.iter().find_map(|c| {
+            (c.kind == SketchConstraintKind::Distance
+                && ((c.pt_a == a && c.pt_b == b) || (c.pt_a == b && c.pt_b == a)))
+            .then_some(c.id)
+        })
+    }
+
+    /// Prevents duplicate Angle constraints on the exact same corner & unordered ray pair `{a, c}`.
+    pub fn find_existing_angle_constraint(
+        &self,
+        a: ConstraintAnchor,
+        corner: ConstraintAnchor,
+        c: ConstraintAnchor,
+    ) -> Option<u64> {
+        self.constraints.iter().find_map(|cn| {
+            (cn.kind == SketchConstraintKind::Angle
+                && cn.pt_b == corner
+                && cn.pt_c.is_some_and(|rc| {
+                    (cn.pt_a == a && rc == c) || (cn.pt_a == c && rc == a)
+                }))
+            .then_some(cn.id)
+        })
+    }
+
+    /// Prevents duplicate Fixed position-lock constraints on the same anchor.
+    pub fn find_existing_fixed_constraint(&self, a: ConstraintAnchor) -> Option<u64> {
+        self.constraints
+            .iter()
+            .find_map(|c| (c.kind == SketchConstraintKind::Fixed && c.pt_a == a).then_some(c.id))
+    }
+
+    /// Returns true if `pt_idx` has an active Position-Lock (`Fixed`) constraint.
+    pub fn is_point_locked(&self, pt_idx: usize) -> bool {
+        self.constraints.iter().any(|c| {
+            !c.is_reference
+                && c.kind == SketchConstraintKind::Fixed
+                && c.pt_a == ConstraintAnchor::Point(pt_idx)
+        })
+    }
+
+    /// Creates a new Position-Lock (`Fixed`) constraint locking `pt_idx` at its current position.
+    pub fn create_fixed_constraint(&mut self, pt_idx: usize) -> Option<u64> {
+        let (id, created) = self.get_or_create_fixed_constraint(pt_idx)?;
+        created.then_some(id)
+    }
+
+    /// Returns `(id, true)` if created, or `(existing_id, false)` if already position-locked.
+    pub fn get_or_create_fixed_constraint(&mut self, pt_idx: usize) -> Option<(u64, bool)> {
+        let p = *self.points.get(pt_idx)?;
+        let anchor = ConstraintAnchor::Point(pt_idx);
+        if let Some(existing) = self.find_existing_fixed_constraint(anchor) {
+            return Some((existing, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Fixed,
+            pt_a: anchor,
+            pt_b: anchor,
+            fixed_pos: p,
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a new Distance constraint (using local X/Y on planes and direct distance in 3D).
+    /// Returns `None` if invalid or a Distance constraint already exists for these exact anchors.
+    pub fn create_distance_constraint(
+        &mut self,
+        pt_a: impl Into<ConstraintAnchor>,
+        pt_b: impl Into<ConstraintAnchor>,
+    ) -> Option<u64> {
+        let (id, created) = self.get_or_create_distance_constraint(pt_a, pt_b)?;
+        created.then_some(id)
+    }
+
+    /// Returns `(id, true)` if created, or `(existing_id, false)` if already exists on `{pt_a, pt_b}`.
+    pub fn get_or_create_distance_constraint(
+        &mut self,
+        pt_a: impl Into<ConstraintAnchor>,
+        pt_b: impl Into<ConstraintAnchor>,
+    ) -> Option<(u64, bool)> {
+        let a = pt_a.into();
+        let b = pt_b.into();
+        if a == b || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) {
+            return Option::None;
+        }
+        if let Some(existing_id) = self.find_existing_distance_constraint(a, b) {
+            return Some((existing_id, false));
+        }
+        let pts = self.vec3_points();
+        let pa = self.resolve_anchor_pos(a, &pts)?;
+        let pb = self.resolve_anchor_pos(b, &pts)?;
+        let d = pb - pa;
+        let in_plane = self.support.frame().is_some();
+        let (ax_x, ax_y, ax_z) = self.constraint_local_axes();
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Distance,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Option::None,
+            direct: !in_plane,
+            enable_x: true,
+            enable_y: true,
+            enable_z: !in_plane,
+            target_x: d.dot(ax_x),
+            target_y: d.dot(ax_y),
+            target_z: d.dot(ax_z),
+            target_direct: d.length().max(0.0),
+            target_angle_deg: 90.0,
+            inverted: false,
+            ref_normal: Option::None,
+            fixed_pos: [0.0; 3],
+            dim_offset: Option::None,
+            ref_direct: Option::None,
+            ref_x: Option::None,
+            ref_y: Option::None,
+            ref_z: Option::None,
+            ref_angle: Option::None,
+            is_reference: false,
+            expanded: false,
+        });
+        Some((id, true))
+    }
+
+    /// Creates a new `0..360°` Angle constraint around `pt_b`.
+    /// Returns `None` if invalid or an Angle constraint already exists for this corner & ray pair.
+    pub fn create_angle_constraint(
+        &mut self,
+        pt_a: impl Into<ConstraintAnchor>,
+        pt_b: impl Into<ConstraintAnchor>,
+        pt_c: impl Into<ConstraintAnchor>,
+    ) -> Option<u64> {
+        let (id, created) = self.get_or_create_angle_constraint(pt_a, pt_b, pt_c)?;
+        created.then_some(id)
+    }
+
+    /// Returns `(id, true)` if created, or `(existing_id, false)` if already exists on `{pt_a, pt_b, pt_c}`.
+    pub fn get_or_create_angle_constraint(
+        &mut self,
+        pt_a: impl Into<ConstraintAnchor>,
+        pt_b: impl Into<ConstraintAnchor>,
+        pt_c: impl Into<ConstraintAnchor>,
+    ) -> Option<(u64, bool)> {
+        let a = pt_a.into();
+        let b = pt_b.into();
+        let c = pt_c.into();
+        if !self.is_valid_anchor(a)
+            || !self.is_valid_anchor(b)
+            || !self.is_valid_anchor(c)
+            || a == b
+            || b == c
+            || a == c
+        {
+            return Option::None;
+        }
+        if let Some(existing_id) = self.find_existing_angle_constraint(a, b, c) {
+            return Some((existing_id, false));
+        }
+        let pts = self.vec3_points();
+        let pa = self.resolve_anchor_pos(a, &pts)?;
+        let pb = self.resolve_anchor_pos(b, &pts)?;
+        let pc = self.resolve_anchor_pos(c, &pts)?;
+        let stub = SketchConstraint::default();
+        let rot_n = self.angle_constraint_normal(&stub, pa, pb, pc, Vec3::Z);
+        let u = (pa - pb - rot_n * (pa - pb).dot(rot_n)).normalize_or_zero();
+        let v = (pc - pb - rot_n * (pc - pb).dot(rot_n)).normalize_or_zero();
+        let deg = if u.length_squared() > 1e-6 && v.length_squared() > 1e-6 {
+            let ccw = rot_n
+                .dot(u.cross(v))
+                .atan2(u.dot(v))
+                .rem_euclid(std::f32::consts::TAU);
+            normalize_angle_360(ccw.to_degrees())
+        } else {
+            90.0
+        };
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Angle,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Some(c),
+            direct: true,
+            enable_x: true,
+            enable_y: true,
+            enable_z: false,
+            target_x: 0.0,
+            target_y: 0.0,
+            target_z: 0.0,
+            target_direct: 1.0,
+            target_angle_deg: deg,
+            inverted: false,
+            ref_normal: Some(rot_n.to_array()),
+            fixed_pos: [0.0; 3],
+            dim_offset: Option::None,
+            ref_direct: Option::None,
+            ref_x: Option::None,
+            ref_y: Option::None,
+            ref_z: Option::None,
+            ref_angle: Option::None,
+            is_reference: false,
+            expanded: false,
+        });
+        Some((id, true))
+    }
+
+    /// Flips an Angle constraint to its conjugate `(360° - θ)` sweeping in the opposite direction.
+    pub fn invert_angle_constraint(&mut self, constraint_id: u64) -> bool {
+        let Some(cn) = self.constraints.iter_mut().find(|c| c.id == constraint_id) else {
+            return false;
+        };
+        if cn.kind != SketchConstraintKind::Angle {
+            return false;
+        }
+        cn.target_angle_deg = normalize_angle_360(360.0 - cn.target_angle_deg);
+        cn.inverted = !cn.inverted;
+        true
+    }
+
+    /// Returns true if linking `dst_id -> src_id` would create a self-referential dependency cycle.
+    pub fn would_create_constraint_cycle(&self, dst_id: u64, src_id: u64) -> bool {
+        if dst_id == src_id {
+            return true;
+        }
+        let mut stack = vec![src_id];
+        let mut visited = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == dst_id {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(cn) = self.constraints.iter().find(|c| c.id == cur) {
+                for r in [cn.ref_direct, cn.ref_x, cn.ref_y, cn.ref_z, cn.ref_angle]
+                    .into_iter()
+                    .flatten()
+                {
+                    stack.push(r.source_id);
+                }
+            }
+        }
+        false
+    }
+
+    /// Links `dst_id`'s `dst_channel` scalar value to `src_id` (inferring the cleanest source channel).
+    pub fn link_constraint_channel(
+        &mut self,
+        dst_id: u64,
+        dst_channel: ConstraintChannel,
+        src_id: u64,
+    ) -> Result<ConstraintChannel, &'static str> {
+        if self.would_create_constraint_cycle(dst_id, src_id) {
+            return Err("Cannot link a constraint to itself or form a cycle");
+        }
+        let src = self
+            .constraints
+            .iter()
+            .find(|c| c.id == src_id)
+            .cloned()
+            .ok_or("Referenced constraint not found")?;
+        let src_channel = match (dst_channel, src.kind) {
+            (ConstraintChannel::Angle, SketchConstraintKind::Angle) => ConstraintChannel::Angle,
+            (_, SketchConstraintKind::Angle) => ConstraintChannel::Angle,
+            (_, SketchConstraintKind::Fixed) => {
+                return Err("Position Lock cannot be used as a scalar value driver");
+            }
+            (ConstraintChannel::Angle, SketchConstraintKind::Distance) => {
+                if src.direct {
+                    ConstraintChannel::Direct
+                } else if src.enable_x && (!src.enable_y || src.target_x.abs() >= src.target_y.abs()) {
+                    ConstraintChannel::X
+                } else {
+                    ConstraintChannel::Y
+                }
+            }
+            (ch, SketchConstraintKind::Distance) => {
+                if src.direct {
+                    ConstraintChannel::Direct
+                } else {
+                    match ch {
+                        ConstraintChannel::X if src.enable_x => {
+                            if src.target_x.abs() > 1e-4 || !src.enable_y {
+                                ConstraintChannel::X
+                            } else {
+                                ConstraintChannel::Y
+                            }
+                        }
+                        ConstraintChannel::Y if src.enable_y => {
+                            if src.target_y.abs() > 1e-4 || !src.enable_x {
+                                ConstraintChannel::Y
+                            } else {
+                                ConstraintChannel::X
+                            }
+                        }
+                        ConstraintChannel::Z if src.enable_z => ConstraintChannel::Z,
+                        _ if src.enable_x && !src.enable_y && !src.enable_z => ConstraintChannel::X,
+                        _ if src.enable_y && !src.enable_x && !src.enable_z => ConstraintChannel::Y,
+                        _ if src.enable_z && !src.enable_x && !src.enable_y => ConstraintChannel::Z,
+                        _ if src.target_x.abs() >= src.target_y.abs() && src.enable_x => {
+                            ConstraintChannel::X
+                        }
+                        _ if src.enable_y => ConstraintChannel::Y,
+                        _ => ConstraintChannel::Direct,
+                    }
+                }
+            }
+        };
+        if let Some(dst) = self.constraints.iter_mut().find(|c| c.id == dst_id) {
+            dst.set_ref_for_channel(
+                dst_channel,
+                Some(ConstraintValueRef {
+                    source_id: src_id,
+                    source_channel: src_channel,
+                }),
+            );
+        }
+        self.solve_constraints(&[]);
+        Ok(src_channel)
+    }
+
+    pub(crate) fn evaluate_effective_constraint_values(
+        &self,
+        pts: &[Vec3],
+    ) -> Vec<(f32, f32, f32, f32, f32)> {
+        let (ax_x, ax_y, ax_z) = self.constraint_local_axes();
+        let n = self.constraints.len();
+        let mut id_to_idx = HashMap::with_capacity(n);
+        let mut vals = Vec::with_capacity(n);
+
+        for (i, cn) in self.constraints.iter().enumerate() {
+            id_to_idx.insert(cn.id, i);
+            let mut v = (
+                cn.target_direct,
+                cn.target_x,
+                cn.target_y,
+                cn.target_z,
+                normalize_angle_360(cn.target_angle_deg),
+            );
+            if cn.is_reference
+                && let (Some(pa), Some(pb)) = (
+                    self.resolve_anchor_pos(cn.pt_a, pts),
+                    self.resolve_anchor_pos(cn.pt_b, pts),
+                )
+            {
+                match cn.kind {
+                    SketchConstraintKind::Distance => {
+                        let d = pb - pa;
+                        v.0 = d.length().max(0.0);
+                        v.1 = d.dot(ax_x);
+                        v.2 = d.dot(ax_y);
+                        v.3 = d.dot(ax_z);
+                    }
+                    SketchConstraintKind::Angle => {
+                        if let Some(pc) = cn.pt_c.and_then(|c| self.resolve_anchor_pos(c, pts)) {
+                            v.4 = self.measured_angle_deg(cn, pa, pb, pc, ax_z);
+                        }
+                    }
+                    SketchConstraintKind::Fixed => {}
+                }
+            }
+            vals.push(v);
+        }
+
+        let pick_ch = |t: (f32, f32, f32, f32, f32), ch: ConstraintChannel| -> f32 {
+            match ch {
+                ConstraintChannel::Direct => t.0,
+                ConstraintChannel::X => t.1,
+                ConstraintChannel::Y => t.2,
+                ConstraintChannel::Z => t.3,
+                ConstraintChannel::Angle => t.4,
+            }
+        };
+
+        for _ in 0..n {
+            let mut any = false;
+            for i in 0..n {
+                let cn = &self.constraints[i];
+                if cn.is_reference {
+                    continue;
+                }
+                if let Some(r) = cn.ref_direct
+                    && let Some(&si) = id_to_idx.get(&r.source_id)
+                {
+                    let nv = pick_ch(vals[si], r.source_channel).abs().max(0.0);
+                    if (vals[i].0 - nv).abs() > 1e-6 {
+                        vals[i].0 = nv;
+                        any = true;
+                    }
+                }
+                if let Some(r) = cn.ref_x
+                    && let Some(&si) = id_to_idx.get(&r.source_id)
+                {
+                    let nv = pick_ch(vals[si], r.source_channel);
+                    if (vals[i].1 - nv).abs() > 1e-6 {
+                        vals[i].1 = nv;
+                        any = true;
+                    }
+                }
+                if let Some(r) = cn.ref_y
+                    && let Some(&si) = id_to_idx.get(&r.source_id)
+                {
+                    let nv = pick_ch(vals[si], r.source_channel);
+                    if (vals[i].2 - nv).abs() > 1e-6 {
+                        vals[i].2 = nv;
+                        any = true;
+                    }
+                }
+                if let Some(r) = cn.ref_z
+                    && let Some(&si) = id_to_idx.get(&r.source_id)
+                {
+                    let nv = pick_ch(vals[si], r.source_channel);
+                    if (vals[i].3 - nv).abs() > 1e-6 {
+                        vals[i].3 = nv;
+                        any = true;
+                    }
+                }
+                if let Some(r) = cn.ref_angle
+                    && let Some(&si) = id_to_idx.get(&r.source_id)
+                {
+                    let nv = normalize_angle_360(pick_ch(vals[si], r.source_channel));
+                    if (vals[i].4 - nv).abs() > 1e-6 {
+                        vals[i].4 = nv;
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        vals
+    }
+
+    /// SolveSpace-style damped Levenberg-Marquardt exact-Jacobian geometric constraint solver:
+    /// - Minimal generalized DOF (2-DOF planar UV, 3-DOF world XYZ, 1-DOF Split/EdgePin sliding along curves)
+    /// - Hard `Fixed` locks & Blend endpoint pins preserved cleanly
+    /// - Exact coupled Distance / 0-dist Coincident / Local XYZ / `0..360°` Angle + Driven ref links
+    pub fn solve_constraints(&mut self, anchored_pts: &[usize]) {
+        if self.constraints.is_empty() || self.points.is_empty() {
+            return;
+        }
+        crate::constraint_solver::solve_sketch_constraints_lm(self, anchored_pts);
+        let fallback_n = self.support.frame().map(|(_, _, _, n)| n).unwrap_or(Vec3::Z);
+        self.sync_pinned_points(fallback_n);
+    }
+
+    /// Extracts a self-contained copy of selected points and every segment, handle, weight,
+    /// chain, split, blend, pin, and constraint belonging to them (for cross-sketch Ctrl+C).
+    pub fn extract_selection_subgraph(&self, selected: &[usize]) -> Option<SketchData> {
+        let mut pt_map: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut sub = SketchData {
+            support: self.support.clone(),
+            next_segment_id: 1,
+            ..Default::default()
+        };
+        for &old_i in selected {
+            if let Some(&pos) = self.points.get(old_i)
+                && !pt_map.contains_key(&old_i)
+            {
+                let new_i = sub.points.len();
+                pt_map.insert(old_i, new_i);
+                sub.points.push(pos);
+                sub.point_weights.push(self.point_weight(old_i));
+            }
+        }
+        if pt_map.is_empty() {
+            return Option::None;
+        }
+
+        let mut seg_map: BTreeMap<u64, u64> = BTreeMap::new();
+        for seg in &self.segments {
+            if seg.point_indices.iter().all(|i| pt_map.contains_key(i)) {
+                let mut copy = seg.clone();
+                let new_id = sub.alloc_id();
+                seg_map.insert(seg.id, new_id);
+                copy.id = new_id;
+                copy.point_indices = seg.point_indices.iter().map(|i| pt_map[i]).collect();
+                copy.handles = seg
+                    .handles
+                    .iter()
+                    .filter_map(|h| {
+                        pt_map.get(&h.point_idx).map(|&ni| PointBezierHandle {
+                            point_idx: ni,
+                            ..*h
+                        })
+                    })
+                    .collect();
+                sub.segments.push(copy);
+            }
+        }
+
+        let mut split_map: BTreeMap<u64, u64> = BTreeMap::new();
+        let map_edge_opt = |edge: Option<EdgeTargetRef>, seg_m: &BTreeMap<u64, u64>| match edge {
+            Some(EdgeTargetRef::Segment(id)) => seg_m.get(&id).copied().map(EdgeTargetRef::Segment),
+            _ => Option::None,
+        };
+        for sp in &self.splits {
+            let Some(new_host) = map_edge_opt(sp.host, &seg_map) else {
+                continue;
+            };
+            let marks: Vec<SplitMark> = sp
+                .marks
+                .iter()
+                .filter_map(|m| {
+                    pt_map.get(&m.point_idx).map(|&ni| SplitMark {
+                        point_idx: ni,
+                        ..*m
+                    })
+                })
+                .collect();
+            let split_points: Vec<usize> = sp
+                .split_points
+                .iter()
+                .filter_map(|i| pt_map.get(i).copied())
+                .collect();
+            if marks.is_empty() && split_points.is_empty() {
+                continue;
+            }
+            let new_sid = sub.alloc_id();
+            split_map.insert(sp.id, new_sid);
+            sub.splits.push(SketchSplit {
+                id: new_sid,
+                host: Some(new_host),
+                marks,
+                split_points,
+                hidden_pieces: sp.hidden_pieces.clone(),
+                expanded: sp.expanded,
+            });
+        }
+
+        let map_edge_full = |edge: EdgeTargetRef| -> Option<EdgeTargetRef> {
+            match edge {
+                EdgeTargetRef::Segment(id) => seg_map.get(&id).copied().map(EdgeTargetRef::Segment),
+                EdgeTargetRef::SplitPiece { split_id, piece_idx } => split_map
+                    .get(&split_id)
+                    .copied()
+                    .map(|sid| EdgeTargetRef::SplitPiece {
+                        split_id: sid,
+                        piece_idx,
+                    }),
+                EdgeTargetRef::Chain(_) => Option::None,
+            }
+        };
+
+        let mut chain_map: BTreeMap<u64, u64> = BTreeMap::new();
+        for ch in &self.chains {
+            let members = ch.effective_members();
+            let mapped_members: Option<Vec<EdgeTargetRef>> =
+                members.into_iter().map(map_edge_full).collect();
+            let Some(m_refs) = mapped_members else {
+                continue;
+            };
+            if m_refs.len() < 2 {
+                continue;
+            }
+            let new_cid = sub.alloc_id();
+            chain_map.insert(ch.id, new_cid);
+            sub.chains.push(SketchChain {
+                id: new_cid,
+                segment_ids: m_refs
+                    .iter()
+                    .filter_map(|r| match r {
+                        EdgeTargetRef::Segment(id) => Some(*id),
+                        _ => Option::None,
+                    })
+                    .collect(),
+                member_refs: m_refs,
+                spline_handles: ch
+                    .spline_handles
+                    .iter()
+                    .filter_map(|h| {
+                        pt_map.get(&h.point_idx).map(|&ni| PointBezierHandle {
+                            point_idx: ni,
+                            ..*h
+                        })
+                    })
+                    .collect(),
+                ..ch.clone()
+            });
+        }
+
+        for (&old_pi, pin) in &self.point_pins {
+            if let Some(&new_pi) = pt_map.get(&old_pi)
+                && let Some(new_tgt) = map_edge_full(pin.target).or_else(|| match pin.target {
+                    EdgeTargetRef::Chain(cid) => chain_map.get(&cid).copied().map(EdgeTargetRef::Chain),
+                    _ => Option::None,
+                })
+            {
+                sub.point_pins.insert(
+                    new_pi,
+                    EdgePin {
+                        target: new_tgt,
+                        t: pin.t,
+                    },
+                );
+            }
+        }
+
+        let map_edge_any = |edge: EdgeTargetRef| -> Option<EdgeTargetRef> {
+            map_edge_full(edge).or_else(|| match edge {
+                EdgeTargetRef::Chain(cid) => chain_map.get(&cid).copied().map(EdgeTargetRef::Chain),
+                _ => Option::None,
+            })
+        };
+
+        for bl in &self.blends {
+            let side_a = if let Some(ref ext) = bl.ext_a {
+                Some((bl.edge_a.and_then(map_edge_any), Some(ext.clone())))
+            } else {
+                bl.edge_a.and_then(map_edge_any).map(|e| (Some(e), Option::None))
+            };
+            let side_b = if let Some(ref ext) = bl.ext_b {
+                Some((bl.edge_b.and_then(map_edge_any), Some(ext.clone())))
+            } else {
+                bl.edge_b.and_then(map_edge_any).map(|e| (Some(e), Option::None))
+            };
+            let (Some((ea, xa)), Some((eb, xb))) = (side_a, side_b) else {
+                continue;
+            };
+            let mut bcopy = bl.clone();
+            bcopy.id = sub.alloc_id();
+            bcopy.edge_a = ea;
+            bcopy.ext_a = xa;
+            bcopy.edge_b = eb;
+            bcopy.ext_b = xb;
+            bcopy.pt_a = bl.pt_a.and_then(|i| pt_map.get(&i).copied());
+            bcopy.pt_b = bl.pt_b.and_then(|i| pt_map.get(&i).copied());
+            sub.blends.push(bcopy);
+        }
+
+        let map_anchor = |a: ConstraintAnchor| -> Option<ConstraintAnchor> {
+            match a {
+                ConstraintAnchor::Point(i) => pt_map.get(&i).copied().map(ConstraintAnchor::Point),
+                ConstraintAnchor::WorldOrigin | ConstraintAnchor::PlaneOrigin => Some(a),
+            }
+        };
+        let mut cn_map: BTreeMap<u64, u64> = BTreeMap::new();
+        for cn in &self.constraints {
+            let (Some(a), Some(b)) = (map_anchor(cn.pt_a), map_anchor(cn.pt_b)) else {
+                continue;
+            };
+            let c_opt = match cn.pt_c {
+                Some(old_c) => match map_anchor(old_c) {
+                    Some(nc) => Some(nc),
+                    Option::None => continue,
+                },
+                Option::None => Option::None,
+            };
+            let new_id = sub.alloc_id();
+            cn_map.insert(cn.id, new_id);
+            let mut copy = cn.clone();
+            copy.id = new_id;
+            copy.pt_a = a;
+            copy.pt_b = b;
+            copy.pt_c = c_opt;
+            sub.constraints.push(copy);
+        }
+        for cn in &mut sub.constraints {
+            let remap_ref = |r: &mut Option<ConstraintValueRef>| {
+                if let Some(rv) = r {
+                    if let Some(&mapped_src) = cn_map.get(&rv.source_id) {
+                        rv.source_id = mapped_src;
+                    } else {
+                        *r = Option::None;
+                    }
+                }
+            };
+            remap_ref(&mut cn.ref_direct);
+            remap_ref(&mut cn.ref_x);
+            remap_ref(&mut cn.ref_y);
+            remap_ref(&mut cn.ref_z);
+            remap_ref(&mut cn.ref_angle);
+        }
+
+        Some(sub)
+    }
+
+    /// Pastes a copied subgraph at exact coordinates (adapting Plane <-> 3D support & local axes seamlessly).
+    pub fn paste_subgraph(&mut self, clip: &SketchData) -> Vec<usize> {
+        if clip.points.is_empty() {
+            return Vec::new();
+        }
+        let base_idx = self.points.len();
+        let src_frame = clip.support.frame();
+        let dst_frame = self.support.frame();
+        let (src_u, src_v, src_n) = src_frame
+            .map(|(_, u, v, n)| (u, v, n))
+            .unwrap_or((Vec3::X, Vec3::Y, Vec3::Z));
+        let (dst_u, dst_v, dst_n) = dst_frame
+            .map(|(_, u, v, n)| (u, v, n))
+            .unwrap_or((Vec3::X, Vec3::Y, Vec3::Z));
+
+        let mut pasted_pts = Vec::with_capacity(clip.points.len());
+        for (i, &arr) in clip.points.iter().enumerate() {
+            let world_p = Vec3::from_array(arr);
+            let target_p = self.support.project_point(world_p);
+            let idx = self.points.len();
+            self.points.push(target_p.to_array());
+            self.point_weights.push(clip.point_weight(i));
+            pasted_pts.push(idx);
+        }
+
+        let adapt_offset = |off: [f32; 3]| -> [f32; 3] {
+            let v = Vec3::from_array(off);
+            if dst_frame.is_some() {
+                (v - dst_n * v.dot(dst_n)).to_array()
+            } else {
+                off
+            }
+        };
+
+        let mut seg_map: BTreeMap<u64, u64> = BTreeMap::new();
+        for seg in &clip.segments {
+            let new_id = self.alloc_id();
+            seg_map.insert(seg.id, new_id);
+            let mut copy = seg.clone();
+            copy.id = new_id;
+            copy.point_indices = seg.point_indices.iter().map(|i| i + base_idx).collect();
+            copy.handles = seg
+                .handles
+                .iter()
+                .map(|h| PointBezierHandle {
+                    point_idx: h.point_idx + base_idx,
+                    mode: h.mode,
+                    in_offset: adapt_offset(h.in_offset),
+                    out_offset: adapt_offset(h.out_offset),
+                })
+                .collect();
+            self.segments.push(copy);
+        }
+
+        let mut split_map: BTreeMap<u64, u64> = BTreeMap::new();
+        for sp in &clip.splits {
+            let Some(EdgeTargetRef::Segment(old_host)) = sp.host else {
+                continue;
+            };
+            let Some(&new_host) = seg_map.get(&old_host) else {
+                continue;
+            };
+            let new_sid = self.alloc_id();
+            split_map.insert(sp.id, new_sid);
+            self.splits.push(SketchSplit {
+                id: new_sid,
+                host: Some(EdgeTargetRef::Segment(new_host)),
+                marks: sp
+                    .marks
+                    .iter()
+                    .map(|m| SplitMark {
+                        point_idx: m.point_idx + base_idx,
+                        ..*m
+                    })
+                    .collect(),
+                split_points: sp.split_points.iter().map(|i| i + base_idx).collect(),
+                hidden_pieces: sp.hidden_pieces.clone(),
+                expanded: sp.expanded,
+            });
+        }
+
+        let map_edge_no_chain = |edge: EdgeTargetRef| -> Option<EdgeTargetRef> {
+            match edge {
+                EdgeTargetRef::Segment(id) => seg_map.get(&id).copied().map(EdgeTargetRef::Segment),
+                EdgeTargetRef::SplitPiece { split_id, piece_idx } => split_map
+                    .get(&split_id)
+                    .copied()
+                    .map(|sid| EdgeTargetRef::SplitPiece {
+                        split_id: sid,
+                        piece_idx,
+                    }),
+                EdgeTargetRef::Chain(_) => Option::None,
+            }
+        };
+
+        let mut chain_map: BTreeMap<u64, u64> = BTreeMap::new();
+        for ch in &clip.chains {
+            let mapped: Option<Vec<EdgeTargetRef>> =
+                ch.effective_members().into_iter().map(map_edge_no_chain).collect();
+            let Some(m_refs) = mapped else {
+                continue;
+            };
+            let new_cid = self.alloc_id();
+            chain_map.insert(ch.id, new_cid);
+            self.chains.push(SketchChain {
+                id: new_cid,
+                segment_ids: m_refs
+                    .iter()
+                    .filter_map(|r| match r {
+                        EdgeTargetRef::Segment(id) => Some(*id),
+                        _ => Option::None,
+                    })
+                    .collect(),
+                member_refs: m_refs,
+                spline_handles: ch
+                    .spline_handles
+                    .iter()
+                    .map(|h| PointBezierHandle {
+                        point_idx: h.point_idx + base_idx,
+                        mode: h.mode,
+                        in_offset: adapt_offset(h.in_offset),
+                        out_offset: adapt_offset(h.out_offset),
+                    })
+                    .collect(),
+                ..ch.clone()
+            });
+        }
+
+        let map_edge_any = |edge: EdgeTargetRef| -> Option<EdgeTargetRef> {
+            map_edge_no_chain(edge).or_else(|| match edge {
+                EdgeTargetRef::Chain(cid) => chain_map.get(&cid).copied().map(EdgeTargetRef::Chain),
+                _ => Option::None,
+            })
+        };
+
+        for (&old_pi, pin) in &clip.point_pins {
+            if let Some(new_tgt) = map_edge_any(pin.target) {
+                self.point_pins.insert(
+                    old_pi + base_idx,
+                    EdgePin {
+                        target: new_tgt,
+                        t: pin.t,
+                    },
+                );
+            }
+        }
+
+        for bl in &clip.blends {
+            let ea = bl.edge_a.and_then(map_edge_any);
+            let eb = bl.edge_b.and_then(map_edge_any);
+            if (ea.is_none() && bl.ext_a.is_none()) || (eb.is_none() && bl.ext_b.is_none()) {
+                continue;
+            }
+            let new_bid = self.alloc_id();
+            self.blends.push(SketchBlend {
+                id: new_bid,
+                edge_a: ea,
+                edge_b: eb,
+                pt_a: bl.pt_a.map(|i| i + base_idx),
+                pt_b: bl.pt_b.map(|i| i + base_idx),
+                ..bl.clone()
+            });
+        }
+
+        let adapt_anchor = |a: ConstraintAnchor| -> Option<ConstraintAnchor> {
+            match a {
+                ConstraintAnchor::Point(i) => Some(ConstraintAnchor::Point(i + base_idx)),
+                ConstraintAnchor::WorldOrigin => Some(ConstraintAnchor::WorldOrigin),
+                ConstraintAnchor::PlaneOrigin => {
+                    if dst_frame.is_some() {
+                        Some(ConstraintAnchor::PlaneOrigin)
+                    } else if src_frame.is_some_and(|(o, ..)| o.length_squared() < 1e-6) {
+                        Some(ConstraintAnchor::WorldOrigin)
+                    } else {
+                        Option::None
+                    }
+                }
+            }
+        };
+
+        let mut cn_map: BTreeMap<u64, u64> = BTreeMap::new();
+        let paste_start_cn = self.constraints.len();
+        for cn in &clip.constraints {
+            let (Some(a), Some(b)) = (adapt_anchor(cn.pt_a), adapt_anchor(cn.pt_b)) else {
+                continue;
+            };
+            let c_opt = match cn.pt_c {
+                Some(oc) => match adapt_anchor(oc) {
+                    Some(nc) => Some(nc),
+                    Option::None => continue,
+                },
+                Option::None => Option::None,
+            };
+            let new_cid = self.alloc_id();
+            cn_map.insert(cn.id, new_cid);
+            let mut copy = cn.clone();
+            copy.id = new_cid;
+            copy.pt_a = a;
+            copy.pt_b = b;
+            copy.pt_c = c_opt;
+            if copy.kind == SketchConstraintKind::Fixed {
+                copy.fixed_pos = self
+                    .support
+                    .project_point(Vec3::from_array(copy.fixed_pos))
+                    .to_array();
+            } else if dst_frame.is_none() && src_frame.is_some() && !copy.direct {
+                // Convert plane-local delta cleanly into 3D world space (removing plane dependency).
+                let world_d = src_u * copy.target_x + src_v * copy.target_y + src_n * copy.target_z;
+                copy.target_x = world_d.x;
+                copy.target_y = world_d.y;
+                copy.target_z = world_d.z;
+                if src_u.distance_squared(Vec3::X) > 1e-4 || src_v.distance_squared(Vec3::Y) > 1e-4 {
+                    copy.direct = true;
+                    copy.target_direct = world_d.length().max(0.0);
+                }
+            } else if dst_frame.is_some() && !copy.direct {
+                let world_d = src_u * copy.target_x + src_v * copy.target_y + src_n * copy.target_z;
+                copy.target_x = world_d.dot(dst_u);
+                copy.target_y = world_d.dot(dst_v);
+                copy.target_z = world_d.dot(dst_n);
+            }
+            if dst_frame.is_some() {
+                copy.ref_normal = Some(dst_n.to_array());
+            }
+            self.constraints.push(copy);
+        }
+        for cn in &mut self.constraints[paste_start_cn..] {
+            let remap_ref = |r: &mut Option<ConstraintValueRef>| {
+                if let Some(rv) = r {
+                    if let Some(&m) = cn_map.get(&rv.source_id) {
+                        rv.source_id = m;
+                    } else {
+                        *r = Option::None;
+                    }
+                }
+            };
+            remap_ref(&mut cn.ref_direct);
+            remap_ref(&mut cn.ref_x);
+            remap_ref(&mut cn.ref_y);
+            remap_ref(&mut cn.ref_z);
+            remap_ref(&mut cn.ref_angle);
+        }
+
+        self.sync_pinned_points(dst_n);
+        pasted_pts
+    }
+
+    /// Pulls a NURBS interior/exterior knot point on the curve at parameter `u_val` toward `target_world`,
+    /// moving the influencing control points proportionally to their rational B-spline basis weights like a Fit Point.
+    pub fn pull_nurbs_knot_like_fit_point(
+        &mut self,
+        seg_id: u64,
+        u_val: f32,
+        target_world: Vec3,
+    ) -> Option<Vec3> {
+        let seg = self.segments.iter().find(|s| s.id == seg_id)?.clone();
+        if seg.effective_kind() != CurvePrimitiveKind::BSplineNurbs {
+            return Option::None;
+        }
+        let raw_len = seg.point_indices.len();
+        if raw_len < 2 {
+            return Option::None;
+        }
+        let ctrl: Vec<Vec3> = seg
+            .point_indices
+            .iter()
+            .filter_map(|&i| self.points.get(i).map(|a| Vec3::from_array(*a)))
+            .collect();
+        if ctrl.len() != raw_len {
+            return Option::None;
+        }
+        let b = prepare_nurbs_basis_data(
+            &ctrl,
+            &seg.weights,
+            seg.effective_nurbs_degree(),
+            &seg.nurbs_knots,
+            seg.closed,
+        )?;
+        let (c_old, p, span, basis, w_sum) = eval_prepared_nurbs_basis(&b, u_val);
+        let projected_target = self.support.project_point(target_world);
+        let delta = projected_target - c_old;
+        if delta.length_squared() <= 1e-10 {
+            return Some(c_old);
+        }
+
+        let mut pt_weights: BTreeMap<usize, f32> = BTreeMap::new();
+        for r in 0..=p {
+            let idx = span + r - p;
+            if let Some(cp) = b.hom.get(idx) {
+                let raw_pos = idx % raw_len;
+                let global_pt = seg.point_indices[raw_pos];
+                if !self.is_point_pinned(global_pt) {
+                    let rw = (cp.w * basis[r]) / w_sum;
+                    *pt_weights.entry(global_pt).or_insert(0.0) += rw;
+                }
+            }
+        }
+        let sum_sq: f32 = pt_weights.values().map(|&w| w * w).sum();
+        if sum_sq <= 1e-6 {
+            return Some(c_old);
+        }
+        for (pt_idx, rw) in pt_weights {
+            if let Some(slot) = self.points.get_mut(pt_idx) {
+                let shift = delta * (rw / sum_sq);
+                *slot = self
+                    .support
+                    .project_point(Vec3::from_array(*slot) + shift)
+                    .to_array();
+            }
+        }
+        Some(projected_target)
     }
 
     pub fn toggle_close_on_selection(&mut self, selected: &[usize]) -> bool {
@@ -2708,30 +4603,49 @@ impl SketchData {
             }
         }
 
-        // 4. Blends (G^n continuous bridge curves holding pure curve references + t_a/t_b)
+        // 4. Blends (G^n continuous bridge curves across internal OR external sketch edges)
         for bl in &self.blends {
             if !include_construction && bl.is_construction {
                 continue;
             }
-            let (Some(ea), Some(eb)) = (bl.edge_a, bl.edge_b) else {
+            let poly_a: Vec<Vec3> = if let Some(ref ext) = bl.ext_a
+                && ext.cached_polyline.len() >= 2
+            {
+                ext.cached_polyline
+                    .iter()
+                    .map(|a| Vec3::from_array(*a))
+                    .collect()
+            } else if let Some(ea) = bl.edge_a {
+                self.evaluate_target_raw_polyline_cached(
+                    ea,
+                    &pts,
+                    plane_normal,
+                    world_per_px,
+                    &mut raw_cache,
+                    0,
+                )
+            } else {
                 continue;
             };
-            let poly_a = self.evaluate_target_raw_polyline_cached(
-                ea,
-                &pts,
-                plane_normal,
-                world_per_px,
-                &mut raw_cache,
-                0,
-            );
-            let poly_b = self.evaluate_target_raw_polyline_cached(
-                eb,
-                &pts,
-                plane_normal,
-                world_per_px,
-                &mut raw_cache,
-                0,
-            );
+            let poly_b: Vec<Vec3> = if let Some(ref ext) = bl.ext_b
+                && ext.cached_polyline.len() >= 2
+            {
+                ext.cached_polyline
+                    .iter()
+                    .map(|a| Vec3::from_array(*a))
+                    .collect()
+            } else if let Some(eb) = bl.edge_b {
+                self.evaluate_target_raw_polyline_cached(
+                    eb,
+                    &pts,
+                    plane_normal,
+                    world_per_px,
+                    &mut raw_cache,
+                    0,
+                )
+            } else {
+                continue;
+            };
             if poly_a.len() < 2 || poly_b.len() < 2 {
                 continue;
             }
@@ -2750,13 +4664,22 @@ impl SketchData {
                 world_per_px,
             );
             if blend_poly.len() >= 2 {
+                let mut blend_pts = Vec::with_capacity(2);
+                if let Some(ia) = bl.pt_a.filter(|&i| i < pts.len()) {
+                    blend_pts.push(ia);
+                }
+                if let Some(ib) = bl.pt_b.filter(|&i| i < pts.len())
+                    && !blend_pts.contains(&ib)
+                {
+                    blend_pts.push(ib);
+                }
                 base_entries.push((
                     Option::None,
                     EvaluatedCurveEntry {
                         target: HandleTarget::Blend(bl.id),
                         kind: CurvePrimitiveKind::BezierNurbs,
                         is_construction: bl.is_construction,
-                        point_indices: Vec::new(),
+                        point_indices: blend_pts,
                         polyline: blend_poly,
                     },
                 ));
@@ -3860,15 +5783,17 @@ fn find_nurbs_knot_span(n: usize, p: usize, u: f32, knots: &[f32]) -> usize {
     mid.clamp(p, n)
 }
 
-fn eval_prepared_nurbs_at_u(b: &PreparedNurbsBasis, u: f32) -> Vec3 {
+fn eval_prepared_nurbs_basis(b: &PreparedNurbsBasis, u: f32) -> (Vec3, usize, usize, [f32; 32], f32) {
     let n_ctrl = b.hom.len();
+    let mut basis = [0.0_f32; 32];
     if n_ctrl == 0 {
-        return Vec3::ZERO;
+        return (Vec3::ZERO, 0, 0, basis, 1.0);
     }
     if !b.append_wrap_end && (u - b.u_max).abs() <= 1e-5 {
         let last = b.hom[n_ctrl - 1];
         let w = last.w.abs().max(1e-6);
-        return Vec3::new(last.x / w, last.y / w, last.z / w);
+        basis[0] = 1.0;
+        return (Vec3::new(last.x / w, last.y / w, last.z / w), 0, n_ctrl - 1, basis, last.w.max(1e-6));
     }
     let span_w = (b.u_max - b.u_min).max(1.0);
     let u_eval = if (u - b.u_max).abs() <= 1e-5 {
@@ -3879,7 +5804,6 @@ fn eval_prepared_nurbs_at_u(b: &PreparedNurbsBasis, u: f32) -> Vec3 {
 
     let p = b.degree.min(30);
     let span = find_nurbs_knot_span(n_ctrl - 1, p, u_eval, &b.knots);
-    let mut basis = [0.0_f32; 32];
     let mut left = [0.0_f32; 32];
     let mut right = [0.0_f32; 32];
     basis[0] = 1.0;
@@ -3909,7 +5833,11 @@ fn eval_prepared_nurbs_at_u(b: &PreparedNurbsBasis, u: f32) -> Vec3 {
         }
     }
     let w = accum.w.abs().max(1e-6);
-    Vec3::new(accum.x / w, accum.y / w, accum.z / w)
+    (Vec3::new(accum.x / w, accum.y / w, accum.z / w), p, span, basis, w)
+}
+
+fn eval_prepared_nurbs_at_u(b: &PreparedNurbsBasis, u: f32) -> Vec3 {
+    eval_prepared_nurbs_basis(b, u).0
 }
 
 /// Evaluates fixed 3D knot points **`(u_k, multiplicity, C(u_k))`** sitting directly ON a `Control Pt NURBS` curve.
@@ -4363,7 +6291,7 @@ mod tests {
         assert_eq!(s.remove_split_marks_for_points(&[c1], Vec3::Z), 1);
         assert_eq!(s.splits[0].marks.len(), 1);
 
-        // Unified Blend holds pure references only; deleting Blend leaves ZERO orphan points!
+        // Blend owns 2 dedicated endpoint points (`pt_a`, `pt_b`) and cleans unused ones on delete!
         let b0 = s.add_point(Vec3::new(5.0, 2.0, 0.0));
         let b1 = s.add_point(Vec3::new(8.0, 2.0, 0.0));
         let g_b = s.group_points(&[b0, b1], Some(CurvePrimitiveKind::Polyline)).unwrap();
@@ -4376,9 +6304,13 @@ mod tests {
                 Vec3::Z,
             )
             .unwrap();
-        assert_eq!(s.points.len(), pts_before_blend);
+        assert_eq!(s.points.len(), pts_before_blend + 2);
         let out = s.evaluated_segments_with_options(Vec3::Z, 0.01, false);
-        assert!(out.iter().any(|e| e.target == HandleTarget::Blend(bl_id)));
+        let bl_entry = out
+            .iter()
+            .find(|e| e.target == HandleTarget::Blend(bl_id))
+            .unwrap();
+        assert_eq!(bl_entry.point_indices.len(), 2);
         assert!(s.ungroup_blend(bl_id));
         assert_eq!(s.points.len(), pts_before_blend);
         assert!(s.ungroup_split(sp_id));
@@ -4439,5 +6371,308 @@ mod tests {
             "O(p^2) NURBS evaluation took {:?}, expected well under 50ms",
             elapsed
         );
+    }
+
+    #[test]
+    fn constraint_solver_distance_xyz_direct_angle_reference_and_merge_vertices() {
+        let mut s = SketchData::default();
+        s.support = SketchPlaneSupport::XY;
+        let p0 = s.add_point(Vec3::ZERO);
+        let p1 = s.add_point(Vec3::new(2.0, 1.0, 0.0));
+        let p2 = s.add_point(Vec3::new(0.0, 2.0, 0.0));
+
+        // 1. Direct Distance constraint (explicitly enable direct mode for 2D plane test)
+        let d_id = s.create_distance_constraint(p0, p1).unwrap();
+        s.constraints[0].direct = true;
+        s.constraints[0].target_direct = 5.0;
+        s.solve_constraints(&[p0]);
+        let dist = Vec3::from_array(s.points[p0]).distance(Vec3::from_array(s.points[p1]));
+        assert!((dist - 5.0).abs() < 1e-3, "Direct distance should converge to 5.0, got {dist}");
+
+        // 2. Reference flag ignores solving while changing target
+        s.constraints[0].is_reference = true;
+        s.constraints[0].target_direct = 9.0;
+        s.solve_constraints(&[p0]);
+        let ref_dist = Vec3::from_array(s.points[p0]).distance(Vec3::from_array(s.points[p1]));
+        assert!((ref_dist - 5.0).abs() < 1e-3, "Reference constraint must NOT deform geometry");
+
+        // 3. Separate X / Y constraints
+        s.constraints[0].is_reference = false;
+        s.constraints[0].direct = false;
+        s.constraints[0].enable_x = true;
+        s.constraints[0].enable_y = true;
+        s.constraints[0].target_x = 3.5;
+        s.constraints[0].target_y = -1.25;
+        s.solve_constraints(&[p0]);
+        assert!((s.points[p1][0] - 3.5).abs() < 1e-3);
+        assert!((s.points[p1][1] + 1.25).abs() < 1e-3);
+
+        // 4. Angle constraint around corner p0 (p1 -> p0 -> p2) = 60 deg
+        let a_id = s.create_angle_constraint(p1, p0, p2).unwrap();
+        let a_cn = s.constraints.iter_mut().find(|c| c.id == a_id).unwrap();
+        a_cn.target_angle_deg = 60.0;
+        s.constraints.retain(|c| c.id == a_id);
+        let _ = d_id;
+        s.solve_constraints(&[p0, p1]);
+        let u = (Vec3::from_array(s.points[p1]) - Vec3::from_array(s.points[p0])).normalize();
+        let v = (Vec3::from_array(s.points[p2]) - Vec3::from_array(s.points[p0])).normalize();
+        let deg = u.dot(v).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!((deg - 60.0).abs() < 0.5, "Expected 60.0 deg angle, got {deg}");
+
+        // 5. Merge Vertices joins endpoint back onto start vertex parametrically
+        let mut s2 = SketchData::default();
+        s2.support = SketchPlaneSupport::XY;
+        let q0 = s2.add_point(Vec3::ZERO);
+        let q1 = s2.add_point(Vec3::new(2.0, 0.0, 0.0));
+        let q2 = s2.add_point(Vec3::new(2.0, 2.0, 0.0));
+        let q3 = s2.add_point(Vec3::new(0.05, 0.05, 0.0));
+        let gid = s2.group_points(&[q0, q1, q2, q3], Some(CurvePrimitiveKind::Polyline)).unwrap();
+        assert!(s2.merge_vertices(q0, q3));
+        assert_eq!(s2.points.len(), 3);
+        let seg = s2.segments.iter().find(|sg| sg.id == gid).unwrap();
+        assert_eq!(seg.point_indices, vec![0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn nurbs_knot_pull_moves_curve_point_like_fit_point_and_dependent_sync_works() {
+        let mut s = SketchData::default();
+        s.support = SketchPlaneSupport::XY;
+        let p0 = s.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = s.add_point(Vec3::new(1.0, 2.0, 0.0));
+        let p2 = s.add_point(Vec3::new(3.0, 2.0, 0.0));
+        let p3 = s.add_point(Vec3::new(4.0, 0.0, 0.0));
+        let p4 = s.add_point(Vec3::new(5.0, 1.0, 0.0));
+        let gid = s.group_points(&[p0, p1, p2, p3, p4], Some(CurvePrimitiveKind::BSplineNurbs)).unwrap();
+        s.segments[0].auto_degree = false;
+        s.segments[0].nurbs_degree = 2;
+        let pts_w = s.vec3_points();
+        let knots = evaluate_nurbs_knot_points(&pts_w, &s.segments[0]);
+        let (u_mid, _, c_old) = knots[1];
+        let target = c_old + Vec3::new(0.0, 1.25, 0.0);
+        let pulled = s.pull_nurbs_knot_like_fit_point(gid, u_mid, target).unwrap();
+        assert!(pulled.distance(target) < 1e-4);
+        let knots_after = evaluate_nurbs_knot_points(&s.vec3_points(), &s.segments[0]);
+        assert!(knots_after[1].2.distance(target) < 1e-3);
+
+        // Dependent Sketch follows moved custom Datum Plane frame; Independent stays put
+        s.support = SketchPlaneSupport::CustomPlane {
+            plane_name: "Datum Plane".into(),
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            plane_uid: Some(42),
+            dependent: true,
+        };
+        let p0_before = Vec3::from_array(s.points[0]);
+        assert!(s.sync_to_plane_frame(
+            "Datum Plane".into(),
+            42,
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+        ));
+        assert!((Vec3::from_array(s.points[0]) - (p0_before + Vec3::Z * 5.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn origin_anchors_local_plane_axes_angle_360_invert_dedup_symmetry_and_subgraph_copy_paste() {
+        // 1. Angle 0..360 principle normalization + 360 -> 0 + 670 -> 310
+        assert!((normalize_angle_360(360.0) - 0.0).abs() < 1e-4);
+        assert!((normalize_angle_360(670.0) - 310.0).abs() < 1e-4);
+        assert!((normalize_angle_360(-30.0) - 330.0).abs() < 1e-4);
+
+        // 2. Local X/Y default on tilted CustomPlane + WorldOrigin & PlaneOrigin anchors + dedup
+        let plane_o = Vec3::new(1.0, 2.0, 3.0);
+        let plane_u = Vec3::X;
+        let plane_v = Vec3::new(0.0, 0.0, 1.0); // vertical XZ plane
+        let plane_n = Vec3::new(0.0, -1.0, 0.0);
+        let mut s = SketchData {
+            support: SketchPlaneSupport::CustomPlane {
+                plane_name: "P1".into(),
+                origin: plane_o.to_array(),
+                u_axis: plane_u.to_array(),
+                v_axis: plane_v.to_array(),
+                normal: plane_n.to_array(),
+                plane_uid: Some(7),
+                dependent: true,
+            },
+            ..Default::default()
+        };
+        let p0 = s.add_point(plane_o + plane_u * 2.0 + plane_v * 1.0);
+        let d_id = s
+            .create_distance_constraint(ConstraintAnchor::PlaneOrigin, p0)
+            .unwrap();
+        let d_cn = s.constraints.iter().find(|c| c.id == d_id).unwrap();
+        assert!(!d_cn.direct, "In-plane distance should default to local X/Y, not radii");
+        assert!((d_cn.target_x - 2.0).abs() < 1e-3);
+        assert!((d_cn.target_y - 1.0).abs() < 1e-3);
+        // Prevent duplicate dimension on exact same anchors
+        assert!(s.create_distance_constraint(p0, ConstraintAnchor::PlaneOrigin).is_none());
+
+        // Change local X/Y relative to PlaneOrigin -> point p0 moves cleanly along plane axes!
+        let d_mut = s.constraints.iter_mut().find(|c| c.id == d_id).unwrap();
+        d_mut.target_x = 5.0;
+        d_mut.target_y = 4.0;
+        s.solve_constraints(&[]);
+        assert!(Vec3::from_array(s.points[p0]).distance(plane_o + plane_u * 5.0 + plane_v * 4.0) < 1e-3);
+
+        // 3. Symmetry via linked Distance driver + 90 deg perp & 180 deg collinear + Conjugate Invert
+        let mut s3 = SketchData {
+            support: SketchPlaneSupport::XY,
+            ..Default::default()
+        };
+        let a0 = s3.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let a1 = s3.add_point(Vec3::new(3.0, 0.0, 0.0));
+        let a2 = s3.add_point(Vec3::new(7.0, 2.0, 0.0));
+        let d1 = s3.create_distance_constraint(a0, a1).unwrap();
+        let d2 = s3.create_distance_constraint(a1, a2).unwrap();
+        let ang = s3.create_angle_constraint(a0, a1, a2).unwrap();
+        // Prevent duplicate angle constraint
+        assert!(s3.create_angle_constraint(a2, a1, a0).is_none());
+
+        s3.link_constraint_channel(d2, ConstraintChannel::Direct, d1).unwrap();
+        if let Some(c2) = s3.constraints.iter_mut().find(|c| c.id == d2) {
+            c2.direct = true;
+        }
+        if let Some(c1) = s3.constraints.iter_mut().find(|c| c.id == d1) {
+            c1.direct = true;
+            c1.target_direct = 3.0;
+        }
+        if let Some(ac) = s3.constraints.iter_mut().find(|c| c.id == ang) {
+            ac.target_angle_deg = 180.0;
+        }
+        s3.solve_constraints(&[a0, a1]);
+        assert!(Vec3::from_array(s3.points[a2]).distance(Vec3::new(6.0, 0.0, 0.0)) < 0.05);
+
+        // Conjugate invert flips 60 -> 300 in opposite sweep direction cleanly
+        let mut s_ang = SketchData {
+            support: SketchPlaneSupport::XY,
+            ..Default::default()
+        };
+        let o0 = s_ang.add_point(Vec3::new(1.0, 0.0, 0.0));
+        let o1 = s_ang.add_point(Vec3::new(0.5, 0.8660254, 0.0));
+        let a_orig = s_ang
+            .create_angle_constraint(o0, ConstraintAnchor::WorldOrigin, o1)
+            .unwrap();
+        assert!((s_ang.constraints[0].target_angle_deg - 60.0).abs() < 0.5);
+        assert!(s_ang.invert_angle_constraint(a_orig));
+        assert!(s_ang.constraints[0].inverted);
+        assert!((s_ang.constraints[0].target_angle_deg - 300.0).abs() < 0.5);
+
+        // 4. Cross-sketch Blend evaluates cleanly + Subgraph Ctrl+C/Ctrl+V exact coords & Plane <-> 3D!
+        let ext = ExternalEdgeRef {
+            sketch_uid: 101,
+            sketch_name: "Sketch1".into(),
+            target: Some(EdgeTargetRef::Segment(1)),
+            cached_polyline: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        };
+        let ext2 = ExternalEdgeRef {
+            sketch_uid: 102,
+            sketch_name: "Sketch2".into(),
+            target: Some(EdgeTargetRef::Segment(2)),
+            cached_polyline: vec![[5.0, 2.0, 0.0], [7.0, 2.0, 0.0]],
+        };
+        let cb = s3
+            .create_cross_blend(None, Some(ext), 1.0, None, Some(ext2), 0.0, 2, Vec3::Z)
+            .unwrap();
+        let eval_cb = s3.evaluated_segments_with_options(Vec3::Z, 0.01, false);
+        assert!(eval_cb.iter().any(|e| e.target == HandleTarget::Blend(cb)));
+
+        // Copy dependent planar sketch subgraph -> paste into 3D sketch preserves exact coords & no plane stick
+        let clip = s.extract_selection_subgraph(&[p0]).unwrap();
+        let mut dst_3d = SketchData::default();
+        let pasted = dst_3d.paste_subgraph(&clip);
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(dst_3d.support, SketchPlaneSupport::None3D);
+        assert!(Vec3::from_array(dst_3d.points[0]).distance(Vec3::from_array(s.points[p0])) < 1e-4);
+
+        // Paste 3D free point into XY plane -> projects cleanly onto Z=0 plane!
+        let mut src_3d = SketchData::default();
+        let fp = src_3d.add_point(Vec3::new(4.0, 5.0, 9.0));
+        let clip_3d = src_3d.extract_selection_subgraph(&[fp]).unwrap();
+        let mut dst_xy = SketchData {
+            support: SketchPlaneSupport::XY,
+            ..Default::default()
+        };
+        dst_xy.paste_subgraph(&clip_3d);
+        assert!(Vec3::from_array(dst_xy.points[0]).distance(Vec3::new(4.0, 5.0, 0.0)) < 1e-4);
+    }
+
+    #[test]
+    fn fixed_lock_coincident_zero_dist_and_blend_only_non_empty_work() {
+        // 1. Empty sketch vs cross-sketch-blend-only sketch is_empty() check
+        let mut blend_only = SketchData::default();
+        assert!(blend_only.is_empty());
+        let ext_a = ExternalEdgeRef {
+            sketch_uid: 1,
+            sketch_name: "A".into(),
+            target: Some(EdgeTargetRef::Segment(1)),
+            cached_polyline: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        };
+        let ext_b = ExternalEdgeRef {
+            sketch_uid: 2,
+            sketch_name: "B".into(),
+            target: Some(EdgeTargetRef::Segment(2)),
+            cached_polyline: vec![[3.0, 0.0, 0.0], [4.0, 0.0, 0.0]],
+        };
+        assert!(
+            blend_only
+                .create_cross_blend(None, Some(ext_a), 1.0, None, Some(ext_b), 0.0, 1, Vec3::Z)
+                .is_some()
+        );
+        assert_eq!(blend_only.points.len(), 2);
+        assert_eq!(blend_only.blends[0].pt_a, Some(0));
+        assert_eq!(blend_only.blends[0].pt_b, Some(1));
+        assert!(Vec3::from_array(blend_only.points[0]).distance(Vec3::new(1.0, 0.0, 0.0)) < 1e-4);
+        assert!(Vec3::from_array(blend_only.points[1]).distance(Vec3::new(3.0, 0.0, 0.0)) < 1e-4);
+        assert!(
+            !blend_only.is_empty(),
+            "Cross-sketch blend-only sketch must NOT be considered empty on Confirm"
+        );
+        assert!(blend_only.ungroup_blend(blend_only.blends[0].id));
+        assert!(blend_only.is_empty());
+
+        // 2. Fixed position-lock resists Distance pulls & dedups cleanly
+        let mut sk = SketchData {
+            support: SketchPlaneSupport::XY,
+            ..Default::default()
+        };
+        let p0 = sk.add_point(Vec3::new(2.0, 3.0, 0.0));
+        let p1 = sk.add_point(Vec3::new(5.0, 3.0, 0.0));
+        let lock_id = sk.create_fixed_constraint(p0).unwrap();
+        assert!(sk.create_fixed_constraint(p0).is_none());
+        let did = sk.create_distance_constraint(p0, p1).unwrap();
+        if let Some(dcn) = sk.constraints.iter_mut().find(|c| c.id == did) {
+            dcn.direct = true;
+            dcn.target_direct = 10.0;
+        }
+        sk.solve_constraints(&[]);
+        assert!(Vec3::from_array(sk.points[p0]).distance(Vec3::new(2.0, 3.0, 0.0)) < 1e-4);
+        assert!(Vec3::from_array(sk.points[p1]).distance(Vec3::new(12.0, 3.0, 0.0)) < 1e-2);
+
+        // Edit Fixed target coordinate -> moves p0 cleanly
+        if let Some(lcn) = sk.constraints.iter_mut().find(|c| c.id == lock_id) {
+            lcn.fixed_pos = [4.0, 1.0, 0.0];
+        }
+        sk.solve_constraints(&[]);
+        assert!(Vec3::from_array(sk.points[p0]).distance(Vec3::new(4.0, 1.0, 0.0)) < 1e-4);
+
+        // 3. Direct distance == 0.0 acts as exact parametric coincident snap
+        let mut sc = SketchData {
+            support: SketchPlaneSupport::XY,
+            ..Default::default()
+        };
+        let q = sc.add_point(Vec3::new(3.5, -2.0, 0.0));
+        let d0 = sc
+            .create_distance_constraint(ConstraintAnchor::WorldOrigin, q)
+            .unwrap();
+        if let Some(cn) = sc.constraints.iter_mut().find(|c| c.id == d0) {
+            cn.direct = true;
+            cn.target_direct = 0.0;
+        }
+        sc.solve_constraints(&[]);
+        assert!(Vec3::from_array(sc.points[q]).length() < 1e-5);
     }
 }

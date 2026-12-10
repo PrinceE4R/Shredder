@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bevy::{
     camera::visibility::NoFrustumCulling,
     mesh::Mesh,
@@ -12,9 +14,10 @@ use bevy_egui::{
 use crate::{
     cad_plane::{DatumPlaneData, PlaneReference, rotation_from_normal_hint},
     cad_sketch::{
-        BezierHandleMode, CurvePrimitiveKind, CurveSegment, EdgeTargetRef, EvaluatedCurveEntry,
-        HandleTarget, SketchData, SketchPlaneSupport, closest_arc_t_on_polyline,
-        evaluate_nurbs_knot_points, resolved_handles_for_curve,
+        BezierHandleMode, ConstraintAnchor, ConstraintChannel, CurvePrimitiveKind,
+        EdgeTargetRef, EvaluatedCurveEntry, ExternalEdgeRef, HandleTarget, SketchConstraint,
+        SketchConstraintKind, SketchData, SketchPlaneSupport, evaluate_nurbs_knot_points,
+        resolved_handles_for_curve,
     },
     materials::{CadMatUniform, CadSurfaceMaterial},
     project_file::{SerializedDatumPlane, SerializedSketch},
@@ -45,6 +48,7 @@ pub enum SketchSubtool {
     #[default]
     Draw,
     Select,
+    Ruler,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +144,7 @@ impl TransformOpKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapKind {
     Vertex,
+    Midpoint,
     Intersect,
     Grid,
     Edge,
@@ -152,6 +157,7 @@ impl SnapKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Vertex => "Vertex",
+            Self::Midpoint => "Midpoint",
             Self::Intersect => "Intersect",
             Self::Grid => "Grid",
             Self::Edge => "Edge",
@@ -161,6 +167,43 @@ impl SnapKind {
             Self::Axis(AxisDir::Z) => "Z Axis",
             Self::Plane => "Plane",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapMasks {
+    pub vertex: bool,
+    pub midpoint: bool,
+    pub intersect: bool,
+    pub edge: bool,
+    pub surface: bool,
+    pub grid: bool,
+    pub axes: bool,
+}
+
+impl Default for SnapMasks {
+    fn default() -> Self {
+        Self {
+            vertex: true,
+            midpoint: true,
+            intersect: true,
+            edge: true,
+            surface: true,
+            grid: false,
+            axes: true,
+        }
+    }
+}
+
+impl SnapMasks {
+    pub fn any_active(self) -> bool {
+        self.vertex
+            || self.midpoint
+            || self.intersect
+            || self.edge
+            || self.surface
+            || self.grid
+            || self.axes
     }
 }
 
@@ -192,6 +235,15 @@ pub enum SketchSelectionFocus {
     SplitPiece { split_id: u64, piece_idx: usize },
     Trim(u64),
     Blend(u64),
+    Constraint(u64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalEdgePick {
+    pub sketch_entity: Entity,
+    pub ext_ref: ExternalEdgeRef,
+    pub t_param: f32,
+    pub world_anchor: Vec3,
 }
 
 #[derive(Clone, Debug)]
@@ -200,11 +252,21 @@ pub struct SketchDraftSession {
     pub name: String,
     pub data: SketchData,
     pub selected_points: Vec<usize>,
+    /// Ordered selected anchors (`Point(idx)`, `WorldOrigin`, `PlaneOrigin`) used by Ruler constraints.
+    pub selected_anchors: Vec<ConstraintAnchor>,
     pub last_active_point: Option<usize>,
     pub selected_handle: Option<SelectedBezierHandle>,
     pub selected_group_ids: Vec<u64>,
     pub selected_chain_ids: Vec<u64>,
     pub selected_split_pieces: Vec<(u64, usize)>,
+    pub selected_constraint_id: Option<u64>,
+    pub selected_constraint_ids: Vec<u64>,
+    pub last_clicked_tree_item: Option<String>,
+    pub last_clicked_constraint_id: Option<u64>,
+    /// Active eyedropper state in Constraint Settings linking `(constraint_id, channel)` to another dimension.
+    pub picking_constraint_driver: Option<(u64, ConstraintChannel)>,
+    /// Selected curve/endpoint picks residing on *other* visible sketches (for cross-sketch Blend).
+    pub selected_external_blends: Vec<ExternalEdgePick>,
     pub selection_focus: SketchSelectionFocus,
     pub active_draw_group: Option<u64>,
     pub active_draw_chain: Option<u64>,
@@ -223,11 +285,18 @@ impl Default for SketchDraftSession {
                 ..Default::default()
             },
             selected_points: Vec::new(),
+            selected_anchors: Vec::new(),
             last_active_point: None,
             selected_handle: None,
             selected_group_ids: Vec::new(),
             selected_chain_ids: Vec::new(),
             selected_split_pieces: Vec::new(),
+            selected_constraint_id: None,
+            selected_constraint_ids: Vec::new(),
+            last_clicked_tree_item: None,
+            last_clicked_constraint_id: None,
+            picking_constraint_driver: None,
+            selected_external_blends: Vec::new(),
             selection_focus: SketchSelectionFocus::None,
             active_draw_group: None,
             active_draw_chain: None,
@@ -247,11 +316,16 @@ impl SketchDraftSession {
 
     pub fn clear_selection(&mut self) {
         self.selected_points.clear();
+        self.selected_anchors.clear();
         self.last_active_point = None;
         self.selected_handle = None;
         self.selected_group_ids.clear();
         self.selected_chain_ids.clear();
         self.selected_split_pieces.clear();
+        self.selected_constraint_id = None;
+        self.selected_constraint_ids.clear();
+        self.picking_constraint_driver = None;
+        self.selected_external_blends.clear();
         self.selection_focus = SketchSelectionFocus::None;
     }
 
@@ -260,6 +334,8 @@ impl SketchDraftSession {
             return;
         }
         self.selected_handle = None;
+        self.selected_constraint_id = None;
+        self.selected_constraint_ids.clear();
         if !additive {
             self.selected_points.clear();
             self.selected_group_ids.clear();
@@ -274,11 +350,264 @@ impl SketchDraftSession {
             self.selected_points.push(idx);
             self.last_active_point = Some(idx);
         }
-        self.selection_focus = if self.selected_points.is_empty() {
+        self.selected_anchors = self
+            .selected_points
+            .iter()
+            .map(|&i| ConstraintAnchor::Point(i))
+            .collect();
+        self.selection_focus = if self.selected_points.is_empty() && self.selected_external_blends.is_empty() {
             SketchSelectionFocus::None
         } else {
             SketchSelectionFocus::Points
         };
+    }
+
+    pub fn toggle_ruler_anchor_selection(&mut self, anchor: ConstraintAnchor, additive: bool) {
+        if !self.data.is_valid_anchor(anchor) {
+            return;
+        }
+        if self.selected_constraint_id.is_some() {
+            self.selected_anchors.clear();
+        }
+        self.selected_handle = None;
+        self.selected_group_ids.clear();
+        self.selected_chain_ids.clear();
+        self.selected_split_pieces.clear();
+        self.selected_external_blends.clear();
+        self.selected_constraint_id = None;
+        self.selected_constraint_ids.clear();
+        self.picking_constraint_driver = None;
+        if !additive {
+            self.selected_anchors.clear();
+            self.selected_anchors.push(anchor);
+        } else if let Some(pos) = self.selected_anchors.iter().position(|&a| a == anchor) {
+            self.selected_anchors.remove(pos);
+        } else {
+            if self.selected_anchors.len() >= 3 {
+                self.selected_anchors.remove(0);
+            }
+            self.selected_anchors.push(anchor);
+        }
+        self.selected_points = self
+            .selected_anchors
+            .iter()
+            .filter_map(|a| a.point_idx())
+            .collect();
+        self.last_active_point = self.selected_points.last().copied();
+        self.selection_focus = if self.selected_anchors.is_empty() {
+            SketchSelectionFocus::None
+        } else {
+            SketchSelectionFocus::Points
+        };
+    }
+
+    pub fn toggle_ruler_point_selection(&mut self, idx: usize, additive: bool) {
+        self.toggle_ruler_anchor_selection(ConstraintAnchor::Point(idx), additive);
+    }
+
+    pub fn effective_ruler_anchors(&self) -> Vec<ConstraintAnchor> {
+        if !self.selected_anchors.is_empty() {
+            return self.selected_anchors.clone();
+        }
+        self.selected_points
+            .iter()
+            .map(|&i| ConstraintAnchor::Point(i))
+            .collect()
+    }
+
+    pub fn select_constraint(&mut self, constraint_id: u64) {
+        let anchors = self
+            .data
+            .constraints
+            .iter()
+            .find(|c| c.id == constraint_id)
+            .map(|c| {
+                let mut v = vec![c.pt_a, c.pt_b];
+                if let Some(pc) = c.pt_c {
+                    v.push(pc);
+                }
+                v
+            })
+            .unwrap_or_default();
+        let pts: Vec<usize> = anchors.iter().filter_map(|a| a.point_idx()).collect();
+        self.clear_selection();
+        self.selected_anchors = anchors;
+        self.selected_points = pts;
+        self.last_active_point = self.selected_points.last().copied();
+        self.selected_constraint_id = Some(constraint_id);
+        self.selected_constraint_ids = vec![constraint_id];
+        self.last_clicked_constraint_id = Some(constraint_id);
+        self.selection_focus = SketchSelectionFocus::Constraint(constraint_id);
+    }
+
+    /// Windows Explorer-style single / Ctrl-toggle / Shift-range selection in SKETCH CONSTRAINTS list.
+    pub fn select_constraint_in_list(
+        &mut self,
+        ordered_ids: &[u64],
+        clicked_id: u64,
+        shift: bool,
+        ctrl: bool,
+    ) {
+        if !ordered_ids.contains(&clicked_id) {
+            return;
+        }
+        if shift {
+            let anchor = self
+                .last_clicked_constraint_id
+                .filter(|id| ordered_ids.contains(id))
+                .or(self.selected_constraint_id)
+                .unwrap_or(clicked_id);
+            let i0 = ordered_ids.iter().position(|&id| id == anchor).unwrap_or(0);
+            let i1 = ordered_ids.iter().position(|&id| id == clicked_id).unwrap_or(0);
+            let (lo, hi) = if i0 <= i1 { (i0, i1) } else { (i1, i0) };
+            let range_ids: Vec<u64> = ordered_ids[lo..=hi].to_vec();
+            if !ctrl {
+                self.select_constraint(clicked_id);
+                self.selected_constraint_ids = range_ids;
+            } else {
+                for id in range_ids {
+                    if !self.selected_constraint_ids.contains(&id) {
+                        self.selected_constraint_ids.push(id);
+                    }
+                }
+                self.selected_constraint_id = Some(clicked_id);
+                self.selection_focus = SketchSelectionFocus::Constraint(clicked_id);
+            }
+            if self.last_clicked_constraint_id.is_none() {
+                self.last_clicked_constraint_id = Some(anchor);
+            }
+            return;
+        }
+        if ctrl {
+            if let Some(pos) = self.selected_constraint_ids.iter().position(|&id| id == clicked_id) {
+                self.selected_constraint_ids.remove(pos);
+                let next_primary = self.selected_constraint_ids.last().copied();
+                if let Some(pid) = next_primary {
+                    let prev_multi = self.selected_constraint_ids.clone();
+                    let last = self.last_clicked_constraint_id;
+                    self.select_constraint(pid);
+                    self.selected_constraint_ids = prev_multi;
+                    self.last_clicked_constraint_id = last;
+                } else {
+                    self.clear_selection();
+                }
+            } else {
+                let mut prev_multi = self.selected_constraint_ids.clone();
+                prev_multi.push(clicked_id);
+                self.select_constraint(clicked_id);
+                self.selected_constraint_ids = prev_multi;
+                self.last_clicked_constraint_id = Some(clicked_id);
+            }
+            return;
+        }
+        self.select_constraint(clicked_id);
+    }
+
+    /// Creates or focuses Position-Lock (`Fixed`) constraints for all currently selected points.
+    pub fn create_fixed_from_selection(&mut self) -> Result<String, &'static str> {
+        self.finish_draw_stroke();
+        let mut pts: Vec<usize> = self.selected_points.clone();
+        for a in self.effective_ruler_anchors() {
+            if let Some(pi) = a.point_idx()
+                && !pts.contains(&pi)
+            {
+                pts.push(pi);
+            }
+        }
+        if pts.is_empty() {
+            return Err("Select 1 or more vertices to Fix Position");
+        }
+        let mut created = 0usize;
+        let mut ids = Vec::new();
+        for &pi in &pts {
+            if let Some((cid, was_created)) = self.data.get_or_create_fixed_constraint(pi) {
+                ids.push(cid);
+                if was_created {
+                    created += 1;
+                }
+            }
+        }
+        if let Some(&last_id) = ids.last() {
+            self.select_constraint(last_id);
+            self.selected_constraint_ids = ids;
+        }
+        if created > 0 {
+            Ok(format!("Position-locked {created} point(s)"))
+        } else {
+            Ok("Selected point(s) already Position-locked (focused)".to_owned())
+        }
+    }
+
+    pub fn create_constraint_from_selection(&mut self) -> Result<String, &'static str> {
+        self.finish_draw_stroke();
+        let anchors = self.effective_ruler_anchors();
+        match anchors.as_slice() {
+            &[a, b] => {
+                if let Some((cid, created)) = self.data.get_or_create_distance_constraint(a, b) {
+                    self.select_constraint(cid);
+                    if created {
+                        Ok(format!(
+                            "Created Distance ({} <-> {})",
+                            a.short_label(),
+                            b.short_label()
+                        ))
+                    } else {
+                        Ok(format!(
+                            "Distance already exists for {} <-> {} (focused)",
+                            a.short_label(),
+                            b.short_label()
+                        ))
+                    }
+                } else {
+                    Err("Pick 2 distinct anchors for Distance")
+                }
+            }
+            &[a, corner, c] => {
+                if let Some((cid, created)) =
+                    self.data.get_or_create_angle_constraint(a, corner, c)
+                {
+                    self.select_constraint(cid);
+                    if created {
+                        Ok(format!(
+                            "Created Angle ({} -> {} -> {})",
+                            a.short_label(),
+                            corner.short_label(),
+                            c.short_label()
+                        ))
+                    } else {
+                        Ok(format!(
+                            "Angle already exists at {} (focused)",
+                            corner.short_label()
+                        ))
+                    }
+                } else {
+                    Err("Pick 3 distinct anchors (A -> Corner -> C) for Angle")
+                }
+            }
+            _ => Err("Select 2 anchors for Distance or 3 anchors (A, Corner, C) for Angle"),
+        }
+    }
+
+    pub fn merge_selected_vertices(&mut self) -> Result<String, &'static str> {
+        self.finish_draw_stroke();
+        if self.selected_points.len() != 2 {
+            return Err("Select exactly 2 vertices to Merge");
+        }
+        let keep_raw = self.selected_points[0];
+        let drop_raw = self.selected_points[1];
+        if !self.data.merge_vertices(keep_raw, drop_raw) {
+            return Err("Cannot merge selected vertices");
+        }
+        let final_idx = if keep_raw > drop_raw {
+            keep_raw - 1
+        } else {
+            keep_raw
+        };
+        self.clear_selection();
+        self.selected_points = vec![final_idx];
+        self.last_active_point = Some(final_idx);
+        self.selection_focus = SketchSelectionFocus::Points;
+        Ok(format!("Merged Pt {} into Pt {}", drop_raw + 1, final_idx + 1))
     }
 
     pub fn select_handle(&mut self, target: HandleTarget, point_idx: usize, is_out: bool) {
@@ -447,12 +776,25 @@ impl SketchDraftSession {
 
     pub fn select_all_points(&mut self) {
         self.selected_points = (0..self.data.points.len()).collect();
+        self.selected_anchors = self
+            .selected_points
+            .iter()
+            .map(|&i| ConstraintAnchor::Point(i))
+            .collect();
         self.last_active_point = self.selected_points.last().copied();
         self.selected_handle = None;
         self.selected_group_ids.clear();
         self.selected_chain_ids.clear();
         self.selected_split_pieces.clear();
-        self.selection_focus = if self.selected_points.is_empty() {
+        self.selected_constraint_id = None;
+        self.picking_constraint_driver = None;
+        self.selected_external_blends.clear();
+        self.selected_anchors = self
+            .selected_points
+            .iter()
+            .map(|&i| ConstraintAnchor::Point(i))
+            .collect();
+        self.selection_focus = if self.selected_points.is_empty() && self.selected_external_blends.is_empty() {
             SketchSelectionFocus::None
         } else {
             SketchSelectionFocus::Points
@@ -761,6 +1103,16 @@ impl SketchDraftSession {
                 self.clear_selection();
                 removed.then_some("Blend deleted")
             }
+            SketchSelectionFocus::Constraint(cid) => {
+                let mut cids = std::mem::take(&mut self.selected_constraint_ids);
+                if !cids.contains(&cid) {
+                    cids.push(cid);
+                }
+                let prev = self.data.constraints.len();
+                self.data.constraints.retain(|c| !cids.contains(&c.id));
+                self.clear_selection();
+                (self.data.constraints.len() < prev).then_some("Constraint(s) deleted")
+            }
             SketchSelectionFocus::Group(gid) => {
                 let mut gids = std::mem::take(&mut self.selected_group_ids);
                 if !gids.contains(&gid) {
@@ -807,6 +1159,8 @@ impl SketchDraftSession {
         self.selected_group_ids.clear();
         self.selected_chain_ids.clear();
         self.selected_split_pieces.clear();
+        self.selected_constraint_id = None;
+        self.selected_constraint_ids.clear();
         self.last_active_point = None;
         self.selection_focus = SketchSelectionFocus::None;
         true
@@ -880,7 +1234,7 @@ pub struct ModalTransformState {
     pub start_angle_rad: f32,
     pub readout: String,
     pub baseline: ModalBaseline,
-    pub pre_snapshot: SceneSnapshot,
+    pub pre_snapshot: UndoRecord,
 }
 
 #[derive(Clone, Debug)]
@@ -891,12 +1245,12 @@ pub struct GizmoDragState {
     pub start_axis_param: f32,
     pub start_plane_hit: Vec3,
     pub baseline: ModalBaseline,
-    pub pre_snapshot: SceneSnapshot,
+    pub pre_snapshot: UndoRecord,
 }
 
 #[derive(Clone, Debug)]
 pub enum CapturedPayload {
-    Mesh(Mesh),
+    Mesh(Arc<Mesh>),
     Sketch(SketchData),
     Plane(DatumPlaneData),
 }
@@ -917,21 +1271,45 @@ pub struct SceneSnapshot {
     pub editing_created_order: Option<u64>,
 }
 
+/// Undo/Redo record supporting O(1) ECS-free draft snapshots for in-sketch edits alongside full scene snapshots.
+#[derive(Clone, Debug)]
+pub enum UndoRecord {
+    Draft {
+        mode: BottomToolMode,
+        sketch_draft: Option<SketchDraftSession>,
+        plane_draft: Option<PlaneDraftSession>,
+        editing_created_order: Option<u64>,
+    },
+    Full(SceneSnapshot),
+}
+
 #[derive(Resource, Default)]
 pub struct SceneHistory {
-    pub undo_stack: Vec<SceneSnapshot>,
-    pub redo_stack: Vec<SceneSnapshot>,
+    pub undo_stack: Vec<UndoRecord>,
+    pub redo_stack: Vec<UndoRecord>,
 }
 
 impl SceneHistory {
     pub const MAX_ENTRIES: usize = 64;
 
-    pub fn push_undo(&mut self, snapshot: SceneSnapshot) {
+    pub fn push_record(&mut self, rec: UndoRecord) {
         self.redo_stack.clear();
-        self.undo_stack.push(snapshot);
+        self.undo_stack.push(rec);
         if self.undo_stack.len() > Self::MAX_ENTRIES {
             self.undo_stack.remove(0);
         }
+    }
+
+    pub fn push_undo(&mut self, snapshot: SceneSnapshot) {
+        self.push_record(UndoRecord::Full(snapshot));
+    }
+
+    pub fn push_draft_undo(
+        &mut self,
+        tool: &ActiveToolState,
+        items: &Query<SceneSnapshotQueryItem<'_>>,
+    ) {
+        self.push_record(capture_draft_undo_record(tool, items));
     }
 
     pub fn can_undo(&self) -> bool {
@@ -946,10 +1324,7 @@ impl SceneHistory {
 #[derive(Clone, Debug)]
 pub enum ClipboardContents {
     Objects(Vec<CapturedObject>),
-    SketchSelection {
-        points: Vec<Vec3>,
-        segments: Vec<CurveSegment>,
-    },
+    SketchSelection(SketchData),
 }
 
 #[derive(Resource, Default)]
@@ -978,7 +1353,12 @@ pub struct SketchEvalCache {
     pub nurbs_knots: Vec<(u64, Vec<(f32, usize, Vec3)>)>,
     pub split_marks: Vec<(u64, usize, bool, Vec3, Vec3)>,
     pub sketch_snap_points: Vec<Vec3>,
+    /// Point indices controlling each item in `sketch_snap_points` so dragged vertices don't snap to attached knots/marks.
+    pub sketch_snap_point_deps: Vec<Vec<usize>>,
     pub sketch_seg_edges: Vec<[Vec3; 2]>,
+    pub entry_dep_points: Vec<Vec<usize>>,
+    /// Per-edge `(entry_dep_idx, exact_segment_pair_if_polyline)`.
+    pub sketch_seg_deps: Vec<(usize, Option<[usize; 2]>)>,
 }
 
 impl SketchEvalCache {
@@ -1022,23 +1402,46 @@ impl SketchEvalCache {
         self.split_marks = data.evaluate_split_mark_positions(fallback_n, world_per_px);
 
         self.sketch_snap_points.clear();
-        self.sketch_snap_points.extend_from_slice(&self.points);
-        for (_, knots) in &self.nurbs_knots {
+        self.sketch_snap_point_deps.clear();
+        for (pi, &wp) in self.points.iter().enumerate() {
+            self.sketch_snap_points.push(wp);
+            self.sketch_snap_point_deps.push(vec![pi]);
+        }
+        for (seg_id, knots) in &self.nurbs_knots {
+            let dep_pts = data
+                .segments
+                .iter()
+                .find(|s| s.id == *seg_id)
+                .map(|s| s.point_indices.clone())
+                .unwrap_or_default();
             for &(_, _, kp) in knots {
                 self.sketch_snap_points.push(kp);
+                self.sketch_snap_point_deps.push(dep_pts.clone());
             }
         }
-        for &(_, _, _, _, marker_wp) in &self.split_marks {
+        for &(_, pt_idx, _, _, marker_wp) in &self.split_marks {
             self.sketch_snap_points.push(marker_wp);
+            self.sketch_snap_point_deps.push(vec![pt_idx]);
         }
 
         self.sketch_seg_edges.clear();
+        self.entry_dep_points.clear();
+        self.sketch_seg_deps.clear();
         for entry in &self.eval_with_construction {
             if entry.is_construction {
                 continue;
             }
-            for w in entry.polyline.windows(2) {
+            let dep_idx = self.entry_dep_points.len();
+            self.entry_dep_points.push(entry.point_indices.clone());
+            let is_linear_1_to_1 = matches!(
+                entry.kind,
+                CurvePrimitiveKind::Line | CurvePrimitiveKind::Polyline
+            ) && entry.polyline.len() == entry.point_indices.len();
+            for (wi, w) in entry.polyline.windows(2).enumerate() {
                 self.sketch_seg_edges.push([w[0], w[1]]);
+                let pair = is_linear_1_to_1
+                    .then(|| [entry.point_indices[wi], entry.point_indices[wi + 1]]);
+                self.sketch_seg_deps.push((dep_idx, pair));
             }
         }
     }
@@ -1051,7 +1454,7 @@ pub struct HandleDragState {
     pub is_out: bool,
     pub anchor: Vec3,
     pub view_normal: Vec3,
-    pub pre_snapshot: SceneSnapshot,
+    pub pre_snapshot: UndoRecord,
 }
 
 #[derive(Clone, Debug)]
@@ -1065,15 +1468,32 @@ pub struct KnotDragState {
     pub target: DraggedKnotTarget,
     pub anchor: Vec3,
     pub view_normal: Vec3,
-    pub pre_snapshot: SceneSnapshot,
+    pub pre_snapshot: UndoRecord,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstraintDimDragState {
+    pub constraint_id: u64,
+    pub base_mid: Vec3,
+    pub offset_dir: Vec3,
+    pub plane_normal: Vec3,
+    pub pre_snapshot: UndoRecord,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineConstraintEdit {
+    pub constraint_id: u64,
+    pub channel: ConstraintChannel,
+    pub screen_pos: Pos2,
+    pub buffer: String,
+    pub select_all_on_focus: bool,
 }
 
 #[derive(Resource)]
 pub struct ActiveToolState {
     pub workspace_mode: usize,
     pub mode: BottomToolMode,
-    pub snap_enabled: bool,
-    pub snap_to_grid: bool,
+    pub snap_masks: SnapMasks,
     pub snap_hover: Option<SnapHit>,
     pub pointer_on_bezier_handle: bool,
     pub sketch_draft: Option<SketchDraftSession>,
@@ -1083,11 +1503,16 @@ pub struct ActiveToolState {
     pub gizmo_drag: Option<GizmoDragState>,
     pub handle_drag: Option<HandleDragState>,
     pub knot_drag: Option<KnotDragState>,
+    pub dim_drag: Option<ConstraintDimDragState>,
+    pub inline_constraint_edit: Option<InlineConstraintEdit>,
+    pub last_constraint_click: Option<(f64, u64, Pos2)>,
     pub box_select: Option<BoxSelectState>,
     pub confirm_sketch_requested: bool,
     pub cancel_sketch_requested: bool,
     pub confirm_plane_requested: bool,
     pub cancel_plane_requested: bool,
+    pub pending_align_to_plane: Option<(Vec3, Vec3, Vec3, Vec3)>,
+    pub pending_blend_requested: bool,
     pub edit_entity_requested: Option<Entity>,
     pub switch_mode_requested: Option<BottomToolMode>,
     pub requested_sketch_subtool: Option<SketchSubtool>,
@@ -1101,8 +1526,7 @@ impl Default for ActiveToolState {
         Self {
             workspace_mode: 1, // Observe Mode by default; auto-switches to Sketch Mode (2) on Edit
             mode: BottomToolMode::Select,
-            snap_enabled: true,
-            snap_to_grid: false,
+            snap_masks: SnapMasks::default(),
             snap_hover: None,
             pointer_on_bezier_handle: false,
             sketch_draft: None,
@@ -1112,11 +1536,16 @@ impl Default for ActiveToolState {
             gizmo_drag: None,
             handle_drag: None,
             knot_drag: None,
+            dim_drag: None,
+            inline_constraint_edit: None,
+            last_constraint_click: None,
             box_select: None,
             confirm_sketch_requested: false,
             cancel_sketch_requested: false,
             confirm_plane_requested: false,
             cancel_plane_requested: false,
+            pending_align_to_plane: None,
+            pending_blend_requested: false,
             edit_entity_requested: None,
             switch_mode_requested: None,
             requested_sketch_subtool: None,
@@ -1130,6 +1559,10 @@ impl Default for ActiveToolState {
 impl ActiveToolState {
     pub fn push_toast(&mut self, msg: impl Into<String>, accent: ShredderAccent) {
         self.status_toasts.push((msg.into(), accent));
+    }
+
+    pub fn any_snap_enabled(&self) -> bool {
+        self.snap_masks.any_active()
     }
 
     pub fn in_edit_workspace(&self) -> bool {
@@ -1213,6 +1646,10 @@ pub fn spawn_plane_entity(
     transform_override: Option<Transform>,
     env_texture: Handle<Image>,
 ) -> Entity {
+    let mut plane = plane;
+    if plane.uid == 0 {
+        plane.uid = scene_obj.created_order.max(1);
+    }
     let (origin, rot) = plane.effective_frame();
     let transform = transform_override.unwrap_or_else(|| Transform::from_translation(origin).with_rotation(rot));
     let topo = plane.build_topology();
@@ -1307,11 +1744,26 @@ fn capture_payload_from_components(
     } else if let Some(s) = sk {
         CapturedPayload::Sketch(s.clone())
     } else {
-        CapturedPayload::Mesh(
+        CapturedPayload::Mesh(Arc::new(
             topo.source_mesh
                 .clone()
                 .unwrap_or_else(crate::cad_sketch::build_empty_sketch_mesh),
-        )
+        ))
+    }
+}
+
+pub fn capture_draft_undo_record(
+    tool: &ActiveToolState,
+    items: &Query<SceneSnapshotQueryItem<'_>>,
+) -> UndoRecord {
+    let editing_created_order = tool
+        .editing_entity()
+        .and_then(|e| items.get(e).ok().map(|(_, obj, _, _, _, _, _, _)| obj.created_order));
+    UndoRecord::Draft {
+        mode: tool.mode,
+        sketch_draft: tool.sketch_draft.clone(),
+        plane_draft: tool.plane_draft.clone(),
+        editing_created_order,
     }
 }
 
@@ -1386,10 +1838,70 @@ fn spawn_captured_object(
             cad_materials,
             shared,
             cap.obj,
-            mesh,
+            (*mesh).clone(),
             cap.transform,
             env_texture,
         ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn restore_undo_record(
+    record: UndoRecord,
+    commands: &mut Commands,
+    items: &Query<SceneSnapshotQueryItem<'_>>,
+    meshes: &mut Assets<Mesh>,
+    std_materials: &mut Assets<StandardMaterial>,
+    cad_materials: &mut Assets<CadSurfaceMaterial>,
+    shared: &CadSharedPrimitives,
+    env_texture: Handle<Image>,
+    tool: &mut ActiveToolState,
+    cache_reset: &mut OverlaySyncCacheReset,
+) {
+    match record {
+        UndoRecord::Draft {
+            mode,
+            sketch_draft,
+            plane_draft,
+            editing_created_order,
+        } => {
+            let live_edit_e = editing_created_order.and_then(|ord| {
+                items
+                    .iter()
+                    .find(|(_, obj, _, _, _, _, _, _)| obj.created_order == ord)
+                    .map(|(e, _, _, _, _, _, _, _)| e)
+            });
+            tool.mode = mode;
+            tool.sketch_draft = sketch_draft;
+            if let (Some(e), Some(sk)) = (live_edit_e, tool.sketch_draft.as_mut()) {
+                sk.editing_entity = Some(e);
+            }
+            tool.plane_draft = plane_draft;
+            if let (Some(e), Some(pl)) = (live_edit_e, tool.plane_draft.as_mut()) {
+                pl.editing_entity = Some(e);
+            }
+            tool.modal = None;
+            tool.gizmo_drag = None;
+            tool.handle_drag = None;
+            tool.knot_drag = None;
+            tool.box_select = None;
+            tool.ui_drag_checkpoint = None;
+            cache_reset.0 = true;
+        }
+        UndoRecord::Full(snapshot) => {
+            restore_scene_snapshot(
+                snapshot,
+                commands,
+                items,
+                meshes,
+                std_materials,
+                cad_materials,
+                shared,
+                env_texture,
+                tool,
+                cache_reset,
+            );
+        }
     }
 }
 
@@ -1406,23 +1918,52 @@ pub fn restore_scene_snapshot(
     tool: &mut ActiveToolState,
     cache_reset: &mut OverlaySyncCacheReset,
 ) {
-    for (e, _, _, _, overlays, _, _, link) in items.iter() {
-        despawn_cad_entity_and_links(commands, e, overlays, link);
-    }
+    let mut live_map: std::collections::HashMap<u64, Entity> = items
+        .iter()
+        .map(|(e, obj, _, _, _, _, _, _)| (obj.created_order, e))
+        .collect();
     let mut remapped_edit_entity: Option<Entity> = None;
     for cap in snapshot.objects {
         let ord = cap.obj.created_order;
-        let spawned = spawn_captured_object(
-            commands,
-            meshes,
-            std_materials,
-            cad_materials,
-            shared,
-            env_texture.clone(),
-            cap,
-        );
+        let reused_e = live_map.get(&ord).copied().filter(|&e| {
+            let Ok((_, live_obj, live_tf, _, _, live_sk, live_pl, _)) = items.get(e) else {
+                return false;
+            };
+            match &cap.payload {
+                CapturedPayload::Mesh(_) => {
+                    live_obj.kind == cap.obj.kind && live_sk.is_none() && live_pl.is_none()
+                }
+                CapturedPayload::Sketch(s) => live_sk == Some(s) && *live_tf == cap.transform,
+                CapturedPayload::Plane(p) => live_pl == Some(p) && *live_tf == cap.transform,
+            }
+        });
+        let final_e = if let Some(e) = reused_e {
+            live_map.remove(&ord);
+            commands.entity(e).insert((cap.obj, cap.transform));
+            e
+        } else {
+            if let Some(old_e) = live_map.remove(&ord)
+                && let Ok((_, _, _, _, overlays, _, _, link)) = items.get(old_e)
+            {
+                despawn_cad_entity_and_links(commands, old_e, overlays, link);
+            }
+            spawn_captured_object(
+                commands,
+                meshes,
+                std_materials,
+                cad_materials,
+                shared,
+                env_texture.clone(),
+                cap,
+            )
+        };
         if snapshot.editing_created_order == Some(ord) {
-            remapped_edit_entity = Some(spawned);
+            remapped_edit_entity = Some(final_e);
+        }
+    }
+    for (_, e) in live_map {
+        if let Ok((_, _, _, _, overlays, _, _, link)) = items.get(e) {
+            despawn_cad_entity_and_links(commands, e, overlays, link);
         }
     }
     tool.mode = snapshot.mode;
@@ -1442,6 +1983,9 @@ pub fn restore_scene_snapshot(
     tool.gizmo_drag = None;
     tool.handle_drag = None;
     tool.knot_drag = None;
+    tool.dim_drag = None;
+    tool.inline_constraint_edit = None;
+    tool.last_constraint_click = None;
     tool.box_select = None;
     tool.ui_drag_checkpoint = None;
     cache_reset.0 = true;
@@ -1546,6 +2090,27 @@ fn hide_all_datum_planes(items: &mut Query<MutSceneQuery<'_>>) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn plane_has_dependent_sketch(
+    target: Entity,
+    plane_uid: u64,
+    plane_name: &str,
+    items: &Query<MutSceneQuery<'_>>,
+    tool: &ActiveToolState,
+) -> bool {
+    let matches_support = |support: &SketchPlaneSupport| {
+        support.is_dependent()
+            && ((plane_uid != 0 && support.plane_uid() == Some(plane_uid))
+                || support.display_name() == format!("Plane · {plane_name}"))
+    };
+    items
+        .iter()
+        .any(|(e, _, _, _, _, sk_opt, _, _)| e != target && sk_opt.is_some_and(|sk| matches_support(&sk.support)))
+        || tool
+            .sketch_draft
+            .as_ref()
+            .is_some_and(|sd| matches_support(&sd.data.support))
+}
+
 fn commit_or_discard_sketch_draft(
     draft: SketchDraftSession,
     save: bool,
@@ -1563,7 +2128,7 @@ fn commit_or_discard_sketch_draft(
 ) {
     hide_all_datum_planes(items);
     if !save {
-        if draft.data.points.is_empty()
+        if draft.data.is_empty()
             && let Some(edit_e) = draft.editing_entity
             && let Ok((_, _, _, _, overlays, _, _, link)) = items.get(edit_e)
         {
@@ -1573,7 +2138,7 @@ fn commit_or_discard_sketch_draft(
         return;
     }
 
-    if draft.data.points.is_empty() {
+    if draft.data.is_empty() {
         if let Some(edit_e) = draft.editing_entity
             && let Ok((_, _, _, _, overlays, _, _, link)) = items.get(edit_e)
         {
@@ -1748,14 +2313,47 @@ pub fn handle_tool_mode_and_draft_requests(
         let diffs = std::mem::take(&mut tool.pending_ui_undo_diff);
         let items_ro = items.as_readonly();
         for (prev_sk_opt, prev_pl_opt) in diffs {
-            let mut snap = capture_scene_snapshot_from_query(&items_ro, &tool);
-            if let (Some(prev_sk), Some(sk_snap)) = (prev_sk_opt, snap.sketch_draft.as_mut()) {
-                sk_snap.data = prev_sk;
+            if let (Some(prev_sk), None) = (prev_sk_opt, prev_pl_opt.as_ref()) {
+                let mut rec = capture_draft_undo_record(&tool, &items_ro);
+                if let UndoRecord::Draft {
+                    sketch_draft: Some(ref mut sk_snap),
+                    ..
+                } = rec
+                {
+                    sk_snap.data = prev_sk;
+                }
+                history.push_record(rec);
+            } else {
+                let mut snap = capture_scene_snapshot_from_query(&items_ro, &tool);
+                if let Some(prev_pl) = prev_pl_opt
+                    && let Some(pl_snap) = snap.plane_draft.as_mut()
+                {
+                    pl_snap.data = prev_pl;
+                }
+                history.push_undo(snap);
             }
-            if let (Some(prev_pl), Some(pl_snap)) = (prev_pl_opt, snap.plane_draft.as_mut()) {
-                pl_snap.data = prev_pl;
+        }
+    }
+
+    if tool.pending_blend_requested {
+        tool.pending_blend_requested = false;
+        let items_ro = items.as_readonly();
+        let rec = capture_draft_undo_record(&tool, &items_ro);
+        let fallback_n = tool
+            .sketch_draft
+            .as_ref()
+            .and_then(|s| s.data.support.frame().map(|(_, _, _, n)| n))
+            .unwrap_or(Vec3::Z);
+        let res = execute_blend_with_scene_externals(&mut tool, &items_ro, fallback_n);
+        match res {
+            Ok(msg) => {
+                history.push_record(rec);
+                tool.push_toast(msg, ShredderAccent::Green);
+                redraw.write(RequestRedraw);
             }
-            history.push_undo(snap);
+            Err(err) => {
+                tool.push_toast(err, ShredderAccent::Blue);
+            }
         }
     }
 
@@ -1858,10 +2456,11 @@ pub fn handle_tool_mode_and_draft_requests(
             (obj.name.clone(), sk.cloned(), pl.cloned())
         });
         if let Some((obj_name, sk_opt, pl_opt)) = target_info {
-            if let Some(s) = sk_opt {
+            if let Some(mut s) = sk_opt {
+                s.sync_pinned_points(Vec3::Z);
                 tool.workspace_mode = 2; // Auto-switch to Sketch Mode
                 let init_subtool = tool.requested_sketch_subtool.take().unwrap_or(
-                    if s.points.is_empty() {
+                    if s.is_empty() {
                         SketchSubtool::Draw
                     } else {
                         SketchSubtool::Select
@@ -1870,19 +2469,9 @@ pub fn handle_tool_mode_and_draft_requests(
                 tool.sketch_draft = Some(SketchDraftSession {
                     editing_entity: Some(target_e),
                     name: obj_name,
-                    last_active_point: None,
                     data: s,
-                    selected_points: Vec::new(),
-                    selected_handle: None,
-                    selected_group_ids: Vec::new(),
-                    selected_chain_ids: Vec::new(),
-                    selected_split_pieces: Vec::new(),
-                    selection_focus: SketchSelectionFocus::None,
-                    active_draw_group: None,
-                    active_draw_chain: None,
-                    active_draw_start: None,
                     subtool: init_subtool,
-                    eyedropper_active: false,
+                    ..Default::default()
                 });
                 tool.mode = BottomToolMode::Sketch;
                 tool.modal = None;
@@ -1970,8 +2559,9 @@ pub fn handle_tool_mode_and_draft_requests(
                         .iter()
                         .find(|(_, o, _, _, _, sk, _, _)| o.selected && sk.is_some())
                         .map(|(e, o, _, _, _, sk, _, _)| (e, o.name.clone(), sk.unwrap().clone()));
-                    if let Some((e, name, s)) = selected_sketch {
-                        let sub = desired_subtool.unwrap_or(if s.points.is_empty() {
+                    if let Some((e, name, mut s)) = selected_sketch {
+                        s.sync_pinned_points(Vec3::Z);
+                        let sub = desired_subtool.unwrap_or(if s.is_empty() {
                             SketchSubtool::Draw
                         } else {
                             SketchSubtool::Select
@@ -1979,32 +2569,25 @@ pub fn handle_tool_mode_and_draft_requests(
                         tool.sketch_draft = Some(SketchDraftSession {
                             editing_entity: Some(e),
                             name,
-                            last_active_point: None,
                             data: s,
-                            selected_points: Vec::new(),
-                            selected_handle: None,
-                            selected_group_ids: Vec::new(),
-                            selected_chain_ids: Vec::new(),
-                            selected_split_pieces: Vec::new(),
-                            selection_focus: SketchSelectionFocus::None,
-                            active_draw_group: None,
-                            active_draw_chain: None,
-                            active_draw_start: None,
                             subtool: sub,
-                            eyedropper_active: false,
+                            ..Default::default()
                         });
                     } else {
                         let selected_plane = items
                             .iter()
                             .find(|(_, o, _, _, _, _, pl, _)| o.selected && pl.is_some())
                             .map(|(_, o, _, _, _, _, pl, _)| {
-                                let (origin, u, v, n) = pl.unwrap().world_axes();
+                                let p = pl.unwrap();
+                                let (origin, u, v, n) = p.world_axes();
                                 SketchPlaneSupport::CustomPlane {
                                     plane_name: o.name.clone(),
                                     origin: origin.to_array(),
                                     u_axis: u.to_array(),
                                     v_axis: v.to_array(),
                                     normal: n.to_array(),
+                                    plane_uid: (p.uid != 0).then_some(p.uid),
+                                    dependent: true,
                                 }
                             });
                         let base_name = if existing_names.iter().any(|n| n == "Sketch") {
@@ -2219,7 +2802,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                         .unwrap_or_default();
                     let snap = m.pre_snapshot;
                     let items_ro = items.as_readonly();
-                    restore_scene_snapshot(
+                    restore_undo_record(
                         snap,
                         &mut commands,
                         &items_ro,
@@ -2237,7 +2820,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
             }
             if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
                 if let Some(m) = tool.modal.take() {
-                    history.push_undo(m.pre_snapshot);
+                    history.push_record(m.pre_snapshot);
                     redraw.write(RequestRedraw);
                 }
                 return;
@@ -2285,14 +2868,14 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 && tool.sketch_draft.is_some()
             {
                 let items_ro = items.as_readonly();
-                let undo_snap = capture_scene_snapshot_from_query(&items_ro, &tool);
+                let undo_rec = capture_draft_undo_record(&tool, &items_ro);
                 let res = tool
                     .sketch_draft
                     .as_mut()
                     .map(|sk| sk.group_selection());
                 match res {
                     Some(Ok(msg)) => {
-                        history.push_undo(undo_snap);
+                        history.push_record(undo_rec);
                         tool.push_toast(msg, ShredderAccent::Green);
                         redraw.write(RequestRedraw);
                     }
@@ -2311,14 +2894,37 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 && tool.sketch_draft.is_some()
             {
                 let items_ro = items.as_readonly();
-                let undo_snap = capture_scene_snapshot_from_query(&items_ro, &tool);
+                let undo_rec = capture_draft_undo_record(&tool, &items_ro);
                 let res = tool
                     .sketch_draft
                     .as_mut()
                     .map(|sk| sk.group_selection());
                 match res {
                     Some(Ok(msg)) => {
-                        history.push_undo(undo_snap);
+                        history.push_record(undo_rec);
+                        tool.push_toast(msg, ShredderAccent::Green);
+                        redraw.write(RequestRedraw);
+                    }
+                    Some(Err(err)) => {
+                        tool.push_toast(err, ShredderAccent::Blue);
+                    }
+                    None => {}
+                }
+            }
+            if keys.just_pressed(KeyCode::KeyM)
+                && tool.mode == BottomToolMode::Sketch
+                && tool.modal.is_none()
+                && tool.sketch_draft.is_some()
+            {
+                let items_ro = items.as_readonly();
+                let undo_rec = capture_draft_undo_record(&tool, &items_ro);
+                let res = tool
+                    .sketch_draft
+                    .as_mut()
+                    .map(|sk| sk.merge_selected_vertices());
+                match res {
+                    Some(Ok(msg)) => {
+                        history.push_record(undo_rec);
                         tool.push_toast(msg, ShredderAccent::Green);
                         redraw.write(RequestRedraw);
                     }
@@ -2334,11 +2940,11 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 && tool.sketch_draft.is_some()
             {
                 let items_ro = items.as_readonly();
-                let undo_snap = capture_scene_snapshot_from_query(&items_ro, &tool);
+                let undo_rec = capture_draft_undo_record(&tool, &items_ro);
                 if let Some(ref mut sk) = tool.sketch_draft
                     && let Some(msg) = sk.toggle_selected_construction()
                 {
-                    history.push_undo(undo_snap);
+                    history.push_record(undo_rec);
                     tool.push_toast(msg, ShredderAccent::Blue);
                     redraw.write(RequestRedraw);
                 }
@@ -2348,25 +2954,56 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 && let Some(ref mut sk) = tool.sketch_draft
             {
                 sk.finish_draw_stroke();
-                sk.subtool = match sk.subtool {
+                let sub = match sk.subtool {
                     SketchSubtool::Draw => SketchSubtool::Select,
-                    SketchSubtool::Select => SketchSubtool::Draw,
+                    SketchSubtool::Select | SketchSubtool::Ruler => SketchSubtool::Draw,
                 };
+                sk.subtool = sub;
                 redraw.write(RequestRedraw);
             }
             if (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
                 && tool.mode == BottomToolMode::Sketch
-                && let Some(ref mut sk) = tool.sketch_draft
-                && (sk.active_draw_group.is_some() || sk.active_draw_start.is_some())
+                && tool.sketch_draft.is_some()
             {
-                sk.finish_draw_stroke();
-                sk.clear_selection();
-                redraw.write(RequestRedraw);
+                let is_ruler = tool
+                    .sketch_draft
+                    .as_ref()
+                    .is_some_and(|sk| sk.subtool == SketchSubtool::Ruler);
+                if is_ruler {
+                    let items_ro = items.as_readonly();
+                    let undo_rec = capture_draft_undo_record(&tool, &items_ro);
+                    if let Some(ref mut sk) = tool.sketch_draft {
+                        match sk.create_constraint_from_selection() {
+                            Ok(msg) => {
+                                history.push_record(undo_rec);
+                                tool.push_toast(msg, ShredderAccent::Green);
+                            }
+                            Err(err) => {
+                                tool.push_toast(err, ShredderAccent::Blue);
+                            }
+                        }
+                    }
+                    redraw.write(RequestRedraw);
+                } else if let Some(ref mut sk) = tool.sketch_draft
+                    && (sk.active_draw_group.is_some() || sk.active_draw_start.is_some())
+                {
+                    sk.finish_draw_stroke();
+                    sk.clear_selection();
+                    redraw.write(RequestRedraw);
+                }
             }
             if keys.just_pressed(KeyCode::Escape) {
+                if tool.inline_constraint_edit.is_some() {
+                    tool.inline_constraint_edit = None;
+                    redraw.write(RequestRedraw);
+                    return;
+                }
                 let mut handled_esc = false;
                 if let Some(ref mut s) = tool.sketch_draft {
-                    if s.eyedropper_active {
+                    if s.picking_constraint_driver.is_some() {
+                        s.picking_constraint_driver = None;
+                        handled_esc = true;
+                    } else if s.eyedropper_active {
                         s.eyedropper_active = false;
                         handled_esc = true;
                     } else if s.active_draw_group.is_some() || s.active_draw_start.is_some() {
@@ -2413,7 +3050,14 @@ pub fn handle_tool_hotkeys_and_clipboard(
                     && let Ok(ray) = camera.viewport_to_world(cam_gtf, cursor_vec)
                 {
                     let items_ro = items.as_readonly();
-                    let pre_snapshot = capture_scene_snapshot_from_query(&items_ro, &tool);
+                    let pre_snapshot = if matches!(
+                        baseline,
+                        ModalBaseline::SketchPoints { .. } | ModalBaseline::BezierHandle { .. }
+                    ) {
+                        capture_draft_undo_record(&tool, &items_ro)
+                    } else {
+                        UndoRecord::Full(capture_scene_snapshot_from_query(&items_ro, &tool))
+                    };
                     let start_hit = ray_plane_intersection(ray.origin, *ray.direction, centroid, -cam_fwd)
                         .unwrap_or(centroid);
                     let center_2d = project_world_to_screen(camera, cam_gtf, centroid).unwrap_or(cursor);
@@ -2500,27 +3144,33 @@ pub fn handle_tool_hotkeys_and_clipboard(
             CadObjectAction::CutSelected => {
                 if tool.mode == BottomToolMode::Sketch
                     && let Some(ref mut sk) = tool.sketch_draft
-                    && !sk.selected_points.is_empty()
                 {
-                    clipboard.contents = copy_sketch_selection(&sk.data, &sk.selected_points);
-                    let items_ro = items.as_readonly();
-                    let snap = capture_scene_snapshot_from_query(&items_ro, &tool);
-                    history.push_undo(snap);
-                    if let Some(ref mut sk2) = tool.sketch_draft {
-                        sk2.delete_selected_points();
+                    if !sk.selected_points.is_empty() {
+                        clipboard.contents =
+                            copy_sketch_selection(&sk.data, &sk.selected_points);
+                        let items_ro = items.as_readonly();
+                        let rec = capture_draft_undo_record(&tool, &items_ro);
+                        history.push_record(rec);
+                        if let Some(ref mut sk2) = tool.sketch_draft {
+                            sk2.delete_selected_points();
+                        }
+                        tool.push_toast("Cut sketch selection", ShredderAccent::Blue);
+                        redraw.write(RequestRedraw);
                     }
-                    tool.push_toast("Cut sketch points", ShredderAccent::Blue);
-                    redraw.write(RequestRedraw);
-                } else {
+                } else if tool.plane_draft.is_none() {
                     let selected_entities: Vec<Entity> = items
                         .iter()
-                        .filter(|(_, o, _, _, _, _, _, _)| o.selected)
+                        .filter(|(_, o, _, _, _, _, _, _)| {
+                            o.selected && !matches!(o.kind, CadObjectKind::Sketch | CadObjectKind::Plane)
+                        })
                         .map(|(e, _, _, _, _, _, _, _)| e)
                         .collect();
                     if !selected_entities.is_empty() {
                         let mut copied = Vec::new();
                         for (_, obj, tf, topo, _, sk, pl, _) in items.iter() {
-                            if obj.selected {
+                            if obj.selected
+                                && !matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane)
+                            {
                                 let payload = capture_payload_from_components(topo, sk, pl);
                                 copied.push(CapturedObject {
                                     obj: obj.clone(),
@@ -2546,30 +3196,48 @@ pub fn handle_tool_hotkeys_and_clipboard(
             }
             CadObjectAction::Paste => {
                 match clipboard.contents.clone() {
-                    Some(ClipboardContents::SketchSelection { points, segments })
+                    Some(ClipboardContents::SketchSelection(clip_data))
                         if tool.mode == BottomToolMode::Sketch && tool.sketch_draft.is_some() =>
                     {
                         let items_ro = items.as_readonly();
-                        history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
+                        history.push_record(capture_draft_undo_record(&tool, &items_ro));
                         if let Some(ref mut sk) = tool.sketch_draft {
-                            let base_idx = sk.data.points.len();
-                            let mut new_sel = Vec::with_capacity(points.len());
-                            for p in points {
-                                let idx = sk.data.add_point(p + Vec3::new(0.4, 0.4, 0.0));
-                                new_sel.push(idx);
-                            }
-                            for mut seg in segments {
-                                seg.id = sk.data.next_segment_id;
-                                sk.data.next_segment_id += 1;
-                                for idx in &mut seg.point_indices {
-                                    *idx += base_idx;
-                                }
-                                sk.data.segments.push(seg);
-                            }
+                            let new_sel = sk.data.paste_subgraph(&clip_data);
+                            sk.clear_selection();
                             sk.selected_points = new_sel;
                             sk.last_active_point = sk.selected_points.last().copied();
+                            if !sk.selected_points.is_empty() {
+                                sk.selection_focus = SketchSelectionFocus::Points;
+                            }
                         }
-                        tool.push_toast("Pasted sketch points", ShredderAccent::Green);
+                        tool.push_toast("Pasted sketch geometry", ShredderAccent::Green);
+                        redraw.write(RequestRedraw);
+                    }
+                    Some(ClipboardContents::Objects(objs))
+                        if !objs.is_empty()
+                            && tool.mode == BottomToolMode::Sketch
+                            && tool.sketch_draft.is_some()
+                            && objs
+                                .iter()
+                                .all(|c| matches!(c.payload, CapturedPayload::Sketch(_))) =>
+                    {
+                        let items_ro = items.as_readonly();
+                        history.push_record(capture_draft_undo_record(&tool, &items_ro));
+                        if let Some(ref mut sk) = tool.sketch_draft {
+                            let mut all_sel = Vec::new();
+                            for cap in &objs {
+                                if let CapturedPayload::Sketch(src_sk) = &cap.payload {
+                                    all_sel.extend(sk.data.paste_subgraph(src_sk));
+                                }
+                            }
+                            sk.clear_selection();
+                            sk.selected_points = all_sel;
+                            sk.last_active_point = sk.selected_points.last().copied();
+                            if !sk.selected_points.is_empty() {
+                                sk.selection_focus = SketchSelectionFocus::Points;
+                            }
+                        }
+                        tool.push_toast("Imported sketch geometry", ShredderAccent::Green);
                         redraw.write(RequestRedraw);
                     }
                     Some(ClipboardContents::Objects(objs)) if !objs.is_empty() => {
@@ -2624,27 +3292,37 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 }
             }
             CadObjectAction::DeleteSelected => {
-                if tool.mode == BottomToolMode::Sketch
-                    && tool.sketch_draft.as_ref().is_some_and(|s| {
+                if tool.mode == BottomToolMode::Sketch || tool.sketch_draft.is_some() {
+                    let has_sel = tool.sketch_draft.as_ref().is_some_and(|s| {
                         s.selection_focus != SketchSelectionFocus::None
                             || !s.selected_points.is_empty()
-                    })
-                {
-                    let items_ro = items.as_readonly();
-                    let snap = capture_scene_snapshot_from_query(&items_ro, &tool);
-                    if let Some(ref mut sk) = tool.sketch_draft
-                        && let Some(msg) = sk.delete_active_selection()
-                    {
-                        history.push_undo(snap);
-                        tool.push_toast(msg, ShredderAccent::Blue);
-                        redraw.write(RequestRedraw);
+                    });
+                    if has_sel {
+                        let items_ro = items.as_readonly();
+                        let rec = capture_draft_undo_record(&tool, &items_ro);
+                        if let Some(ref mut sk) = tool.sketch_draft
+                            && let Some(msg) = sk.delete_active_selection()
+                        {
+                            history.push_record(rec);
+                            tool.push_toast(msg, ShredderAccent::Blue);
+                            redraw.write(RequestRedraw);
+                        }
                     }
-                } else {
-                    let selected_entities: Vec<Entity> = items
-                        .iter()
-                        .filter(|(_, o, _, _, _, _, _, _)| o.selected)
-                        .map(|(e, _, _, _, _, _, _, _)| e)
-                        .collect();
+                } else if tool.plane_draft.is_none() {
+                    let mut selected_entities: Vec<Entity> = Vec::new();
+                    let mut blocked_planes: Vec<String> = Vec::new();
+                    for (e, o, _, _, _, _, pl_opt, _) in items.iter() {
+                        if !o.selected {
+                            continue;
+                        }
+                        if let Some(pl) = pl_opt
+                            && plane_has_dependent_sketch(e, pl.uid, &o.name, &items, &tool)
+                        {
+                            blocked_planes.push(o.name.clone());
+                            continue;
+                        }
+                        selected_entities.push(e);
+                    }
                     if !selected_entities.is_empty() {
                         let items_ro = items.as_readonly();
                         history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
@@ -2656,11 +3334,28 @@ pub fn handle_tool_hotkeys_and_clipboard(
                         }
                         tool.push_toast(format!("Deleted {n} item(s)"), ShredderAccent::Blue);
                         redraw.write(RequestRedraw);
+                    } else if let Some(pname) = blocked_planes.first() {
+                        tool.push_toast(
+                            format!("{pname} has dependent sketch(es) — set Independent first"),
+                            ShredderAccent::Red,
+                        );
                     }
                 }
             }
             CadObjectAction::Delete(target) => {
-                if let Ok((_, o, _, _, overlays, _, _, link)) = items.get(target) {
+                if let Ok((_, o, _, _, overlays, _, pl_opt, link)) = items.get(target) {
+                    if let Some(pl) = pl_opt
+                        && plane_has_dependent_sketch(target, pl.uid, &o.name, &items, &tool)
+                    {
+                        tool.push_toast(
+                            format!(
+                                "{} has dependent sketch(es) — set Independent first",
+                                o.name
+                            ),
+                            ShredderAccent::Red,
+                        );
+                        continue;
+                    }
                     let name = o.name.clone();
                     let items_ro = items.as_readonly();
                     history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
@@ -2710,9 +3405,9 @@ pub fn handle_tool_hotkeys_and_clipboard(
                         }
                         CapturedPayload::Sketch(s2)
                     } else {
-                        CapturedPayload::Mesh(
+                        CapturedPayload::Mesh(Arc::new(
                             src_mesh.unwrap_or_else(crate::cad_sketch::build_empty_sketch_mesh),
-                        )
+                        ))
                     };
                     let mut new_tf = src_tf;
                     if matches!(payload, CapturedPayload::Mesh(_)) {
@@ -2745,9 +3440,14 @@ pub fn handle_tool_hotkeys_and_clipboard(
             CadObjectAction::Undo => {
                 if let Some(prev) = history.undo_stack.pop() {
                     let items_ro = items.as_readonly();
-                    let cur = capture_scene_snapshot_from_query(&items_ro, &tool);
+                    let cur = match &prev {
+                        UndoRecord::Draft { .. } => capture_draft_undo_record(&tool, &items_ro),
+                        UndoRecord::Full(_) => {
+                            UndoRecord::Full(capture_scene_snapshot_from_query(&items_ro, &tool))
+                        }
+                    };
                     history.redo_stack.push(cur);
-                    restore_scene_snapshot(
+                    restore_undo_record(
                         prev,
                         &mut commands,
                         &items_ro,
@@ -2766,9 +3466,14 @@ pub fn handle_tool_hotkeys_and_clipboard(
             CadObjectAction::Redo => {
                 if let Some(next) = history.redo_stack.pop() {
                     let items_ro = items.as_readonly();
-                    let cur = capture_scene_snapshot_from_query(&items_ro, &tool);
+                    let cur = match &next {
+                        UndoRecord::Draft { .. } => capture_draft_undo_record(&tool, &items_ro),
+                        UndoRecord::Full(_) => {
+                            UndoRecord::Full(capture_scene_snapshot_from_query(&items_ro, &tool))
+                        }
+                    };
                     history.undo_stack.push(cur);
-                    restore_scene_snapshot(
+                    restore_undo_record(
                         next,
                         &mut commands,
                         &items_ro,
@@ -2790,31 +3495,8 @@ pub fn handle_tool_hotkeys_and_clipboard(
 }
 
 fn copy_sketch_selection(data: &SketchData, selected: &[usize]) -> Option<ClipboardContents> {
-    let mut map = std::collections::BTreeMap::new();
-    let mut pts = Vec::new();
-    for &old_i in selected {
-        if let Some(p) = data.points.get(old_i)
-            && !map.contains_key(&old_i)
-        {
-            map.insert(old_i, pts.len());
-            pts.push(Vec3::from_array(*p));
-        }
-    }
-    if pts.is_empty() {
-        return None;
-    }
-    let mut segs = Vec::new();
-    for seg in &data.segments {
-        if seg.point_indices.iter().all(|i| map.contains_key(i)) {
-            let mut copy = seg.clone();
-            copy.point_indices = seg.point_indices.iter().map(|i| map[i]).collect();
-            segs.push(copy);
-        }
-    }
-    Some(ClipboardContents::SketchSelection {
-        points: pts,
-        segments: segs,
-    })
+    data.extract_selection_subgraph(selected)
+        .map(ClipboardContents::SketchSelection)
 }
 
 /// Returns `(anchor_world, handle_offset, knob_world)` for the currently selected Bezier handle, if any.
@@ -2847,9 +3529,8 @@ fn compute_active_transform_baseline(
     tool: &ActiveToolState,
     items: &Query<SceneSnapshotQueryItem<'_>>,
 ) -> Option<(Vec3, ModalBaseline)> {
-    if tool.mode == BottomToolMode::Sketch
-        && let Some(ref sk) = tool.sketch_draft
-    {
+    if tool.mode == BottomToolMode::Sketch || tool.sketch_draft.is_some() {
+        let sk = tool.sketch_draft.as_ref()?;
         if sk.selection_focus == SketchSelectionFocus::Handle
             && let Some(sh) = sk.selected_handle
             && let Some((anchor, initial_offset, knob_world)) = selected_bezier_handle_world(sk)
@@ -2875,17 +3556,16 @@ fn compute_active_transform_baseline(
                     sum += v;
                 }
             }
-            if pts.is_empty() {
-                return None;
+            if !pts.is_empty() {
+                let centroid = sum / pts.len() as f32;
+                return Some((centroid, ModalBaseline::SketchPoints { initial_points: pts }));
             }
-            let centroid = sum / pts.len() as f32;
-            return Some((centroid, ModalBaseline::SketchPoints { initial_points: pts }));
         }
+        return None;
     }
 
-    if tool.mode == BottomToolMode::Plane
-        && let Some(ref pl) = tool.plane_draft
-    {
+    if tool.mode == BottomToolMode::Plane || tool.plane_draft.is_some() {
+        let pl = tool.plane_draft.as_ref()?;
         let (o, _) = pl.data.effective_frame();
         return Some((
             o,
@@ -2895,17 +3575,12 @@ fn compute_active_transform_baseline(
         ));
     }
 
+    // Outside active Sketch/Plane edit mode, lock Sketches & Datum Planes against accidental move/scale/rotate.
     let mut initial = Vec::new();
     let mut sum = Vec3::ZERO;
-    for (e, obj, tf, topo, _, sk, pl, _) in items.iter() {
-        if obj.selected {
-            let center = if let Some(s) = sk {
-                tf.transform_point(s.build_topology(Vec3::Z).bounds_center)
-            } else if pl.is_some() {
-                tf.translation
-            } else {
-                tf.transform_point(topo.bounds_center)
-            };
+    for (e, obj, tf, topo, _, _sk, pl, _) in items.iter() {
+        if obj.selected && !matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane) {
+            let center = tf.transform_point(topo.bounds_center);
             sum += center;
             initial.push((e, *tf, pl.cloned()));
         }
@@ -2921,9 +3596,8 @@ fn active_gizmo_origin(
     tool: &ActiveToolState,
     items: &Query<SceneSnapshotQueryItem<'_>>,
 ) -> Option<Vec3> {
-    if tool.mode == BottomToolMode::Sketch
-        && let Some(ref sk) = tool.sketch_draft
-    {
+    if tool.mode == BottomToolMode::Sketch || tool.sketch_draft.is_some() {
+        let sk = tool.sketch_draft.as_ref()?;
         if sk.selection_focus == SketchSelectionFocus::Handle
             && let Some((_, _, knob)) = selected_bezier_handle_world(sk)
         {
@@ -2940,23 +3614,16 @@ fn active_gizmo_origin(
             }
             return (count > 0).then(|| sum / count as f32);
         }
+        return None;
     }
-    if tool.mode == BottomToolMode::Plane
-        && let Some(ref pl) = tool.plane_draft
-    {
-        return Some(pl.data.effective_frame().0);
+    if tool.mode == BottomToolMode::Plane || tool.plane_draft.is_some() {
+        return tool.plane_draft.as_ref().map(|pl| pl.data.effective_frame().0);
     }
     let mut sum = Vec3::ZERO;
     let mut count = 0usize;
-    for (_, obj, tf, topo, _, sk, pl, _) in items.iter() {
-        if obj.selected {
-            let c = if let Some(s) = sk {
-                tf.transform_point(s.build_topology(Vec3::Z).bounds_center)
-            } else if pl.is_some() {
-                tf.translation
-            } else {
-                tf.transform_point(topo.bounds_center)
-            };
+    for (_, obj, tf, topo, _, _, _, _) in items.iter() {
+        if obj.selected && !matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane) {
+            let c = tf.transform_point(topo.bounds_center);
             sum += c;
             count += 1;
         }
@@ -2980,17 +3647,22 @@ fn apply_delta_to_baseline(
     match baseline {
         ModalBaseline::SketchPoints { initial_points } => {
             if let Some(ref mut sk) = tool.sketch_draft {
+                let mut moved_idxs = Vec::with_capacity(initial_points.len());
                 for &(idx, p0) in initial_points {
+                    moved_idxs.push(idx);
                     let rel = p0 - centroid;
                     let scaled = rel * scale_vec;
                     let rotated = rot_delta * scaled;
                     let moved = sk.data.support.project_point(centroid + rotated + translation);
                     if sk.data.is_point_pinned(idx) {
                         sk.data.slide_pinned_point(idx, moved, -cam_fwd);
+                    } else if sk.data.find_blend_endpoint_owner(idx).is_some() {
+                        sk.data.slide_blend_endpoint(idx, moved, -cam_fwd);
                     } else if let Some(slot) = sk.data.points.get_mut(idx) {
                         *slot = moved.to_array();
                     }
                 }
+                sk.data.solve_constraints(&moved_idxs);
                 sk.data.sync_pinned_points(-cam_fwd);
             }
         }
@@ -3075,6 +3747,7 @@ fn apply_delta_to_baseline(
 pub fn handle_cad_gizmo_box_sketch_plane_interaction(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     cam_query: Query<(&Camera, &GlobalTransform), With<MainViewportCamera>>,
     cam_state: Res<ViewportCameraState>,
@@ -3104,12 +3777,10 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
     let cam_pos = cam_gtf.translation();
     let cam_fwd = cam_gtf.rotation() * Vec3::NEG_Z;
     let win_h = win.height().max(120.0);
-    let grid_snap = tool.snap_to_grid.then(|| {
-        (
-            cam_state.active_grid_plane_mode(),
-            visible_grid_step_for_scale(cam_state.active_grid_view_scale()),
-        )
-    });
+    let grid_params = (
+        cam_state.active_grid_plane_mode(),
+        visible_grid_step_for_scale(cam_state.active_grid_view_scale()),
+    );
 
     let alt_now = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     if tool.mode == BottomToolMode::Sketch
@@ -3157,7 +3828,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         if mouse_buttons.just_pressed(MouseButton::Left) {
             tool.snap_hover = None;
             if let Some(m) = tool.modal.take() {
-                history.push_undo(m.pre_snapshot);
+                history.push_record(m.pre_snapshot);
                 cache_reset.0 = true;
                 redraw.write(RequestRedraw);
             }
@@ -3178,18 +3849,18 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                         ModalBaseline::BezierHandle { point_idx, .. } => vec![point_idx],
                         _ => Vec::new(),
                     };
-                    let snap_hit = if (tool.snap_enabled || tool.snap_to_grid)
+                    let snap_hit = if tool.any_snap_enabled()
                         && tool.mode == BottomToolMode::Sketch
                     {
                         let items_ro = items.as_readonly();
-                        Some(compute_scene_snap(
+                        let raw_snap = compute_scene_snap(
                             cursor,
                             ray,
                             camera,
                             cam_gtf,
                             cam_fwd,
-                            tool.snap_enabled,
-                            grid_snap,
+                            tool.snap_masks,
+                            grid_params,
                             tool.sketch_draft.as_ref(),
                             Some(&sketch_cache),
                             &ignore_idx,
@@ -3197,6 +3868,14 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                             &items_ro,
                             &display,
                             modal.centroid,
+                        );
+                        Some(stabilize_snap_with_hysteresis(
+                            raw_snap,
+                            tool.snap_hover,
+                            tool.snap_masks,
+                            cursor,
+                            camera,
+                            cam_gtf,
                         ))
                     } else {
                         None
@@ -3226,6 +3905,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                                 && matches!(
                                     sh.kind,
                                     SnapKind::Vertex
+                                        | SnapKind::Midpoint
                                         | SnapKind::Intersect
                                         | SnapKind::Grid
                                         | SnapKind::Edge
@@ -3327,7 +4007,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         if !mouse_buttons.pressed(MouseButton::Left) {
             tool.snap_hover = None;
             if let Some(hd) = tool.handle_drag.take() {
-                history.push_undo(hd.pre_snapshot);
+                history.push_record(hd.pre_snapshot);
                 cache_reset.0 = true;
                 redraw.write(RequestRedraw);
             }
@@ -3335,7 +4015,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         }
         if let Some(hd) = tool.handle_drag.take() {
             let mut snap_world: Option<Vec3> = None;
-            if tool.snap_enabled || tool.snap_to_grid {
+            if tool.any_snap_enabled() {
                 let items_ro = items.as_readonly();
                 let snap = compute_scene_snap(
                     cursor,
@@ -3343,8 +4023,8 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                     camera,
                     cam_gtf,
                     cam_fwd,
-                    tool.snap_enabled,
-                    grid_snap,
+                    tool.snap_masks,
+                    grid_params,
                     tool.sketch_draft.as_ref(),
                     Some(&sketch_cache),
                     &[hd.point_idx],
@@ -3387,10 +4067,16 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         if !mouse_buttons.pressed(MouseButton::Left) {
             tool.snap_hover = None;
             if let Some(kd) = tool.knot_drag.take() {
-                if let Some(pre_data) = kd.pre_snapshot.sketch_draft.as_ref().map(|s| &s.data)
-                    && tool.sketch_draft.as_ref().is_some_and(|s| &s.data != pre_data)
+                let pre_data = match &kd.pre_snapshot {
+                    UndoRecord::Draft { sketch_draft, .. } => {
+                        sketch_draft.as_ref().map(|s| &s.data)
+                    }
+                    UndoRecord::Full(snap) => snap.sketch_draft.as_ref().map(|s| &s.data),
+                };
+                if let Some(pre) = pre_data
+                    && tool.sketch_draft.as_ref().is_some_and(|s| &s.data != pre)
                 {
-                    history.push_undo(kd.pre_snapshot);
+                    history.push_record(kd.pre_snapshot);
                 }
                 cache_reset.0 = true;
                 redraw.write(RequestRedraw);
@@ -3399,16 +4085,16 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         }
         if let Some(mut kd) = tool.knot_drag.take() {
             let mut snap_world: Option<Vec3> = None;
-            if tool.snap_enabled || tool.snap_to_grid {
+            if tool.any_snap_enabled() {
                 let items_ro = items.as_readonly();
-                let snap = compute_scene_snap(
+                let raw_snap = compute_scene_snap(
                     cursor,
                     ray,
                     camera,
                     cam_gtf,
                     cam_fwd,
-                    tool.snap_enabled,
-                    grid_snap,
+                    tool.snap_masks,
+                    grid_params,
                     tool.sketch_draft.as_ref(),
                     Some(&sketch_cache),
                     &[],
@@ -3416,6 +4102,14 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                     &items_ro,
                     &display,
                     kd.anchor,
+                );
+                let snap = stabilize_snap_with_hysteresis(
+                    raw_snap,
+                    tool.snap_hover,
+                    tool.snap_masks,
+                    cursor,
+                    camera,
+                    cam_gtf,
                 );
                 if snap.kind != SnapKind::Plane {
                     tool.snap_hover = Some(snap);
@@ -3448,36 +4142,17 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                             target_world,
                             -kd.view_normal,
                         );
+                        sk.data.solve_constraints(&[point_idx]);
                         sk.data.sync_pinned_points(-kd.view_normal);
                     }
                     DraggedKnotTarget::NurbsKnot { seg_id, current_u } => {
-                        let pts_w = sk.data.vec3_points();
-                        let poly = sk.data.evaluate_target_raw_polyline(
-                            EdgeTargetRef::Segment(seg_id),
-                            -kd.view_normal,
-                            0.006,
-                        );
-                        if poly.len() >= 2
-                            && let Some(seg) =
-                                sk.data.segments.iter_mut().find(|s| s.id == seg_id)
+                        if let Some(new_pt) =
+                            sk.data
+                                .pull_nurbs_knot_like_fit_point(seg_id, current_u, target_world)
                         {
-                            let (arc_t, _) = closest_arc_t_on_polyline(&poly, target_world);
-                            seg.ensure_custom_nurbs_knots();
-                            let k = seg.active_nurbs_knots();
-                            let p = seg.effective_nurbs_degree();
-                            if k.len() > 2 * p + 1 {
-                                let u_min = k[p];
-                                let u_max = k[k.len() - p - 1];
-                                let next_u = u_min + (u_max - u_min) * arc_t;
-                                if let Some(clamped) = seg.move_nurbs_knot_at_u(current_u, next_u) {
-                                    kd.target = DraggedKnotTarget::NurbsKnot {
-                                        seg_id,
-                                        current_u: clamped,
-                                    };
-                                }
-                            }
+                            kd.anchor = new_pt;
                         }
-                        let _ = pts_w;
+                        sk.data.solve_constraints(&[]);
                         sk.data.sync_pinned_points(-kd.view_normal);
                     }
                 }
@@ -3488,12 +4163,53 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         return;
     }
 
+    // 1d. Handle active Distance Dimension Bar Drag (slide parallel bar up/down cleanly)
+    if tool.dim_drag.is_some() {
+        if !mouse_buttons.pressed(MouseButton::Left) {
+            if let Some(dd) = tool.dim_drag.take() {
+                let pre_data = match &dd.pre_snapshot {
+                    UndoRecord::Draft { sketch_draft, .. } => {
+                        sketch_draft.as_ref().map(|s| &s.data)
+                    }
+                    UndoRecord::Full(snap) => snap.sketch_draft.as_ref().map(|s| &s.data),
+                };
+                if let Some(pre) = pre_data
+                    && tool.sketch_draft.as_ref().is_some_and(|s| &s.data != pre)
+                {
+                    history.push_record(dd.pre_snapshot);
+                }
+                redraw.write(RequestRedraw);
+            }
+            return;
+        }
+        if let Some(dd) = tool.dim_drag.take() {
+            if let Some(hit) = ray_plane_intersection(
+                ray.origin,
+                *ray.direction,
+                dd.base_mid,
+                dd.plane_normal,
+            ) && let Some(ref mut sk) = tool.sketch_draft
+                && let Some(cn) = sk
+                    .data
+                    .constraints
+                    .iter_mut()
+                    .find(|c| c.id == dd.constraint_id)
+            {
+                let signed = (hit - dd.base_mid).dot(dd.offset_dir);
+                cn.dim_offset = Some(signed.clamp(-1000.0, 1000.0));
+                redraw.write(RequestRedraw);
+            }
+            tool.dim_drag = Some(dd);
+        }
+        return;
+    }
+
     // 2. Handle active 3D Gizmo Drag
     if tool.gizmo_drag.is_some() {
         if !mouse_buttons.pressed(MouseButton::Left) {
             tool.snap_hover = None;
             if let Some(drag) = tool.gizmo_drag.take() {
-                history.push_undo(drag.pre_snapshot);
+                history.push_record(drag.pre_snapshot);
                 cache_reset.0 = true;
                 redraw.write(RequestRedraw);
             }
@@ -3510,15 +4226,15 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
             let delta = match drag.axis.to_axis_dir() {
                 Some(dir) => {
                     let u = dir.unit();
-                    if tool.mode == BottomToolMode::Sketch && (tool.snap_enabled || tool.snap_to_grid) {
-                        let snap = compute_scene_snap(
+                    if tool.mode == BottomToolMode::Sketch && tool.any_snap_enabled() {
+                        let raw_snap = compute_scene_snap(
                             cursor,
                             ray,
                             camera,
                             cam_gtf,
                             cam_fwd,
-                            tool.snap_enabled,
-                            grid_snap,
+                            tool.snap_masks,
+                            grid_params,
                             tool.sketch_draft.as_ref(),
                             Some(&sketch_cache),
                             &ignore_idx,
@@ -3527,9 +4243,18 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                             &display,
                             drag.gizmo_origin,
                         );
+                        let snap = stabilize_snap_with_hysteresis(
+                            raw_snap,
+                            tool.snap_hover,
+                            tool.snap_masks,
+                            cursor,
+                            camera,
+                            cam_gtf,
+                        );
                         if matches!(
                             snap.kind,
                             SnapKind::Vertex
+                                | SnapKind::Midpoint
                                 | SnapKind::Intersect
                                 | SnapKind::Grid
                                 | SnapKind::Edge
@@ -3552,15 +4277,15 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                 }
                 None => {
                     // Center handle free drag: snap when Sketch & enabled, else move in support/view plane
-                    if tool.mode == BottomToolMode::Sketch && (tool.snap_enabled || tool.snap_to_grid) {
-                        let snap = compute_scene_snap(
+                    if tool.mode == BottomToolMode::Sketch && tool.any_snap_enabled() {
+                        let raw_snap = compute_scene_snap(
                             cursor,
                             ray,
                             camera,
                             cam_gtf,
                             cam_fwd,
-                            tool.snap_enabled,
-                            grid_snap,
+                            tool.snap_masks,
+                            grid_params,
                             tool.sketch_draft.as_ref(),
                             Some(&sketch_cache),
                             &ignore_idx,
@@ -3568,6 +4293,14 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                             &items.as_readonly(),
                             &display,
                             drag.gizmo_origin,
+                        );
+                        let snap = stabilize_snap_with_hysteresis(
+                            raw_snap,
+                            tool.snap_hover,
+                            tool.snap_masks,
+                            cursor,
+                            camera,
+                            cam_gtf,
                         );
                         tool.snap_hover = Some(snap);
                         snap.world_pos - drag.gizmo_origin
@@ -3634,6 +4367,11 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                         }
                     }
                     if !sk.selected_points.is_empty() {
+                        sk.selected_anchors = sk
+                            .selected_points
+                            .iter()
+                            .map(|&i| ConstraintAnchor::Point(i))
+                            .collect();
                         sk.selection_focus = SketchSelectionFocus::Points;
                     }
                 } else {
@@ -3703,14 +4441,14 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
             .and_then(|s| s.last_active_point.and_then(|i| s.data.points.get(i)))
             .map(|p| Vec3::from_array(*p))
             .unwrap_or(cam_state.pivot);
-        Some(compute_scene_snap(
+        let snap = compute_scene_snap(
             cursor,
             ray,
             camera,
             cam_gtf,
             cam_fwd,
-            tool.snap_enabled,
-            grid_snap,
+            tool.snap_masks,
+            grid_params,
             tool.sketch_draft.as_ref(),
             Some(&sketch_cache),
             &[],
@@ -3718,6 +4456,14 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
             &items.as_readonly(),
             &display,
             fallback_origin,
+        );
+        Some(stabilize_snap_with_hysteresis(
+            snap,
+            tool.snap_hover,
+            tool.snap_masks,
+            cursor,
+            camera,
+            cam_gtf,
         ))
     } else {
         None
@@ -3733,7 +4479,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
             cam_state.distance,
             win_h,
         );
-        pick_gizmo_axis(cursor, origin, (px_w * 72.0).max(0.05), camera, cam_gtf)
+        pick_gizmo_axis(cursor, origin, (px_w * 72.0).max(1e-4), camera, cam_gtf)
     });
 
     let hovered_bezier_handle = (tool.mode == BottomToolMode::Sketch)
@@ -3768,6 +4514,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
     if !mouse_buttons.just_pressed(MouseButton::Left) {
         return;
     }
+    tool.inline_constraint_edit = None;
 
     let gizmo_is_on_selected_handle = tool.mode == BottomToolMode::Sketch
         && tool.sketch_draft.as_ref().is_some_and(|sk| {
@@ -3788,7 +4535,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         && let Some((target, point_idx, is_out, anchor)) = hovered_bezier_handle
     {
         let items_ro = items.as_readonly();
-        let pre_snapshot = capture_scene_snapshot_from_query(&items_ro, &tool);
+        let pre_snapshot = capture_draft_undo_record(&tool, &items_ro);
         if let Some(ref mut sk) = tool.sketch_draft {
             sk.select_handle(target, point_idx, is_out);
             if alt {
@@ -3815,7 +4562,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         && let Some((knot_target, knot_anchor)) = hovered_knot
     {
         let items_ro = items.as_readonly();
-        let pre_snapshot = capture_scene_snapshot_from_query(&items_ro, &tool);
+        let pre_snapshot = capture_draft_undo_record(&tool, &items_ro);
         tool.knot_drag = Some(KnotDragState {
             target: knot_target,
             anchor: knot_anchor,
@@ -3841,7 +4588,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
             pick_plane_or_surface_support(ray, &items.as_readonly())
         {
             let items_ro = items.as_readonly();
-            history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
+            history.push_record(capture_draft_undo_record(&tool, &items_ro));
             if let Some(ref mut sk) = tool.sketch_draft {
                 sk.data.support = support_picked;
                 sk.data.project_all_points();
@@ -3900,7 +4647,14 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
             compute_active_transform_baseline(&tool, &items.as_readonly())
     {
         let items_ro = items.as_readonly();
-        let pre_snapshot = capture_scene_snapshot_from_query(&items_ro, &tool);
+        let pre_snapshot = if matches!(
+            baseline,
+            ModalBaseline::SketchPoints { .. } | ModalBaseline::BezierHandle { .. }
+        ) {
+            capture_draft_undo_record(&tool, &items_ro)
+        } else {
+            UndoRecord::Full(capture_scene_snapshot_from_query(&items_ro, &tool))
+        };
         let start_axis_param = axis
             .to_axis_dir()
             .map(|d| closest_params_lines(ray.origin, *ray.direction, origin, d.unit()).1)
@@ -3930,9 +4684,9 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         match subtool {
             SketchSubtool::Draw => {
                 let items_ro = items.as_readonly();
-                let undo_snap = capture_scene_snapshot_from_query(&items_ro, &tool);
+                let undo_rec = capture_draft_undo_record(&tool, &items_ro);
                 let hit_pos = next_snap.map(|s| s.world_pos).unwrap_or(cam_state.pivot);
-                history.push_undo(undo_snap);
+                history.push_record(undo_rec);
                 if let Some(ref mut sk) = tool.sketch_draft {
                     let idx = sk.data.add_point(hit_pos);
                     // Draw places vertices into a Point Group in Polyline mode by default!
@@ -3946,14 +4700,198 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                         sk.active_draw_group = new_gid;
                     }
                     sk.selected_points = vec![idx];
+                    sk.selected_anchors = vec![ConstraintAnchor::Point(idx)];
                     sk.selected_group_ids.clear();
                     sk.selected_chain_ids.clear();
                     sk.selected_split_pieces.clear();
+                    sk.selected_external_blends.clear();
                     sk.selected_handle = None;
                     sk.last_active_point = Some(idx);
                     sk.selection_focus = SketchSelectionFocus::Points;
                 }
                 redraw.write(RequestRedraw);
+            }
+            SketchSubtool::Ruler => {
+                let hit_anchor = tool.sketch_draft.as_ref().and_then(|sk| {
+                    let mut best: Option<(f32, ConstraintAnchor)> = None;
+                    for (idx, arr) in sk.data.points.iter().enumerate() {
+                        if let Some(sp) =
+                            project_world_to_screen(camera, cam_gtf, Vec3::from_array(*arr))
+                        {
+                            let d = sp.distance(cursor);
+                            if d <= 13.0 && best.is_none_or(|(bd, _)| d < bd) {
+                                best = Some((d, ConstraintAnchor::Point(idx)));
+                            }
+                        }
+                    }
+                    if let Some((plane_o, ..)) = sk.data.support.frame()
+                        && plane_o.distance_squared(Vec3::ZERO) > 1e-4
+                        && let Some(sp) = project_world_to_screen(camera, cam_gtf, plane_o)
+                    {
+                        let d = sp.distance(cursor);
+                        if d <= 14.0 && best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, ConstraintAnchor::PlaneOrigin));
+                        }
+                    }
+                    if let Some(sp) = project_world_to_screen(camera, cam_gtf, Vec3::ZERO) {
+                        let d = sp.distance(cursor);
+                        if d <= 14.0 && best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, ConstraintAnchor::WorldOrigin));
+                        }
+                    }
+                    best.map(|(_, a)| a)
+                });
+                let picking_driver = tool
+                    .sketch_draft
+                    .as_ref()
+                    .and_then(|sk| sk.picking_constraint_driver);
+                if let Some(anchor) = hit_anchor
+                    && picking_driver.is_none()
+                {
+                    if let Some(ref mut sk) = tool.sketch_draft {
+                        sk.toggle_ruler_anchor_selection(anchor, shift);
+                    }
+                    redraw.write(RequestRedraw);
+                } else {
+                    let hit_cn = tool.sketch_draft.as_ref().and_then(|sk| {
+                        hit_test_sketch_constraint(
+                            &sk.data,
+                            cursor,
+                            camera,
+                            cam_gtf,
+                            -cam_fwd,
+                            cam_state.orthographic,
+                            cam_state.distance,
+                            win_h,
+                        )
+                    });
+                    if let Some(cid) = hit_cn {
+                        if let Some((dst_id, dst_ch)) = picking_driver {
+                            let items_ro = items.as_readonly();
+                            let undo_rec = capture_draft_undo_record(&tool, &items_ro);
+                            if let Some(ref mut sk) = tool.sketch_draft {
+                                match sk.data.link_constraint_channel(dst_id, dst_ch, cid) {
+                                    Ok(src_ch) => {
+                                        history.push_record(undo_rec);
+                                        sk.data.sync_pinned_points(-cam_fwd);
+                                        sk.picking_constraint_driver = None;
+                                        sk.select_constraint(dst_id);
+                                        tool.push_toast(
+                                            format!(
+                                                "Linked {} to constraint ({})",
+                                                dst_ch.short_label(),
+                                                src_ch.short_label()
+                                            ),
+                                            ShredderAccent::Green,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        sk.picking_constraint_driver = None;
+                                        tool.push_toast(err, ShredderAccent::Blue);
+                                    }
+                                }
+                            }
+                        } else {
+                            let ctrl = keys.pressed(KeyCode::ControlLeft)
+                                || keys.pressed(KeyCode::ControlRight)
+                                || keys.pressed(KeyCode::SuperLeft)
+                                || keys.pressed(KeyCode::SuperRight);
+                            let now_s = time.elapsed_secs_f64();
+                            let is_dbl = !shift
+                                && !ctrl
+                                && tool.last_constraint_click.is_some_and(|(pt, pcid, ppos)| {
+                                    pcid == cid && (now_s - pt) <= 0.45 && ppos.distance(cursor) <= 12.0
+                                });
+                            let cam_up = cam_gtf.rotation() * Vec3::Y;
+                            let px_w = world_per_pixel_at(
+                                cam_state.pivot,
+                                cam_pos,
+                                cam_fwd,
+                                cam_state.orthographic,
+                                cam_state.distance,
+                                win_h,
+                            );
+                            if is_dbl {
+                                tool.last_constraint_click = None;
+                                tool.dim_drag = None;
+                                let inline = tool.sketch_draft.as_mut().and_then(|sk| {
+                                    sk.select_constraint(cid);
+                                    let cn = sk.data.constraints.iter().find(|c| c.id == cid)?;
+                                    open_inline_constraint_edit(
+                                        cn,
+                                        &sk.data,
+                                        camera,
+                                        cam_gtf,
+                                        -cam_fwd,
+                                        cam_state.orthographic,
+                                        cam_state.distance,
+                                        win_h,
+                                    )
+                                });
+                                tool.inline_constraint_edit = inline;
+                            } else {
+                                tool.last_constraint_click = Some((now_s, cid, cursor));
+                                let items_ro = items.as_readonly();
+                                let pre_snap = if !shift && !ctrl {
+                                    Some(capture_draft_undo_record(&tool, &items_ro))
+                                } else {
+                                    None
+                                };
+                                let mut start_dim_drag: Option<ConstraintDimDragState> = None;
+                                if let Some(ref mut sk) = tool.sketch_draft {
+                                    let ordered_ids: Vec<u64> =
+                                        sk.data.constraints.iter().map(|c| c.id).collect();
+                                    if shift || ctrl {
+                                        sk.select_constraint_in_list(&ordered_ids, cid, shift, ctrl);
+                                    } else {
+                                        sk.select_constraint(cid);
+                                        if let Some(cn) =
+                                            sk.data.constraints.iter().find(|c| c.id == cid)
+                                            && cn.kind == SketchConstraintKind::Distance
+                                        {
+                                            let pts = sk.data.vec3_points();
+                                            if let (Some(pa), Some(pb), Some(pre)) = (
+                                                sk.data.resolve_anchor_pos(cn.pt_a, &pts),
+                                                sk.data.resolve_anchor_pos(cn.pt_b, &pts),
+                                                pre_snap,
+                                            ) && let Some(g) = compute_distance_dim_geometry(
+                                                cn, &sk.data, pa, pb, -cam_fwd, cam_up, px_w,
+                                            ) {
+                                                let plane_n = sk
+                                                    .data
+                                                    .support
+                                                    .frame()
+                                                    .map(|(_, _, _, n)| n)
+                                                    .unwrap_or(-cam_fwd);
+                                                start_dim_drag = Some(ConstraintDimDragState {
+                                                    constraint_id: cid,
+                                                    base_mid: (g.base_a + g.base_b) * 0.5,
+                                                    offset_dir: g.perp,
+                                                    plane_normal: plane_n,
+                                                    pre_snapshot: pre,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                tool.dim_drag = start_dim_drag;
+                            }
+                        }
+                        redraw.write(RequestRedraw);
+                    } else if picking_driver.is_some() {
+                        if let Some(ref mut sk) = tool.sketch_draft {
+                            sk.picking_constraint_driver = None;
+                        }
+                        tool.push_toast("Canceled dimension dropper", ShredderAccent::Blue);
+                        redraw.write(RequestRedraw);
+                    } else {
+                        tool.box_select = Some(BoxSelectState {
+                            start: cursor,
+                            current: cursor,
+                            additive: shift,
+                        });
+                    }
+                }
             }
             SketchSubtool::Select => {
                 // 1) Check Sketch vertices within 13px
@@ -3973,6 +4911,9 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                 });
                 if let Some(idx) = hit_pt {
                     if let Some(ref mut sk) = tool.sketch_draft {
+                        if !shift {
+                            sk.selected_external_blends.clear();
+                        }
                         sk.toggle_point_selection(idx, shift);
                     }
                     redraw.write(RequestRedraw);
@@ -4011,6 +4952,9 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                     });
                     if let Some(target) = hit_target {
                         if let Some(ref mut sk) = tool.sketch_draft {
+                            if !shift {
+                                sk.selected_external_blends.clear();
+                            }
                             match target {
                                 HandleTarget::Segment(gid) => sk.select_group(gid, shift),
                                 HandleTarget::Chain(cid) => sk.select_chain(cid, shift),
@@ -4023,12 +4967,106 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                             }
                         }
                         redraw.write(RequestRedraw);
+                    } else if let Some(ext_pick) = pick_external_sketch_blend_target(
+                        cursor,
+                        camera,
+                        cam_gtf,
+                        -cam_fwd,
+                        world_per_pixel_at(
+                            cam_state.pivot,
+                            cam_pos,
+                            cam_fwd,
+                            cam_state.orthographic,
+                            cam_state.distance,
+                            win_h,
+                        ),
+                        tool.editing_entity(),
+                        &items.as_readonly(),
+                    ) {
+                        let pick_name = ext_pick.ext_ref.sketch_name.clone();
+                        if let Some(ref mut sk) = tool.sketch_draft {
+                            if !shift {
+                                sk.selected_external_blends.clear();
+                            }
+                            if let Some(pos) = sk.selected_external_blends.iter().position(|p| {
+                                p.sketch_entity == ext_pick.sketch_entity
+                                    && p.ext_ref.target == ext_pick.ext_ref.target
+                                    && (p.t_param - ext_pick.t_param).abs() < 0.05
+                            }) {
+                                sk.selected_external_blends.remove(pos);
+                            } else {
+                                if sk.selected_external_blends.len() >= 2 {
+                                    sk.selected_external_blends.remove(0);
+                                }
+                                sk.selected_external_blends.push(ext_pick);
+                            }
+                            if !sk.selected_external_blends.is_empty()
+                                && sk.selection_focus == SketchSelectionFocus::None
+                            {
+                                sk.selection_focus = SketchSelectionFocus::Points;
+                            }
+                        }
+                        tool.push_toast(
+                            format!("Picked blend ref on {pick_name} (Shift-click 2nd ref)"),
+                            ShredderAccent::Blue,
+                        );
+                        redraw.write(RequestRedraw);
                     } else {
-                        tool.box_select = Some(BoxSelectState {
-                            start: cursor,
-                            current: cursor,
-                            additive: shift,
-                        });
+                        let dbl_cn = if !shift {
+                            tool.sketch_draft.as_ref().and_then(|sk| {
+                                hit_test_sketch_constraint(
+                                    &sk.data,
+                                    cursor,
+                                    camera,
+                                    cam_gtf,
+                                    -cam_fwd,
+                                    cam_state.orthographic,
+                                    cam_state.distance,
+                                    win_h,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        let now_s = time.elapsed_secs_f64();
+                        let opened_inline = if let Some(cid) = dbl_cn {
+                            let is_dbl = tool.last_constraint_click.is_some_and(|(pt, pcid, ppos)| {
+                                pcid == cid && (now_s - pt) <= 0.45 && ppos.distance(cursor) <= 12.0
+                            });
+                            if is_dbl {
+                                tool.last_constraint_click = None;
+                                if let Some(ref mut sk) = tool.sketch_draft
+                                    && let Some(cn) =
+                                        sk.data.constraints.iter().find(|c| c.id == cid).cloned()
+                                {
+                                    sk.select_constraint(cid);
+                                    tool.inline_constraint_edit = open_inline_constraint_edit(
+                                        &cn,
+                                        &sk.data,
+                                        camera,
+                                        cam_gtf,
+                                        -cam_fwd,
+                                        cam_state.orthographic,
+                                        cam_state.distance,
+                                        win_h,
+                                    );
+                                    redraw.write(RequestRedraw);
+                                }
+                                tool.inline_constraint_edit.is_some()
+                            } else {
+                                tool.last_constraint_click = Some((now_s, cid, cursor));
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !opened_inline {
+                            tool.box_select = Some(BoxSelectState {
+                                start: cursor,
+                                current: cursor,
+                                additive: shift,
+                            });
+                        }
                     }
                 }
             }
@@ -4087,8 +5125,8 @@ fn compute_scene_snap(
     camera: &Camera,
     cam_gtf: &GlobalTransform,
     cam_fwd: Vec3,
-    snap_enabled: bool,
-    grid_snap: Option<(u8, f32)>,
+    masks: SnapMasks,
+    grid_params: (u8, f32),
     sketch_draft: Option<&SketchDraftSession>,
     sketch_cache: Option<&SketchEvalCache>,
     ignore_sketch_pts: &[usize],
@@ -4101,30 +5139,89 @@ fn compute_scene_snap(
         .and_then(|s| sketch_cache.filter(|c| c.cached_data.as_ref() == Some(&s.data)));
     let (owned_pts, owned_segs);
     let (sketch_pts, sketch_segs): (&[Vec3], &[[Vec3; 2]]) = if let Some(c) = valid_cache {
-        (&c.sketch_snap_points, &c.sketch_seg_edges)
+        if ignore_sketch_pts.is_empty() {
+            (&c.sketch_snap_points, &c.sketch_seg_edges)
+        } else {
+            let n_base_pts = sketch_draft.map_or(0, |s| s.data.points.len());
+            let mut pts_tmp = Vec::with_capacity(c.sketch_snap_points.len());
+            for (idx, &p) in c.sketch_snap_points.iter().enumerate() {
+                if idx < n_base_pts {
+                    pts_tmp.push(p);
+                } else if !c.sketch_snap_point_deps.get(idx).is_some_and(|deps| {
+                    deps.iter().any(|pi| ignore_sketch_pts.contains(pi))
+                }) {
+                    pts_tmp.push(p);
+                }
+            }
+            let mut segs_tmp = Vec::with_capacity(c.sketch_seg_edges.len());
+            for (ei, &edge) in c.sketch_seg_edges.iter().enumerate() {
+                let incident = c.sketch_seg_deps.get(ei).is_some_and(|&(dep_idx, pair)| {
+                    if let Some([pa, pb]) = pair {
+                        ignore_sketch_pts.contains(&pa) || ignore_sketch_pts.contains(&pb)
+                    } else {
+                        c.entry_dep_points
+                            .get(dep_idx)
+                            .is_some_and(|deps| deps.iter().any(|pi| ignore_sketch_pts.contains(pi)))
+                    }
+                });
+                if !incident {
+                    segs_tmp.push(edge);
+                }
+            }
+            owned_pts = pts_tmp;
+            owned_segs = segs_tmp;
+            (&owned_pts, &owned_segs)
+        }
     } else {
         let mut pts_tmp: Vec<Vec3> = sketch_draft
             .map(|s| s.data.vec3_points())
             .unwrap_or_default();
         if let Some(sk) = sketch_draft {
-            // Expose NURBS interior knots & Split edge markers as snappable vertices
+            // Expose NURBS interior knots & Split edge markers as snappable vertices (excluding dragged curves)
             for seg in &sk.data.segments {
-                if seg.effective_kind() == CurvePrimitiveKind::BSplineNurbs {
+                if seg.effective_kind() == CurvePrimitiveKind::BSplineNurbs
+                    && (ignore_sketch_pts.is_empty()
+                        || !seg
+                            .point_indices
+                            .iter()
+                            .any(|pi| ignore_sketch_pts.contains(pi)))
+                {
                     for (_, _, kp) in evaluate_nurbs_knot_points(&pts_tmp, seg) {
                         pts_tmp.push(kp);
                     }
                 }
             }
-            for (_, _, _, _, marker_wp) in sk.data.evaluate_split_mark_positions(-cam_fwd, 0.012) {
-                pts_tmp.push(marker_wp);
+            for (_, pt_idx, _, _, marker_wp) in sk.data.evaluate_split_mark_positions(-cam_fwd, 0.012) {
+                if !ignore_sketch_pts.contains(&pt_idx) {
+                    pts_tmp.push(marker_wp);
+                }
             }
         }
         owned_pts = pts_tmp;
         owned_segs = sketch_draft
             .map(|s| {
                 let mut edges = Vec::new();
-                for poly in s.data.evaluated_segments(-cam_fwd) {
-                    for w in poly.windows(2) {
+                for entry in s.data.evaluated_segments_with_options(-cam_fwd, 0.012, false) {
+                    let is_linear_1_to_1 = matches!(
+                        entry.kind,
+                        CurvePrimitiveKind::Line | CurvePrimitiveKind::Polyline
+                    ) && entry.polyline.len() == entry.point_indices.len();
+                    if !is_linear_1_to_1
+                        && !ignore_sketch_pts.is_empty()
+                        && entry
+                            .point_indices
+                            .iter()
+                            .any(|pi| ignore_sketch_pts.contains(pi))
+                    {
+                        continue;
+                    }
+                    for (wi, w) in entry.polyline.windows(2).enumerate() {
+                        if is_linear_1_to_1
+                            && (ignore_sketch_pts.contains(&entry.point_indices[wi])
+                                || ignore_sketch_pts.contains(&entry.point_indices[wi + 1]))
+                        {
+                            continue;
+                        }
                         edges.push([w[0], w[1]]);
                     }
                 }
@@ -4185,14 +5282,14 @@ fn compute_scene_snap(
         .map(|s| s.data.support.clone())
         .unwrap_or(SketchPlaneSupport::None3D);
 
-    resolve_priority_snap_with_grid(
+    resolve_priority_snap_with_masks(
         cursor,
         ray,
         camera,
         cam_gtf,
         cam_fwd,
-        snap_enabled,
-        grid_snap,
+        masks,
+        grid_params,
         sketch_pts,
         ignore_sketch_pts,
         sketch_segs,
@@ -4226,6 +5323,8 @@ fn pick_plane_or_surface_support(
                     u_axis: u.to_array(),
                     v_axis: v.to_array(),
                     normal: n.to_array(),
+                    plane_uid: (plane_data.uid != 0).then_some(plane_data.uid),
+                    dependent: true,
                 },
                 obj.name.clone(),
             ));
@@ -4255,6 +5354,8 @@ fn pick_plane_or_surface_support(
                             u_axis: u.to_array(),
                             v_axis: v.to_array(),
                             normal: normal.to_array(),
+                            plane_uid: None,
+                            dependent: false,
                         },
                         format!("{} Face", obj.name),
                     ));
@@ -4611,6 +5712,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
             cam_state.distance,
             win_h,
         );
+        draw_datum_plane_axes(&mut gizmos, o, u, v, cam_right, cam_up, px_w, primary_c);
         draw_gizmo_arrow(
             &mut gizmos,
             o,
@@ -4619,6 +5721,27 @@ pub fn draw_active_tool_overlays_and_gizmos(
             primary_hover_c,
             false,
         );
+    }
+
+    // 1b. Committed Datum Planes: local X, Y axes & centre point when visible in Sketch workspace
+    if tool.in_edit_workspace() {
+        for (e, obj, _, _, _, _, pl_opt, _) in &items {
+            if !obj.visible || tool.is_editing_entity(e) {
+                continue;
+            }
+            if let Some(pl_data) = pl_opt {
+                let (o, u, v, _n) = pl_data.world_axes();
+                let px_w = world_per_pixel_at(
+                    o,
+                    cam_pos,
+                    cam_fwd,
+                    cam_state.orthographic,
+                    cam_state.distance,
+                    win_h,
+                );
+                draw_datum_plane_axes(&mut gizmos, o, u, v, cam_right, cam_up, px_w, active_edge_col);
+            }
+        }
     }
 
     // 2. Active Sketch draft geometry (segments, chains, support frame, vertices, & clicked spline handles)
@@ -4639,8 +5762,23 @@ pub fn draw_active_tool_overlays_and_gizmos(
         }
 
         let constr_col = active_edge_col.with_alpha(0.42);
-        let sel_curve_col = color32_to_srgba(lerp_color(pal.accent_primary, pal.text_primary, 0.35), 1.0);
+        let sel_curve_col = Color::srgb(1.0, 0.72, 0.14);
         let sel_vert_col = Color::srgb(1.0, 0.56, 0.16);
+        let draw_highlighted_segment =
+            |giz: &mut Gizmos<'_, '_, SketchDraftGizmoGroup>,
+             a: Vec3,
+             b: Vec3,
+             col: Color,
+             px_w: f32| {
+                let dir = (b - a).normalize_or_zero();
+                let side = cam_fwd.cross(dir).normalize_or_zero();
+                let off = side * (px_w * 1.15).max(1e-5);
+                giz.line(a, b, col);
+                if off.length_squared() > 0.0 {
+                    giz.line(a + off, b + off, col.with_alpha(0.75));
+                    giz.line(a - off, b - off, col.with_alpha(0.75));
+                }
+            };
         let base_vert_col = edit_obj
             .and_then(|o| o.vertex_color_override)
             .map(|[r, g, b]| Color::srgb_u8(r, g, b))
@@ -4687,8 +5825,8 @@ pub fn draw_active_tool_overlays_and_gizmos(
                 };
                 if entry.is_construction {
                     let draw_col = if is_target_sel { sel_curve_col } else { constr_col };
-                    let dot_step = (sketch_px_w * 18.0).max(0.055);
-                    let dot_len = (sketch_px_w * 2.5).max(0.008);
+                    let dot_step = (sketch_px_w * 18.0).max(1e-4);
+                    let dot_len = (sketch_px_w * 2.5).max(1e-5);
                     let mut arc_pos = 0.0_f32;
                     for w in entry.polyline.windows(2) {
                         let ab = w[1] - w[0];
@@ -4696,28 +5834,48 @@ pub fn draw_active_tool_overlays_and_gizmos(
                         if seg_len <= 1e-6 {
                             continue;
                         }
+                        let step = dot_step.max(seg_len * 0.005);
+                        let len = dot_len.min(step * 0.45);
                         let dir = ab / seg_len;
                         let seg_end_arc = arc_pos + seg_len;
-                        let first_k = (arc_pos / dot_step).floor().max(0.0) as usize;
-                        let mut s = first_k as f32 * dot_step;
+                        let first_k = (arc_pos / step).floor().max(0.0) as usize;
+                        let mut s = first_k as f32 * step;
                         while s < seg_end_arc {
                             let local_start = (s - arc_pos).max(0.0);
-                            let local_end = (s + dot_len - arc_pos).min(seg_len);
+                            let local_end = (s + len - arc_pos).min(seg_len);
                             if local_end > local_start + 1e-6 {
-                                draft_gizmos.line(
-                                    w[0] + dir * local_start,
-                                    w[0] + dir * local_end,
-                                    draw_col,
-                                );
+                                let p0 = w[0] + dir * local_start;
+                                let p1 = w[0] + dir * local_end;
+                                if is_target_sel {
+                                    draw_highlighted_segment(
+                                        &mut draft_gizmos,
+                                        p0,
+                                        p1,
+                                        draw_col,
+                                        sketch_px_w,
+                                    );
+                                } else {
+                                    draft_gizmos.line(p0, p1, draw_col);
+                                }
                             }
-                            s += dot_step;
+                            s += step;
                         }
                         arc_pos = seg_end_arc;
                     }
                 } else {
                     let c = if is_target_sel { sel_curve_col } else { active_edge_col };
                     for w in entry.polyline.windows(2) {
-                        draft_gizmos.line(w[0], w[1], c);
+                        if is_target_sel {
+                            draw_highlighted_segment(
+                                &mut draft_gizmos,
+                                w[0],
+                                w[1],
+                                c,
+                                sketch_px_w,
+                            );
+                        } else {
+                            draft_gizmos.line(w[0], w[1], c);
+                        }
                     }
                 }
             }
@@ -4776,7 +5934,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
                 } else {
                     4.2
                 };
-                let r = (px_w * size_px).max(0.008);
+                let r = (px_w * size_px).max(1e-5);
                 let draw_c = if is_dragged_knot {
                     sel_vert_col
                 } else {
@@ -4797,8 +5955,8 @@ pub fn draw_active_tool_overlays_and_gizmos(
                 let total_len = ab.length();
                 if total_len > 1e-5 {
                     let dir = ab / total_len;
-                    let dash_len = (sketch_px_w * 9.0).max(0.025);
-                    let dash_step = (sketch_px_w * 15.0).max(0.045);
+                    let dash_step = (sketch_px_w * 15.0).max(total_len * 0.025).max(1e-4);
+                    let dash_len = (sketch_px_w * 9.0).min(dash_step * 0.65).max(1e-5);
                     let mut s = 0.0_f32;
                     let guide_col = active_edge_col.with_alpha(0.65);
                     while s < total_len {
@@ -4822,7 +5980,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
                 cam_state.distance,
                 win_h,
             );
-            let r = (px_w * if is_dragged { 6.2 } else { 4.8 }).max(0.008);
+            let r = (px_w * if is_dragged { 6.2 } else { 4.8 }).max(1e-5);
             gizmos.line(marker_wp - cam_right * r, marker_wp + cam_up * r, m_col);
             gizmos.line(marker_wp + cam_up * r, marker_wp + cam_right * r, m_col);
             gizmos.line(marker_wp + cam_right * r, marker_wp - cam_up * r, m_col);
@@ -4853,7 +6011,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
                             cam_state.distance,
                             win_h,
                         );
-                        let r = (px_w * 4.4).max(0.009);
+                        let r = (px_w * 4.4).max(1e-5);
                         draw_screen_circle_3d(&mut gizmos, wp, cam_right, cam_up, r, other_pt_col);
                     }
                 }
@@ -4882,7 +6040,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
                     soft_handle_col
                 };
                 gizmos.line(anchor, knob, col.with_alpha(0.65));
-                let knob_r = (sketch_px_w * if is_sel_handle { 5.8 } else { 4.5 }).max(0.008);
+                let knob_r = (sketch_px_w * if is_sel_handle { 5.8 } else { 4.5 }).max(1e-5);
                 draw_screen_circle_3d(&mut gizmos, knob, cam_right, cam_up, knob_r, col);
                 if is_sel_handle {
                     draw_screen_circle_3d(
@@ -4915,7 +6073,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
             } else {
                 base_vert_col
             };
-            let r = (px_w * if is_sel { base_vert_r + 2.2 } else { base_vert_r }).max(0.01);
+            let r = (px_w * if is_sel { base_vert_r + 2.2 } else { base_vert_r }).max(1e-5);
             draw_screen_circle_3d(&mut gizmos, p, cam_right, cam_up, r, col);
             if is_pinned && !is_sel {
                 draw_screen_circle_3d(
@@ -4938,6 +6096,75 @@ pub fn draw_active_tool_overlays_and_gizmos(
                 );
             }
         }
+
+        // Parametric Dimension & Angle Constraint 3D arrows / arcs + Ruler origin markers
+        if sk.subtool == SketchSubtool::Ruler {
+            let draw_origin_ring = |giz: &mut Gizmos, pos: Vec3, anchor: ConstraintAnchor, col: Color| {
+                let px_w = world_per_pixel_at(
+                    pos,
+                    cam_pos,
+                    cam_fwd,
+                    cam_state.orthographic,
+                    cam_state.distance,
+                    win_h,
+                );
+                let is_sel = sk.selected_anchors.contains(&anchor);
+                let r = (px_w * if is_sel { 8.5 } else { 6.2 }).max(1e-5);
+                let c = if is_sel { sel_vert_col } else { col };
+                draw_screen_circle_3d(giz, pos, cam_right, cam_up, r, c);
+                if is_sel {
+                    draw_screen_circle_3d(giz, pos, cam_right, cam_up, r * 1.4, Color::srgb(1.0, 0.85, 0.25));
+                }
+                giz.line(pos - cam_right * (r * 0.6), pos + cam_right * (r * 0.6), c);
+                giz.line(pos - cam_up * (r * 0.6), pos + cam_up * (r * 0.6), c);
+            };
+            draw_origin_ring(
+                &mut gizmos,
+                Vec3::ZERO,
+                ConstraintAnchor::WorldOrigin,
+                Color::srgb(1.0, 0.78, 0.14),
+            );
+            if let Some((plane_o, ..)) = sk.data.support.frame()
+                && plane_o.distance_squared(Vec3::ZERO) > 1e-4
+            {
+                draw_origin_ring(
+                    &mut gizmos,
+                    plane_o,
+                    ConstraintAnchor::PlaneOrigin,
+                    Color::srgb(0.24, 0.88, 0.98),
+                );
+            }
+        }
+        for ext in &sk.selected_external_blends {
+            let px_w = world_per_pixel_at(
+                ext.world_anchor,
+                cam_pos,
+                cam_fwd,
+                cam_state.orthographic,
+                cam_state.distance,
+                win_h,
+            );
+            let r = (px_w * 7.5).max(1e-5);
+            draw_screen_circle_3d(&mut gizmos, ext.world_anchor, cam_right, cam_up, r, Color::srgb(0.24, 0.92, 0.64));
+            draw_screen_circle_3d(&mut gizmos, ext.world_anchor, cam_right, cam_up, r * 1.38, Color::srgb(1.0, 0.85, 0.25));
+        }
+
+        draw_sketch_constraints_3d(
+            &mut gizmos,
+            &sk.data,
+            pts,
+            &sk.selected_constraint_ids,
+            sk.selected_constraint_id,
+            fallback_n,
+            cam_pos,
+            cam_fwd,
+            cam_state.orthographic,
+            cam_state.distance,
+            win_h,
+            cam_right,
+            cam_up,
+            primary_c,
+        );
     }
 
     // 3. Cursor Priority Snap reticle
@@ -4950,12 +6177,13 @@ pub fn draw_active_tool_overlays_and_gizmos(
             cam_state.distance,
             win_h,
         );
-        let r = (px_w * 9.0).max(0.012);
+        let r = (px_w * 9.0).max(1e-5);
         let col = if snap.is_origin {
             Color::srgb(1.0, 0.84, 0.16)
         } else {
             match snap.kind {
                 SnapKind::Vertex => Color::srgb(0.22, 0.92, 0.45),
+                SnapKind::Midpoint => Color::srgb(0.24, 0.90, 0.98),
                 SnapKind::Intersect => Color::srgb(0.95, 0.35, 0.95),
                 SnapKind::Grid => Color::srgb(0.20, 0.90, 0.62),
                 SnapKind::Edge => primary_c,
@@ -4986,7 +6214,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
             cam_state.distance,
             win_h,
         );
-        let axis_len = (px_w * 72.0).max(0.05);
+        let axis_len = (px_w * 72.0).max(1e-4);
         for (ax, dir) in [
             (GizmoAxis::X, AxisDir::X),
             (GizmoAxis::Y, AxisDir::Y),
@@ -5121,33 +6349,248 @@ pub fn resolve_priority_snap_with_grid(
     support: &SketchPlaneSupport,
     fallback_plane_origin: Vec3,
 ) -> SnapHit {
+    let masks = if snap_enabled {
+        SnapMasks {
+            vertex: true,
+            midpoint: true,
+            intersect: true,
+            edge: true,
+            surface: true,
+            grid: grid_snap.is_some(),
+            axes: true,
+        }
+    } else {
+        SnapMasks {
+            vertex: false,
+            midpoint: false,
+            intersect: false,
+            edge: false,
+            surface: false,
+            grid: grid_snap.is_some(),
+            axes: false,
+        }
+    };
+    resolve_priority_snap_with_masks(
+        cursor,
+        ray,
+        camera,
+        cam_gtf,
+        cam_fwd,
+        masks,
+        grid_snap.unwrap_or((0, 1.0)),
+        sketch_points,
+        ignore_sketch_pts,
+        sketch_segments,
+        scene_vertices,
+        scene_edges,
+        scene_triangles,
+        support,
+        fallback_plane_origin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_priority_snap_with_masks(
+    cursor: Pos2,
+    ray: Ray3d,
+    camera: &Camera,
+    cam_gtf: &GlobalTransform,
+    cam_fwd: Vec3,
+    masks: SnapMasks,
+    grid_params: (u8, f32),
+    sketch_points: &[Vec3],
+    ignore_sketch_pts: &[usize],
+    sketch_segments: &[[Vec3; 2]],
+    scene_vertices: &[Vec3],
+    scene_edges: &[(Vec3, Vec3)],
+    scene_triangles: &[[Vec3; 3]],
+    support: &SketchPlaneSupport,
+    fallback_plane_origin: Vec3,
+) -> SnapHit {
     let ray_origin = ray.origin;
     let ray_dir = *ray.direction;
 
-    let finalize_snap = |kind: SnapKind, wp: Vec3, sp: Pos2, is_origin: bool| -> SnapHit {
-        if *support != SketchPlaneSupport::None3D {
-            let proj = support.project_point(wp);
-            if (proj - wp).length_squared() > 1e-6 {
-                let p_sp = project_world_to_screen(camera, cam_gtf, proj).unwrap_or(sp);
-                return SnapHit {
-                    kind,
-                    world_pos: proj,
-                    screen_pos: p_sp,
-                    is_origin,
-                    source_pos: Some(wp),
-                };
+    let finalize_snap_src =
+        |kind: SnapKind, wp: Vec3, sp: Pos2, is_origin: bool, src_override: Option<Vec3>| -> SnapHit {
+            if *support != SketchPlaneSupport::None3D {
+                let proj = support.project_point(wp);
+                if (proj - wp).length_squared() > 1e-6 {
+                    let p_sp = project_world_to_screen(camera, cam_gtf, proj).unwrap_or(sp);
+                    return SnapHit {
+                        kind,
+                        world_pos: proj,
+                        screen_pos: p_sp,
+                        is_origin,
+                        source_pos: src_override.or(Some(wp)),
+                    };
+                }
             }
-        }
-        SnapHit {
-            kind,
-            world_pos: wp,
-            screen_pos: sp,
-            is_origin,
-            source_pos: None,
-        }
+            SnapHit {
+                kind,
+                world_pos: wp,
+                screen_pos: sp,
+                is_origin,
+                source_pos: src_override,
+            }
+        };
+    let finalize_snap = |kind: SnapKind, wp: Vec3, sp: Pos2, is_origin: bool| -> SnapHit {
+        finalize_snap_src(kind, wp, sp, is_origin, None)
     };
 
-    if let Some((grid_plane_mode, grid_step)) = grid_snap {
+    if masks.vertex {
+        let vertex_thresh_px = 15.0_f32;
+        let mut best_v: Option<(f32, Vec3, Pos2, bool)> = None;
+
+        // World Origin (0,0,0) & active Plane Local Origin get vertex-tier priority
+        if let Some(sp) = project_world_to_screen(camera, cam_gtf, Vec3::ZERO) {
+            let d_px = sp.distance(cursor);
+            if d_px <= vertex_thresh_px + 2.0 {
+                best_v = Some((d_px * 0.92, Vec3::ZERO, sp, true));
+            }
+        }
+        if let Some((plane_o, ..)) = support.frame()
+            && plane_o.distance_squared(Vec3::ZERO) > 1e-5
+            && let Some(sp) = project_world_to_screen(camera, cam_gtf, plane_o)
+        {
+            let d_px = sp.distance(cursor);
+            if d_px <= vertex_thresh_px + 2.0
+                && best_v.is_none_or(|(bd, _, _, _)| d_px * 0.92 < bd)
+            {
+                best_v = Some((d_px * 0.92, plane_o, sp, true));
+            }
+        }
+
+        for (idx, &vp) in sketch_points.iter().enumerate() {
+            if ignore_sketch_pts.contains(&idx) {
+                continue;
+            }
+            if let Some(sp) = project_world_to_screen(camera, cam_gtf, vp) {
+                let d_px = sp.distance(cursor);
+                if d_px <= vertex_thresh_px && best_v.is_none_or(|(bd, _, _, _)| d_px < bd) {
+                    best_v = Some((d_px, vp, sp, false));
+                }
+            }
+        }
+        for &vp in scene_vertices {
+            if let Some(sp) = project_world_to_screen(camera, cam_gtf, vp) {
+                let d_px = sp.distance(cursor);
+                if d_px <= vertex_thresh_px && best_v.is_none_or(|(bd, _, _, _)| d_px < bd) {
+                    best_v = Some((d_px, vp, sp, false));
+                }
+            }
+        }
+        if let Some((_, wp, sp, is_orig)) = best_v {
+            return finalize_snap(SnapKind::Vertex, wp, sp, is_orig);
+        }
+    }
+
+    // Plane / Curve Intersection snap when sketch is stuck to a plane
+    if masks.intersect
+        && let Some((plane_o, u_ax, v_ax, plane_n)) = support.frame()
+    {
+        let int_thresh_px = 15.0_f32;
+        let mut best_int: Option<(f32, Vec3, Pos2)> = None;
+        let mut consider_int = |wp: Vec3| {
+            if let Some(sp) = project_world_to_screen(camera, cam_gtf, wp) {
+                let d_px = sp.distance(cursor);
+                if d_px <= int_thresh_px && best_int.is_none_or(|(bd, _, _)| d_px < bd) {
+                    best_int = Some((d_px, wp, sp));
+                }
+            }
+        };
+
+        let near_pad_px = int_thresh_px + 4.0;
+        let mut coplanar_scene_edges: Vec<(Vec3, Vec3)> = Vec::new();
+        for &(a, b) in scene_edges {
+            let da = (a - plane_o).dot(plane_n);
+            let db = (b - plane_o).dot(plane_n);
+            if da.abs() <= 1e-4 && db.abs() <= 1e-4 {
+                if edge_near_cursor_box(a, b, cursor, near_pad_px, camera, cam_gtf) {
+                    coplanar_scene_edges.push((a, b));
+                }
+            } else if (da <= 1e-4 && db >= -1e-4) || (da >= -1e-4 && db <= 1e-4) {
+                let denom = da - db;
+                if denom.abs() > 1e-5 {
+                    let t = (da / denom).clamp(0.0, 1.0);
+                    consider_int(a.lerp(b, t));
+                }
+            }
+        }
+
+        // In-plane edge x edge intersections (spatially culled near cursor AABB)
+        let to_2d = |p: Vec3| -> (f32, f32) {
+            let rel = p - plane_o;
+            (rel.dot(u_ax), rel.dot(v_ax))
+        };
+        let all_plane_edges: Vec<(Vec3, Vec3)> = sketch_segments
+            .iter()
+            .map(|e| (e[0], e[1]))
+            .filter(|&(a, b)| edge_near_cursor_box(a, b, cursor, near_pad_px, camera, cam_gtf))
+            .chain(coplanar_scene_edges)
+            .collect();
+        for i in 0..all_plane_edges.len() {
+            let (a0, a1) = all_plane_edges[i];
+            let (ax0, ay0) = to_2d(a0);
+            let (ax1, ay1) = to_2d(a1);
+            let rax = ax1 - ax0;
+            let ray_v = ay1 - ay0;
+            for &(b0, b1) in all_plane_edges.iter().skip(i + 1) {
+                let (bx0, by0) = to_2d(b0);
+                let (bx1, by1) = to_2d(b1);
+                let sbx = bx1 - bx0;
+                let sby = by1 - by0;
+                let denom = rax * sby - ray_v * sbx;
+                if denom.abs() <= 1e-5 {
+                    continue;
+                }
+                let dx = bx0 - ax0;
+                let dy = by0 - ay0;
+                let t = (dx * sby - dy * sbx) / denom;
+                let u = (dx * ray_v - dy * rax) / denom;
+                if t > 0.005 && t < 0.995 && u > 0.005 && u < 0.995 {
+                    consider_int(a0.lerp(a1, t));
+                }
+            }
+        }
+
+        if let Some((_, wp, sp)) = best_int {
+            return SnapHit {
+                kind: SnapKind::Intersect,
+                world_pos: wp,
+                screen_pos: sp,
+                is_origin: false,
+                source_pos: None,
+            };
+        }
+    }
+
+    if masks.midpoint {
+        let mid_thresh_px = 13.0_f32;
+        let mut best_m: Option<(f32, Vec3, Pos2)> = None;
+        for (a, b) in sketch_segments
+            .iter()
+            .map(|e| (e[0], e[1]))
+            .chain(scene_edges.iter().copied())
+        {
+            if (a - b).length_squared() <= 1e-8 {
+                continue;
+            }
+            let mid = (a + b) * 0.5;
+            if let Some(sp) = project_world_to_screen(camera, cam_gtf, mid) {
+                let d_px = sp.distance(cursor);
+                if d_px <= mid_thresh_px && best_m.is_none_or(|(bd, _, _)| d_px < bd) {
+                    best_m = Some((d_px, mid, sp));
+                }
+            }
+        }
+        if let Some((_, wp, sp)) = best_m {
+            return finalize_snap(SnapKind::Midpoint, wp, sp, false);
+        }
+    }
+
+    let mut grid_fallback: Option<(Vec3, Pos2)> = None;
+    if masks.grid {
+        let (grid_plane_mode, grid_step) = grid_params;
         let (u_ax, v_ax, grid_n) = match grid_plane_mode {
             1 => (Vec3::X, Vec3::Z, Vec3::Y),
             2 => (Vec3::Y, Vec3::Z, Vec3::X),
@@ -5176,136 +6619,24 @@ pub fn resolve_priority_snap_with_grid(
             .map(|sp| sp.distance(cursor))
             .unwrap_or(f32::INFINITY);
 
-        let snapped_raw = if inter_d <= 15.0 {
-            inter_pt
+        if inter_d <= 15.0 {
+            let sp = project_world_to_screen(camera, cam_gtf, inter_pt).unwrap_or(cursor);
+            return finalize_snap(SnapKind::Grid, inter_pt, sp, false);
         } else if u_line_d <= 10.0 || v_line_d <= 10.0 {
-            if u_line_d <= v_line_d {
+            let snapped_raw = if u_line_d <= v_line_d {
                 u_line_pt
             } else {
                 v_line_pt
-            }
+            };
+            let sp = project_world_to_screen(camera, cam_gtf, snapped_raw).unwrap_or(cursor);
+            return finalize_snap(SnapKind::Grid, snapped_raw, sp, false);
         } else {
-            inter_pt
-        };
-        let sp = project_world_to_screen(camera, cam_gtf, snapped_raw).unwrap_or(cursor);
-        return finalize_snap(SnapKind::Grid, snapped_raw, sp, false);
+            let sp = project_world_to_screen(camera, cam_gtf, inter_pt).unwrap_or(cursor);
+            grid_fallback = Some((inter_pt, sp));
+        }
     }
 
-    if snap_enabled {
-        let vertex_thresh_px = 15.0_f32;
-        let mut best_v: Option<(f32, Vec3, Pos2, bool)> = None;
-
-        // World Origin (0,0,0) gets vertex-tier priority
-        if let Some(sp) = project_world_to_screen(camera, cam_gtf, Vec3::ZERO) {
-            let d_px = sp.distance(cursor);
-            if d_px <= vertex_thresh_px + 2.0 {
-                best_v = Some((d_px * 0.92, Vec3::ZERO, sp, true));
-            }
-        }
-
-        for (idx, &vp) in sketch_points.iter().enumerate() {
-            if ignore_sketch_pts.contains(&idx) {
-                continue;
-            }
-            if let Some(sp) = project_world_to_screen(camera, cam_gtf, vp) {
-                let d_px = sp.distance(cursor);
-                if d_px <= vertex_thresh_px && best_v.is_none_or(|(bd, _, _, _)| d_px < bd) {
-                    best_v = Some((d_px, vp, sp, false));
-                }
-            }
-        }
-        for &vp in scene_vertices {
-            if let Some(sp) = project_world_to_screen(camera, cam_gtf, vp) {
-                let d_px = sp.distance(cursor);
-                if d_px <= vertex_thresh_px && best_v.is_none_or(|(bd, _, _, _)| d_px < bd) {
-                    best_v = Some((d_px, vp, sp, false));
-                }
-            }
-        }
-        if let Some((_, wp, sp, is_orig)) = best_v {
-            return finalize_snap(SnapKind::Vertex, wp, sp, is_orig);
-        }
-
-        // Plane / Curve Intersection snap when sketch is stuck to a plane:
-        // 1) True 3D edge piercing points with the support plane (solving edge-projection offset!)
-        // 2) In-plane 2D edge crossings between sketch edges and coplanar scene edges.
-        if let Some((plane_o, u_ax, v_ax, plane_n)) = support.frame() {
-            let int_thresh_px = 15.0_f32;
-            let mut best_int: Option<(f32, Vec3, Pos2)> = None;
-            let mut consider_int = |wp: Vec3| {
-                if let Some(sp) = project_world_to_screen(camera, cam_gtf, wp) {
-                    let d_px = sp.distance(cursor);
-                    if d_px <= int_thresh_px && best_int.is_none_or(|(bd, _, _)| d_px < bd) {
-                        best_int = Some((d_px, wp, sp));
-                    }
-                }
-            };
-
-            let near_pad_px = int_thresh_px + 4.0;
-            let mut coplanar_scene_edges: Vec<(Vec3, Vec3)> = Vec::new();
-            for &(a, b) in scene_edges {
-                let da = (a - plane_o).dot(plane_n);
-                let db = (b - plane_o).dot(plane_n);
-                if da.abs() <= 1e-4 && db.abs() <= 1e-4 {
-                    if edge_near_cursor_box(a, b, cursor, near_pad_px, camera, cam_gtf) {
-                        coplanar_scene_edges.push((a, b));
-                    }
-                } else if (da <= 1e-4 && db >= -1e-4) || (da >= -1e-4 && db <= 1e-4) {
-                    let denom = da - db;
-                    if denom.abs() > 1e-5 {
-                        let t = (da / denom).clamp(0.0, 1.0);
-                        consider_int(a.lerp(b, t));
-                    }
-                }
-            }
-
-            // In-plane edge x edge intersections (spatially culled near cursor AABB)
-            let to_2d = |p: Vec3| -> (f32, f32) {
-                let rel = p - plane_o;
-                (rel.dot(u_ax), rel.dot(v_ax))
-            };
-            let all_plane_edges: Vec<(Vec3, Vec3)> = sketch_segments
-                .iter()
-                .map(|e| (e[0], e[1]))
-                .filter(|&(a, b)| edge_near_cursor_box(a, b, cursor, near_pad_px, camera, cam_gtf))
-                .chain(coplanar_scene_edges)
-                .collect();
-            for i in 0..all_plane_edges.len() {
-                let (a0, a1) = all_plane_edges[i];
-                let (ax0, ay0) = to_2d(a0);
-                let (ax1, ay1) = to_2d(a1);
-                let rax = ax1 - ax0;
-                let ray_v = ay1 - ay0;
-                for &(b0, b1) in all_plane_edges.iter().skip(i + 1) {
-                    let (bx0, by0) = to_2d(b0);
-                    let (bx1, by1) = to_2d(b1);
-                    let sbx = bx1 - bx0;
-                    let sby = by1 - by0;
-                    let denom = rax * sby - ray_v * sbx;
-                    if denom.abs() <= 1e-5 {
-                        continue;
-                    }
-                    let dx = bx0 - ax0;
-                    let dy = by0 - ay0;
-                    let t = (dx * sby - dy * sbx) / denom;
-                    let u = (dx * ray_v - dy * rax) / denom;
-                    if t > 0.005 && t < 0.995 && u > 0.005 && u < 0.995 {
-                        consider_int(a0.lerp(a1, t));
-                    }
-                }
-            }
-
-            if let Some((_, wp, sp)) = best_int {
-                return SnapHit {
-                    kind: SnapKind::Intersect,
-                    world_pos: wp,
-                    screen_pos: sp,
-                    is_origin: false,
-                    source_pos: None,
-                };
-            }
-        }
-
+    if masks.edge {
         let edge_thresh_px = 11.0_f32;
         let mut best_e: Option<(f32, Vec3, Pos2)> = None;
         for seg in sketch_segments
@@ -5324,7 +6655,9 @@ pub fn resolve_priority_snap_with_grid(
         if let Some((_, wp, sp)) = best_e {
             return finalize_snap(SnapKind::Edge, wp, sp, false);
         }
+    }
 
+    if masks.surface {
         let mut best_t = f32::INFINITY;
         for tri in scene_triangles {
             if let Some(t) = ray_triangle_intersect(ray_origin, ray_dir, tri[0], tri[1], tri[2])
@@ -5339,32 +6672,55 @@ pub fn resolve_priority_snap_with_grid(
             let sp = project_world_to_screen(camera, cam_gtf, wp).unwrap_or(cursor);
             return finalize_snap(SnapKind::Surface, wp, sp, false);
         }
+    }
 
-        // Last active snap priority before fallback Plane: World Axes (X, Y, or Z)
+    // Last active snap priority before fallback Plane: World Axes & Local Origin Tracking Axes (X, Y, or Z)
+    if masks.axes {
         let axis_thresh_px = 10.0_f32;
         let plane_n = support.frame().map(|(_, _, _, n)| n);
-        let mut best_a: Option<(f32, AxisDir, Vec3, Pos2)> = None;
-        for (dir, axis_v) in [(AxisDir::X, Vec3::X), (AxisDir::Y, Vec3::Y), (AxisDir::Z, Vec3::Z)]
-        {
+        let mut best_a: Option<(f32, AxisDir, Vec3, Pos2, Option<Vec3>)> = None;
+        let test_local = fallback_plane_origin.length_squared() > 1e-6;
+
+        for (dir, axis_v) in [(AxisDir::X, Vec3::X), (AxisDir::Y, Vec3::Y), (AxisDir::Z, Vec3::Z)] {
             if let Some(n) = plane_n
                 && axis_v.dot(n).abs() > 0.999
             {
                 continue;
             }
-            let (t_ray, t_ax) = closest_params_lines(ray_origin, ray_dir, Vec3::ZERO, axis_v);
-            if t_ray > 0.05 {
-                let wp = axis_v * t_ax.clamp(-500.0, 500.0);
-                if let Some(sp) = project_world_to_screen(camera, cam_gtf, wp) {
-                    let d = sp.distance(cursor);
-                    if d <= axis_thresh_px && best_a.is_none_or(|(bd, _, _, _)| d < bd) {
-                        best_a = Some((d, dir, wp, sp));
+            for origin_idx in 0..2 {
+                if origin_idx == 1 && !test_local {
+                    continue;
+                }
+                let axis_origin = if origin_idx == 0 {
+                    Vec3::ZERO
+                } else {
+                    fallback_plane_origin
+                };
+                let (t_ray, t_ax) = closest_params_lines(ray_origin, ray_dir, axis_origin, axis_v);
+                if t_ray > 0.05 {
+                    let wp = axis_origin + axis_v * t_ax.clamp(-500.0, 500.0);
+                    if let Some(sp) = project_world_to_screen(camera, cam_gtf, wp) {
+                        let d = sp.distance(cursor);
+                        if d <= axis_thresh_px && best_a.is_none_or(|(bd, _, _, _, _)| d < bd) {
+                            best_a = Some((
+                                d,
+                                dir,
+                                wp,
+                                sp,
+                                (origin_idx == 1).then_some(fallback_plane_origin),
+                            ));
+                        }
                     }
                 }
             }
         }
-        if let Some((_, dir, wp, sp)) = best_a {
-            return finalize_snap(SnapKind::Axis(dir), wp, sp, false);
+        if let Some((_, dir, wp, sp, src)) = best_a {
+            return finalize_snap_src(SnapKind::Axis(dir), wp, sp, false, src);
         }
+    }
+
+    if let Some((inter_pt, sp)) = grid_fallback {
+        return finalize_snap(SnapKind::Grid, inter_pt, sp, false);
     }
 
     let world_pos = support
@@ -5378,6 +6734,84 @@ pub fn resolve_priority_snap_with_grid(
         screen_pos,
         is_origin: false,
         source_pos: None,
+    }
+}
+
+fn snap_kind_enabled(kind: SnapKind, masks: SnapMasks) -> bool {
+    match kind {
+        SnapKind::Vertex => masks.vertex,
+        SnapKind::Midpoint => masks.midpoint,
+        SnapKind::Intersect => masks.intersect,
+        SnapKind::Grid => masks.grid,
+        SnapKind::Edge => masks.edge,
+        SnapKind::Surface => masks.surface,
+        SnapKind::Axis(_) => masks.axes,
+        SnapKind::Plane => true,
+    }
+}
+
+fn snap_priority_tier(kind: SnapKind) -> u8 {
+    match kind {
+        SnapKind::Vertex => 6,
+        SnapKind::Intersect => 5,
+        SnapKind::Midpoint => 4,
+        SnapKind::Grid => 3,
+        SnapKind::Edge => 2,
+        SnapKind::Axis(_) => 1,
+        SnapKind::Surface | SnapKind::Plane => 0,
+    }
+}
+
+/// Applies screen-space hysteresis to prevent snap fighting/vibration when multiple snap modes are active.
+pub fn stabilize_snap_with_hysteresis(
+    candidate: SnapHit,
+    prev: Option<SnapHit>,
+    masks: SnapMasks,
+    cursor: Pos2,
+    camera: &Camera,
+    cam_gtf: &GlobalTransform,
+) -> SnapHit {
+    let Some(p) = prev else {
+        return candidate;
+    };
+    if !snap_kind_enabled(p.kind, masks) || matches!(p.kind, SnapKind::Plane | SnapKind::Surface) {
+        return candidate;
+    }
+    if (p.world_pos - candidate.world_pos).length_squared() <= 1e-8 {
+        return candidate;
+    }
+    if matches!(
+        (p.kind, candidate.kind),
+        (SnapKind::Edge, SnapKind::Edge) | (SnapKind::Axis(_), SnapKind::Axis(_))
+    ) {
+        return candidate;
+    }
+    let Some(p_sp) = project_world_to_screen(camera, cam_gtf, p.world_pos) else {
+        return candidate;
+    };
+    let prev_d = p_sp.distance(cursor);
+    let cand_d = candidate.screen_pos.distance(cursor);
+    if prev_d > 18.0 {
+        return candidate;
+    }
+    if candidate.kind == SnapKind::Plane {
+        return SnapHit {
+            screen_pos: p_sp,
+            ..p
+        };
+    }
+    let p_tier = snap_priority_tier(p.kind);
+    let c_tier = snap_priority_tier(candidate.kind);
+    let upgrade = (c_tier > p_tier && cand_d <= 14.0)
+        || (c_tier == p_tier && cand_d + 4.0 < prev_d)
+        || (c_tier >= 4 && cand_d + 5.0 < prev_d);
+    if upgrade {
+        candidate
+    } else {
+        SnapHit {
+            screen_pos: p_sp,
+            ..p
+        }
     }
 }
 
@@ -5571,6 +7005,1064 @@ pub fn draw_screen_circle_3d(
         let p0 = center + (cam_right * a0.cos() + cam_up * a0.sin()) * radius_world;
         let p1 = center + (cam_right * a1.cos() + cam_up * a1.sin()) * radius_world;
         gizmos.line(p0, p1, color);
+    }
+}
+
+fn draw_datum_plane_axes(
+    gizmos: &mut Gizmos,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    px_w: f32,
+    centre_col: Color,
+) {
+    let ax_len = (px_w * 42.0).max(1e-4);
+    draw_gizmo_arrow(gizmos, origin, u, ax_len, AxisDir::X.color(), false);
+    draw_gizmo_arrow(gizmos, origin, v, ax_len, AxisDir::Y.color(), false);
+    draw_screen_circle_3d(
+        gizmos,
+        origin,
+        cam_right,
+        cam_up,
+        (px_w * 5.0).max(1e-5),
+        centre_col,
+    );
+}
+
+pub fn constraint_angle_arc_points(
+    pa: Vec3,
+    pb: Vec3,
+    pc: Vec3,
+    rot_n: Vec3,
+    inverted: bool,
+    world_per_px: f32,
+) -> (Vec<Vec3>, Vec3, Vec3) {
+    let ua = pa - pb;
+    let uc = pc - pb;
+    let lu = ua.length();
+    let lc = uc.length();
+    let u_p = (ua - rot_n * ua.dot(rot_n)).normalize_or_zero();
+    let v_p = (uc - rot_n * uc.dot(rot_n)).normalize_or_zero();
+    if u_p.length_squared() < 1e-6 || v_p.length_squared() < 1e-6 {
+        return (Vec::new(), pb, rot_n);
+    }
+    let ccw_rad = rot_n
+        .dot(u_p.cross(v_p))
+        .atan2(u_p.dot(v_p))
+        .rem_euclid(std::f32::consts::TAU);
+    let sweep = if inverted {
+        let rev = std::f32::consts::TAU - ccw_rad;
+        if rev.abs() < 1e-4 { -std::f32::consts::TAU } else { -rev }
+    } else {
+        ccw_rad
+    };
+    let r = (lu.min(lc) * 0.42).clamp(
+        (world_per_px * 26.0).max(1e-5),
+        (world_per_px * 72.0).max(1e-4),
+    );
+    let segs = 28usize;
+    let mut arc = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let a = sweep * (i as f32 / segs as f32);
+        arc.push(pb + (Quat::from_axis_angle(rot_n, a) * u_p) * r);
+    }
+    let mid = arc[segs / 2];
+    (arc, mid, rot_n)
+}
+
+struct DistanceDimGeometry {
+    base_a: Vec3,
+    base_b: Vec3,
+    ext_a: (Vec3, Vec3),
+    ext_b: (Vec3, Vec3),
+    bar_a: Vec3,
+    bar_b: Vec3,
+    dir: Vec3,
+    perp: Vec3,
+    label_anchor: Vec3,
+}
+
+fn compute_distance_dim_geometry(
+    cn: &SketchConstraint,
+    data: &SketchData,
+    pa: Vec3,
+    pb: Vec3,
+    fallback_n: Vec3,
+    cam_up: Vec3,
+    px_w: f32,
+) -> Option<DistanceDimGeometry> {
+    let diff = pb - pa;
+    if diff.length_squared() <= 1e-8 {
+        return None;
+    }
+    let (ax_x, ax_y, ax_z) = data.constraint_local_axes();
+    let offset_mag = cn.dim_offset.unwrap_or((px_w * 32.0).clamp(1e-5, 1.8));
+    let tip_pad = (px_w * 5.5).max(1e-5);
+
+    let (base_a, base_b, offset_dir) = if !cn.direct && cn.enable_x && !cn.enable_y && !cn.enable_z {
+        let span = diff.dot(ax_x);
+        if span.abs() <= 1e-5 {
+            return None;
+        }
+        let b_pt = pa + ax_x * span;
+        let sign = if diff.dot(ax_y) < -1e-4 { -1.0 } else { 1.0 };
+        (pa, b_pt, ax_y * sign)
+    } else if !cn.direct && cn.enable_y && !cn.enable_x && !cn.enable_z {
+        let span = diff.dot(ax_y);
+        if span.abs() <= 1e-5 {
+            return None;
+        }
+        let b_pt = pa + ax_y * span;
+        let sign = if diff.dot(ax_x) < -1e-4 { 1.0 } else { -1.0 };
+        (pa, b_pt, ax_x * sign)
+    } else if !cn.direct && cn.enable_z && !cn.enable_x && !cn.enable_y {
+        let span = diff.dot(ax_z);
+        if span.abs() <= 1e-5 {
+            return None;
+        }
+        (pa, pa + ax_z * span, ax_x)
+    } else {
+        let d_dir = diff.normalize();
+        let n_ref = data
+            .support
+            .frame()
+            .map(|(_, _, _, n)| n)
+            .unwrap_or(fallback_n);
+        let mut p = n_ref.cross(d_dir).normalize_or_zero();
+        if p.length_squared() <= 1e-4 {
+            p = cam_up.cross(d_dir).normalize_or_zero();
+        }
+        if p.length_squared() <= 1e-4 {
+            p = cam_up;
+        }
+        (pa, pb, p.normalize_or_zero())
+    };
+
+    let bar_vec = base_b - base_a;
+    let bar_len = bar_vec.length();
+    if bar_len <= 1e-5 {
+        return None;
+    }
+    let dir = bar_vec / bar_len;
+    let bar_a = base_a + offset_dir * offset_mag;
+    let bar_b = base_b + offset_dir * offset_mag;
+    let side_sign = if offset_mag < 0.0 { -1.0 } else { 1.0 };
+    Some(DistanceDimGeometry {
+        base_a,
+        base_b,
+        ext_a: (pa, bar_a + offset_dir * (side_sign * tip_pad)),
+        ext_b: (pb, bar_b + offset_dir * (side_sign * tip_pad)),
+        bar_a,
+        bar_b,
+        dir,
+        perp: offset_dir,
+        label_anchor: (bar_a + bar_b) * 0.5 + offset_dir * (side_sign * tip_pad * 0.5),
+    })
+}
+
+pub fn constraint_world_label_anchor(
+    cn: &SketchConstraint,
+    data: &SketchData,
+    pts: &[Vec3],
+    fallback_n: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    world_per_px: f32,
+) -> Option<(Vec3, String)> {
+    let pa = data.resolve_anchor_pos(cn.pt_a, pts)?;
+    let pb = data.resolve_anchor_pos(cn.pt_b, pts)?;
+    let prefix = if cn.is_reference { "(R) " } else { "" };
+    match cn.kind {
+        SketchConstraintKind::Distance => {
+            let geom = compute_distance_dim_geometry(
+                cn,
+                data,
+                pa,
+                pb,
+                fallback_n,
+                cam_up,
+                world_per_px,
+            );
+            let anchor = geom.as_ref().map(|g| g.label_anchor).unwrap_or_else(|| {
+                (pa + pb) * 0.5 + (cam_right * 14.0 + cam_up * 20.0) * world_per_px
+            });
+            let text = if cn.direct {
+                let d_cur = pa.distance(pb);
+                if d_cur <= 1e-4 && !cn.is_reference && cn.target_direct <= 1e-5 {
+                    format!("{prefix}0.00")
+                } else {
+                    format!("{prefix}{d_cur:.2}")
+                }
+            } else {
+                let d = pb - pa;
+                let (ax_x, ax_y, ax_z) = data.constraint_local_axes();
+                let mut parts = Vec::new();
+                if cn.enable_x {
+                    parts.push(format!("X {:.2}", d.dot(ax_x)));
+                }
+                if cn.enable_y {
+                    parts.push(format!("Y {:.2}", d.dot(ax_y)));
+                }
+                if cn.enable_z {
+                    parts.push(format!("Z {:.2}", d.dot(ax_z)));
+                }
+                if parts.is_empty() {
+                    format!("{prefix}--")
+                } else {
+                    format!("{prefix}{}", parts.join(" "))
+                }
+            };
+            Some((anchor, text))
+        }
+        SketchConstraintKind::Angle => {
+            let pc = cn.pt_c.and_then(|c| data.resolve_anchor_pos(c, pts))?;
+            let rot_n = data.angle_constraint_normal(cn, pa, pb, pc, fallback_n);
+            let (_, mid, _) =
+                constraint_angle_arc_points(pa, pb, pc, rot_n, cn.inverted, world_per_px);
+            let deg = data.measured_angle_deg(cn, pa, pb, pc, fallback_n);
+            Some((mid, format!("{prefix}{:.1}°", deg)))
+        }
+        SketchConstraintKind::Fixed => {
+            let label = format!("{prefix}Lock");
+            Some((
+                pa + (cam_right * 14.0 + cam_up * 22.0) * world_per_px,
+                label,
+            ))
+        }
+    }
+}
+
+pub fn open_inline_constraint_edit(
+    cn: &SketchConstraint,
+    data: &SketchData,
+    camera: &Camera,
+    cam_gtf: &GlobalTransform,
+    fallback_n: Vec3,
+    ortho: bool,
+    cam_dist: f32,
+    win_h: f32,
+) -> Option<InlineConstraintEdit> {
+    if cn.kind == SketchConstraintKind::Fixed {
+        return None;
+    }
+    let pts = data.vec3_points();
+    let pa = data.resolve_anchor_pos(cn.pt_a, &pts)?;
+    let pb = data.resolve_anchor_pos(cn.pt_b, &pts)?;
+    let cam_pos = cam_gtf.translation();
+    let cam_fwd = cam_gtf.rotation() * Vec3::NEG_Z;
+    let cam_right = cam_gtf.rotation() * Vec3::X;
+    let cam_up = cam_gtf.rotation() * Vec3::Y;
+    let mid = (pa + pb) * 0.5;
+    let px_w = world_per_pixel_at(mid, cam_pos, cam_fwd, ortho, cam_dist, win_h);
+    let screen_pos = constraint_world_label_anchor(
+        cn,
+        data,
+        &pts,
+        fallback_n,
+        cam_right,
+        cam_up,
+        px_w,
+    )
+    .and_then(|(wp, _)| project_world_to_screen(camera, cam_gtf, wp))
+    .or_else(|| project_world_to_screen(camera, cam_gtf, mid))?;
+
+    let (channel, buffer) = match cn.kind {
+        SketchConstraintKind::Distance => {
+            if cn.direct {
+                let val = if cn.is_reference {
+                    pa.distance(pb)
+                } else {
+                    cn.target_direct
+                };
+                (ConstraintChannel::Direct, format!("{val:.2}"))
+            } else {
+                let (ax_x, ax_y, ax_z) = data.constraint_local_axes();
+                let d = pb - pa;
+                if cn.enable_x && (!cn.enable_y || cn.target_x.abs() >= cn.target_y.abs()) {
+                    let val = if cn.is_reference { d.dot(ax_x) } else { cn.target_x };
+                    (ConstraintChannel::X, format!("{val:.2}"))
+                } else if cn.enable_y {
+                    let val = if cn.is_reference { d.dot(ax_y) } else { cn.target_y };
+                    (ConstraintChannel::Y, format!("{val:.2}"))
+                } else {
+                    let val = if cn.is_reference { d.dot(ax_z) } else { cn.target_z };
+                    (ConstraintChannel::Z, format!("{val:.2}"))
+                }
+            }
+        }
+        SketchConstraintKind::Angle => {
+            let val = if cn.is_reference {
+                cn.pt_c
+                    .and_then(|c| data.resolve_anchor_pos(c, &pts))
+                    .map(|pc| data.measured_angle_deg(cn, pa, pb, pc, fallback_n))
+                    .unwrap_or(cn.target_angle_deg)
+            } else {
+                cn.target_angle_deg
+            };
+            (ConstraintChannel::Angle, format!("{val:.1}"))
+        }
+        SketchConstraintKind::Fixed => unreachable!(),
+    };
+
+    Some(InlineConstraintEdit {
+        constraint_id: cn.id,
+        channel,
+        screen_pos,
+        buffer,
+        select_all_on_focus: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sketch_constraints_3d(
+    gizmos: &mut Gizmos,
+    data: &SketchData,
+    pts: &[Vec3],
+    selected_ids: &[u64],
+    selected_id: Option<u64>,
+    fallback_n: Vec3,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    ortho: bool,
+    cam_distance: f32,
+    win_h: f32,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    primary_c: Color,
+) {
+    for cn in &data.constraints {
+        let Some(pa) = data.resolve_anchor_pos(cn.pt_a, pts) else {
+            continue;
+        };
+        let Some(pb) = data.resolve_anchor_pos(cn.pt_b, pts) else {
+            continue;
+        };
+        let mid_pt = (pa + pb) * 0.5;
+        let px_w = world_per_pixel_at(mid_pt, cam_pos, cam_fwd, ortho, cam_distance, win_h);
+        let tip_len = (px_w * 10.0).max(1e-5);
+        let side_len = tip_len * 0.48;
+        let is_sel = selected_id == Some(cn.id) || selected_ids.contains(&cn.id);
+        let col = if is_sel {
+            Color::srgb(1.0, 0.72, 0.16)
+        } else if cn.is_reference {
+            primary_c.with_alpha(0.55)
+        } else if cn.kind == SketchConstraintKind::Fixed {
+            Color::srgb(0.96, 0.36, 0.44)
+        } else {
+            Color::srgb(0.24, 0.88, 0.98)
+        };
+        match cn.kind {
+            SketchConstraintKind::Distance => {
+                if let Some(g) =
+                    compute_distance_dim_geometry(cn, data, pa, pb, fallback_n, cam_up, px_w)
+                {
+                    gizmos.line(g.ext_a.0, g.ext_a.1, col.with_alpha(0.45));
+                    gizmos.line(g.ext_b.0, g.ext_b.1, col.with_alpha(0.45));
+                    gizmos.line(g.bar_a, g.bar_b, col);
+                    let tip_a = g.bar_a + g.dir * tip_len;
+                    gizmos.line(g.bar_a, tip_a + g.perp * side_len, col);
+                    gizmos.line(g.bar_a, tip_a - g.perp * side_len, col);
+                    let tip_b = g.bar_b - g.dir * tip_len;
+                    gizmos.line(g.bar_b, tip_b + g.perp * side_len, col);
+                    gizmos.line(g.bar_b, tip_b - g.perp * side_len, col);
+                } else {
+                    let r = (px_w * 8.5).max(1e-5);
+                    draw_screen_circle_3d(gizmos, pa, cam_right, cam_up, r, col);
+                    draw_screen_circle_3d(
+                        gizmos,
+                        pa,
+                        cam_right,
+                        cam_up,
+                        r * 1.45,
+                        col.with_alpha(0.65),
+                    );
+                }
+            }
+            SketchConstraintKind::Angle => {
+                let Some(pc) = cn.pt_c.and_then(|c| data.resolve_anchor_pos(c, pts)) else {
+                    continue;
+                };
+                let rot_n = data.angle_constraint_normal(cn, pa, pb, pc, fallback_n);
+                let (arc, _, rot_n) =
+                    constraint_angle_arc_points(pa, pb, pc, rot_n, cn.inverted, px_w);
+                if arc.len() >= 2 {
+                    for w in arc.windows(2) {
+                        gizmos.line(w[0], w[1], col);
+                    }
+                    let tan0 = (arc[1] - arc[0]).normalize_or_zero();
+                    let rad0 = rot_n.cross(tan0).normalize_or_zero();
+                    gizmos.line(arc[0], arc[0] + tan0 * tip_len + rad0 * side_len, col);
+                    gizmos.line(arc[0], arc[0] + tan0 * tip_len - rad0 * side_len, col);
+                    let n = arc.len();
+                    let tan1 = (arc[n - 2] - arc[n - 1]).normalize_or_zero();
+                    let rad1 = rot_n.cross(tan1).normalize_or_zero();
+                    gizmos.line(arc[n - 1], arc[n - 1] + tan1 * tip_len + rad1 * side_len, col);
+                    gizmos.line(arc[n - 1], arc[n - 1] + tan1 * tip_len - rad1 * side_len, col);
+                }
+            }
+            SketchConstraintKind::Fixed => {
+                let r = (px_w * if is_sel { 9.5 } else { 7.8 }).max(1e-5);
+                let b0 = pa - cam_right * (r * 0.72) - cam_up * (r * 0.72);
+                let b1 = pa + cam_right * (r * 0.72) - cam_up * (r * 0.72);
+                let b2 = pa + cam_right * (r * 0.72) + cam_up * (r * 0.25);
+                let b3 = pa - cam_right * (r * 0.72) + cam_up * (r * 0.25);
+                gizmos.line(b0, b1, col);
+                gizmos.line(b1, b2, col);
+                gizmos.line(b2, b3, col);
+                gizmos.line(b3, b0, col);
+                let top_center = pa + cam_up * (r * 0.45);
+                let s0 = pa - cam_right * (r * 0.42) + cam_up * (r * 0.25);
+                let s1 = pa - cam_right * (r * 0.42) + cam_up * (r * 0.88);
+                let s2 = top_center + cam_up * (r * 0.55);
+                let s3 = pa + cam_right * (r * 0.42) + cam_up * (r * 0.88);
+                let s4 = pa + cam_right * (r * 0.42) + cam_up * (r * 0.25);
+                gizmos.line(s0, s1, col);
+                gizmos.line(s1, s2, col);
+                gizmos.line(s2, s3, col);
+                gizmos.line(s3, s4, col);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_test_sketch_constraint(
+    data: &SketchData,
+    cursor: Pos2,
+    camera: &Camera,
+    cam_gtf: &GlobalTransform,
+    fallback_n: Vec3,
+    ortho: bool,
+    cam_distance: f32,
+    win_h: f32,
+) -> Option<u64> {
+    if data.constraints.is_empty() {
+        return None;
+    }
+    let cam_pos = cam_gtf.translation();
+    let cam_fwd = cam_gtf.rotation() * Vec3::NEG_Z;
+    let cam_right = cam_gtf.rotation() * Vec3::X;
+    let cam_up = cam_gtf.rotation() * Vec3::Y;
+    let pts = data.vec3_points();
+    let mut best: Option<(f32, u64)> = None;
+    for cn in &data.constraints {
+        let (Some(pa), Some(pb)) = (
+            data.resolve_anchor_pos(cn.pt_a, &pts),
+            data.resolve_anchor_pos(cn.pt_b, &pts),
+        ) else {
+            continue;
+        };
+        let px_w = world_per_pixel_at(
+            (pa + pb) * 0.5,
+            cam_pos,
+            cam_fwd,
+            ortho,
+            cam_distance,
+            win_h,
+        );
+        // Check floating value badge hit box directly so clicking the pill works for Dropper & double-click!
+        if let Some((wp, lbl)) = constraint_world_label_anchor(
+            cn,
+            data,
+            &pts,
+            fallback_n,
+            cam_right,
+            cam_up,
+            px_w,
+        ) && let Some(sp) = project_world_to_screen(camera, cam_gtf, wp)
+        {
+            let w = (lbl.chars().count() as f32 * 6.8 + 14.0).max(32.0);
+            let label_rect = bevy_egui::egui::Rect::from_center_size(sp, bevy_egui::egui::vec2(w, 22.0));
+            if label_rect.contains(cursor) {
+                let d = 2.0_f32;
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, cn.id));
+                }
+            }
+        }
+        match cn.kind {
+            SketchConstraintKind::Distance => {
+                if let Some(g) =
+                    compute_distance_dim_geometry(cn, data, pa, pb, fallback_n, cam_up, px_w)
+                {
+                    for (seg_a, seg_b, max_d) in [
+                        (g.bar_a, g.bar_b, 16.0_f32),
+                        (g.ext_a.0, g.ext_a.1, 10.0_f32),
+                        (g.ext_b.0, g.ext_b.1, 10.0_f32),
+                    ] {
+                        if let (Some(sa), Some(sb)) = (
+                            project_world_to_screen(camera, cam_gtf, seg_a),
+                            project_world_to_screen(camera, cam_gtf, seg_b),
+                        ) {
+                            let d = screen_distance_to_segment(cursor, sa, sb);
+                            if d <= max_d && best.is_none_or(|(bd, _)| d < bd) {
+                                best = Some((d, cn.id));
+                            }
+                        }
+                    }
+                } else if let Some(sp) = project_world_to_screen(camera, cam_gtf, pa) {
+                    let d = sp.distance(cursor);
+                    if d <= 16.0 && best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, cn.id));
+                    }
+                }
+            }
+            SketchConstraintKind::Angle => {
+                let Some(pc) = cn.pt_c.and_then(|c| data.resolve_anchor_pos(c, &pts)) else {
+                    continue;
+                };
+                let rot_n = data.angle_constraint_normal(cn, pa, pb, pc, fallback_n);
+                let (arc, _, _) =
+                    constraint_angle_arc_points(pa, pb, pc, rot_n, cn.inverted, px_w);
+                for w in arc.windows(2) {
+                    if let (Some(sa), Some(sb)) = (
+                        project_world_to_screen(camera, cam_gtf, w[0]),
+                        project_world_to_screen(camera, cam_gtf, w[1]),
+                    ) {
+                        let d = screen_distance_to_segment(cursor, sa, sb);
+                        if d <= 15.0 && best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, cn.id));
+                        }
+                    }
+                }
+            }
+            SketchConstraintKind::Fixed => {
+                if let Some(sp) = project_world_to_screen(camera, cam_gtf, pa) {
+                    let d = sp.distance(cursor);
+                    if d <= 15.0 && best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, cn.id));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn build_external_edge_ref(
+    obj: &CadSceneObject,
+    tf: &Transform,
+    other_sk: &SketchData,
+    target: EdgeTargetRef,
+    fallback_n: Vec3,
+    px_w: f32,
+) -> Option<ExternalEdgeRef> {
+    let local_poly = other_sk.evaluate_target_raw_polyline(target, fallback_n, px_w.min(0.01));
+    if local_poly.len() < 2 {
+        return None;
+    }
+    let m = tf.to_matrix();
+    let cached_polyline: Vec<[f32; 3]> = local_poly
+        .into_iter()
+        .map(|p| m.transform_point3(p).to_array())
+        .collect();
+    Some(ExternalEdgeRef {
+        sketch_uid: obj.created_order,
+        sketch_name: obj.name.clone(),
+        target: Some(target),
+        cached_polyline,
+    })
+}
+
+fn find_external_edge_near_world_point(
+    world_pt: Vec3,
+    editing_e: Option<Entity>,
+    items: &Query<SceneSnapshotQueryItem<'_>>,
+    fallback_n: Vec3,
+    max_dist: f32,
+    exclude: Option<(Entity, EdgeTargetRef)>,
+) -> Option<ExternalEdgePick> {
+    let mut best: Option<(f32, ExternalEdgePick)> = None;
+    for (e, obj, tf, _, _, sk_opt, _, _) in items.iter() {
+        if !obj.visible || Some(e) == editing_e {
+            continue;
+        }
+        let Some(other_sk) = sk_opt else {
+            continue;
+        };
+        let m = tf.to_matrix();
+        for tgt in other_sk.addressable_edges() {
+            if exclude == Some((e, tgt)) {
+                continue;
+            }
+            let local_poly = other_sk.evaluate_target_raw_polyline(tgt, fallback_n, 0.008);
+            if local_poly.len() < 2 {
+                continue;
+            }
+            let w_poly: Vec<Vec3> = local_poly.iter().map(|&p| m.transform_point3(p)).collect();
+            let (mut t_best, pt_best) = crate::cad_sketch::closest_arc_t_on_polyline(&w_poly, world_pt);
+            let d = pt_best.distance(world_pt);
+            if t_best < 0.05 {
+                t_best = 0.0;
+            } else if t_best > 0.95 {
+                t_best = 1.0;
+            }
+            if d <= max_dist && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                best = Some((
+                    d,
+                    ExternalEdgePick {
+                        sketch_entity: e,
+                        ext_ref: ExternalEdgeRef {
+                            sketch_uid: obj.created_order,
+                            sketch_name: obj.name.clone(),
+                            target: Some(tgt),
+                            cached_polyline: w_poly.into_iter().map(|p| p.to_array()).collect(),
+                        },
+                        t_param: t_best,
+                        world_anchor: pt_best,
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_external_sketch_blend_target(
+    cursor: Pos2,
+    camera: &Camera,
+    cam_gtf: &GlobalTransform,
+    fallback_n: Vec3,
+    px_w: f32,
+    editing_e: Option<Entity>,
+    items: &Query<SceneSnapshotQueryItem<'_>>,
+) -> Option<ExternalEdgePick> {
+    let mut best_pt: Option<(f32, Vec3, Entity, &CadSceneObject, &Transform, &SketchData)> = None;
+    for (e, obj, tf, _, _, sk_opt, _, _) in items.iter() {
+        if !obj.visible || Some(e) == editing_e {
+            continue;
+        }
+        let Some(other_sk) = sk_opt else {
+            continue;
+        };
+        let m = tf.to_matrix();
+        for &arr in &other_sk.points {
+            let wp = m.transform_point3(Vec3::from_array(arr));
+            if let Some(sp) = project_world_to_screen(camera, cam_gtf, wp) {
+                let d = sp.distance(cursor);
+                if d <= 13.0 && best_pt.as_ref().is_none_or(|b| d < b.0) {
+                    best_pt = Some((d, wp, e, obj, tf, other_sk));
+                }
+            }
+        }
+    }
+    if let Some((_, wp, e, obj, tf, other_sk)) = best_pt {
+        let m = tf.to_matrix();
+        let mut best_edge: Option<(f32, EdgeTargetRef, f32, ExternalEdgeRef)> = None;
+        for tgt in other_sk.addressable_edges() {
+            let local_poly = other_sk.evaluate_target_raw_polyline(tgt, fallback_n, 0.008);
+            if local_poly.len() < 2 {
+                continue;
+            }
+            let w_poly: Vec<Vec3> = local_poly.iter().map(|&p| m.transform_point3(p)).collect();
+            let (mut t, close_p) = crate::cad_sketch::closest_arc_t_on_polyline(&w_poly, wp);
+            let dist = close_p.distance(wp);
+            if t < 0.05 {
+                t = 0.0;
+            } else if t > 0.95 {
+                t = 1.0;
+            }
+            if dist <= 0.2 && best_edge.as_ref().is_none_or(|b| dist < b.0) {
+                best_edge = Some((
+                    dist,
+                    tgt,
+                    t,
+                    ExternalEdgeRef {
+                        sketch_uid: obj.created_order,
+                        sketch_name: obj.name.clone(),
+                        target: Some(tgt),
+                        cached_polyline: w_poly.into_iter().map(|p| p.to_array()).collect(),
+                    },
+                ));
+            }
+        }
+        if let Some((_, _tgt, t, ext_ref)) = best_edge {
+            return Some(ExternalEdgePick {
+                sketch_entity: e,
+                ext_ref,
+                t_param: t,
+                world_anchor: wp,
+            });
+        }
+    }
+
+    let mut best_curve: Option<(f32, ExternalEdgePick)> = None;
+    for (e, obj, tf, _, _, sk_opt, _, _) in items.iter() {
+        if !obj.visible || Some(e) == editing_e {
+            continue;
+        }
+        let Some(other_sk) = sk_opt else {
+            continue;
+        };
+        let m = tf.to_matrix();
+        for tgt in other_sk.addressable_edges() {
+            let local_poly = other_sk.evaluate_target_raw_polyline(tgt, fallback_n, px_w.max(0.008));
+            if local_poly.len() < 2 {
+                continue;
+            }
+            let w_poly: Vec<Vec3> = local_poly.iter().map(|&p| m.transform_point3(p)).collect();
+            for w in w_poly.windows(2) {
+                if let (Some(sa), Some(sb)) = (
+                    project_world_to_screen(camera, cam_gtf, w[0]),
+                    project_world_to_screen(camera, cam_gtf, w[1]),
+                ) {
+                    let d = screen_distance_to_segment(cursor, sa, sb);
+                    if d <= 11.0 && best_curve.as_ref().is_none_or(|b| d < b.0) {
+                        let mid = (w[0] + w[1]) * 0.5;
+                        let (mut t, cp) = crate::cad_sketch::closest_arc_t_on_polyline(&w_poly, mid);
+                        if t < 0.05 {
+                            t = 0.0;
+                        } else if t > 0.95 {
+                            t = 1.0;
+                        }
+                        if let Some(ext_ref) =
+                            build_external_edge_ref(obj, tf, other_sk, tgt, fallback_n, px_w)
+                        {
+                            best_curve = Some((
+                                d,
+                                ExternalEdgePick {
+                                    sketch_entity: e,
+                                    ext_ref,
+                                    t_param: t,
+                                    world_anchor: cp,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best_curve.map(|(_, p)| p)
+}
+
+fn execute_blend_with_scene_externals(
+    tool: &mut ActiveToolState,
+    items: &Query<SceneSnapshotQueryItem<'_>>,
+    fallback_n: Vec3,
+) -> Result<String, &'static str> {
+    let editing_e = tool.editing_entity();
+    let Some(ref mut sk) = tool.sketch_draft else {
+        return Err("Open a sketch to create a Blend curve");
+    };
+    sk.finish_draw_stroke();
+
+    // Case 1: 2 curves/endpoints selected on external sketches (blending between 2 separate sketches from a 3rd sketch)
+    if sk.selected_external_blends.len() >= 2 {
+        let a = sk.selected_external_blends[0].clone();
+        let b = sk.selected_external_blends[1].clone();
+        if let Some(bid) = sk.data.create_cross_blend(
+            None,
+            Some(a.ext_ref),
+            a.t_param,
+            None,
+            Some(b.ext_ref),
+            b.t_param,
+            2,
+            fallback_n,
+        ) {
+            sk.select_blend(bid);
+            return Ok("Created G2 Cross-Sketch Blend Curve".to_owned());
+        }
+    }
+
+    // Case 2: 1 external pick + 1 internal curve/endpoint (2nd sketch bridging another sketch)
+    if sk.selected_external_blends.len() == 1 {
+        let ext_a = sk.selected_external_blends[0].clone();
+        let internal_edges = sk.selected_edge_refs();
+        let (int_edge, int_t) = if let Some(&eb) = internal_edges.first() {
+            let poly_b = sk.data.evaluate_target_raw_polyline(eb, fallback_n, 0.008);
+            let tb = if poly_b.len() >= 2 {
+                let d0 = poly_b[0].distance(ext_a.world_anchor);
+                let d1 = poly_b.last().unwrap().distance(ext_a.world_anchor);
+                if d0 <= d1 { 0.0 } else { 1.0 }
+            } else {
+                0.0
+            };
+            (Some(eb), tb)
+        } else if let Some(&pi) = sk.selected_points.first() {
+            let wp = Vec3::from_array(*sk.data.points.get(pi).ok_or("Missing point")?);
+            let mut found = None;
+            for tgt in sk.data.addressable_edges() {
+                let poly = sk.data.evaluate_target_raw_polyline(tgt, fallback_n, 0.01);
+                let (mut t, close_p) = crate::cad_sketch::closest_arc_t_on_polyline(&poly, wp);
+                if close_p.distance(wp) <= 0.35 {
+                    if t < 0.05 {
+                        t = 0.0;
+                    } else if t > 0.95 {
+                        t = 1.0;
+                    }
+                    found = Some((tgt, t));
+                    break;
+                }
+            }
+            if let Some((tgt, t)) = found {
+                (Some(tgt), t)
+            } else {
+                (None, 0.0)
+            }
+        } else {
+            (None, 0.0)
+        };
+        if let Some(eb) = int_edge
+            && let Some(bid) = sk.data.create_cross_blend(
+                None,
+                Some(ext_a.ext_ref),
+                ext_a.t_param,
+                Some(eb),
+                None,
+                int_t,
+                2,
+                fallback_n,
+            )
+        {
+            sk.select_blend(bid);
+            return Ok("Created G2 Cross-Sketch Blend Curve".to_owned());
+        }
+    }
+
+    // Case 3: Standard internal blend (2 internal curves or 2 internal endpoints)
+    if let Ok(msg) = sk.create_blend_from_selection(fallback_n) {
+        return Ok(msg);
+    }
+
+    // Case 4: 2 vertices in current sketch snapped onto endpoints of two separate external sketches (or 1 internal + 1 external)
+    if sk.selected_points.len() == 2 {
+        let pa_idx = sk.selected_points[0];
+        let pb_idx = sk.selected_points[1];
+        let pa = Vec3::from_array(*sk.data.points.get(pa_idx).ok_or("Invalid point")?);
+        let pb = Vec3::from_array(*sk.data.points.get(pb_idx).ok_or("Invalid point")?);
+
+        let find_internal = |pi: usize| -> Option<(EdgeTargetRef, f32)> {
+            let wp = Vec3::from_array(*sk.data.points.get(pi)?);
+            for tgt in sk.data.addressable_edges() {
+                let poly = sk.data.evaluate_target_raw_polyline(tgt, fallback_n, 0.01);
+                let (mut t, cp) = crate::cad_sketch::closest_arc_t_on_polyline(&poly, wp);
+                if cp.distance(wp) <= 0.35 {
+                    if t < 0.05 {
+                        t = 0.0;
+                    } else if t > 0.95 {
+                        t = 1.0;
+                    }
+                    return Some((tgt, t));
+                }
+            }
+            None
+        };
+
+        let int_a = find_internal(pa_idx);
+        let int_b = find_internal(pb_idx);
+        let ext_a = if int_a.is_none() {
+            find_external_edge_near_world_point(pa, editing_e, items, fallback_n, 0.35, None)
+        } else {
+            None
+        };
+        let excl_b = ext_a
+            .as_ref()
+            .and_then(|ex| ex.ext_ref.target.map(|t| (ex.sketch_entity, t)));
+        let ext_b = if int_b.is_none() {
+            find_external_edge_near_world_point(pb, editing_e, items, fallback_n, 0.35, excl_b)
+        } else {
+            None
+        };
+
+        let (ea, xa, ta) = if let Some((edge, t)) = int_a {
+            (Some(edge), None, t)
+        } else if let Some(ex) = ext_a {
+            (None, Some(ex.ext_ref), ex.t_param)
+        } else {
+            return Err("Select 2 curves or endpoints (internal or external sketches) to Blend");
+        };
+        let (eb, xb, tb) = if let Some((edge, t)) = int_b {
+            (Some(edge), None, t)
+        } else if let Some(ex) = ext_b {
+            (None, Some(ex.ext_ref), ex.t_param)
+        } else {
+            return Err("Select 2 curves or endpoints (internal or external sketches) to Blend");
+        };
+        if let Some(bid) = sk.data.create_cross_blend(ea, xa, ta, eb, xb, tb, 2, fallback_n) {
+            sk.select_blend(bid);
+            return Ok("Created G2 Cross-Sketch Blend Curve".to_owned());
+        }
+    }
+
+    Err("Select 2 curves or 2 endpoints (in this or another sketch) to Blend")
+}
+
+/// Continuously keeps every `Dependent` Sketch synchronized with its parent `DatumPlaneData` frame
+/// and refreshes any Cross-Sketch `Blend` cached polylines live when source sketches change.
+pub fn sync_dependent_sketches_to_planes(
+    mut tool: ResMut<ActiveToolState>,
+    planes: Query<(Entity, &CadSceneObject, &DatumPlaneData), Without<SketchData>>,
+    mut sketches: Query<
+        (Entity, &CadSceneObject, &Transform, &mut CadTopology, &mut SketchData),
+        Without<DatumPlaneData>,
+    >,
+    mut cache_reset: ResMut<OverlaySyncCacheReset>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let mut plane_frames: Vec<(u64, String, Vec3, Vec3, Vec3, Vec3)> = Vec::new();
+    for (e, obj, pl) in &planes {
+        if let Some(ref draft) = tool.plane_draft
+            && draft.editing_entity == Some(e)
+        {
+            let uid = if draft.data.uid != 0 {
+                draft.data.uid
+            } else {
+                pl.uid.max(obj.created_order)
+            };
+            let (o, u, v, n) = draft.data.world_axes();
+            plane_frames.push((uid, draft.name.clone(), o, u, v, n));
+        } else {
+            let uid = pl.uid.max(obj.created_order);
+            let (o, u, v, n) = pl.world_axes();
+            plane_frames.push((uid, obj.name.clone(), o, u, v, n));
+        }
+    }
+    if let Some(ref draft) = tool.plane_draft
+        && draft.editing_entity.is_none()
+        && draft.data.uid != 0
+    {
+        let (o, u, v, n) = draft.data.world_axes();
+        plane_frames.push((draft.data.uid, draft.name.clone(), o, u, v, n));
+    }
+
+    let mut any_changed = false;
+    if !plane_frames.is_empty() {
+        let find_match = |sup: &SketchPlaneSupport| -> Option<&(u64, String, Vec3, Vec3, Vec3, Vec3)> {
+            if !sup.is_dependent() {
+                return None;
+            }
+            let target_uid = sup.plane_uid().filter(|&u| u != 0);
+            if let Some(uid) = target_uid
+                && let Some(hit) = plane_frames.iter().find(|f| f.0 == uid)
+            {
+                return Some(hit);
+            }
+            let sup_disp = sup.display_name();
+            plane_frames
+                .iter()
+                .find(|f| format!("Plane · {}", f.1) == sup_disp)
+        };
+
+        for (e, _, _, mut topo, mut sk) in &mut sketches {
+            if tool.is_editing_entity(e) {
+                continue;
+            }
+            if let Some(&(uid, ref name, o, u, v, n)) = find_match(&sk.support)
+                && sk.sync_to_plane_frame(name.clone(), uid, o, u, v, n)
+            {
+                *topo = sk.build_topology(n);
+                any_changed = true;
+            }
+        }
+        if let Some(ref mut sk_draft) = tool.sketch_draft
+            && let Some(&(uid, ref name, o, u, v, n)) = find_match(&sk_draft.data.support)
+            && sk_draft.data.sync_to_plane_frame(name.clone(), uid, o, u, v, n)
+        {
+            any_changed = true;
+        }
+    }
+
+    // Live-sync cross-sketch blend endpoints if any sketch in scene uses ext_a / ext_b
+    let has_cross_blends = tool.sketch_draft.as_ref().is_some_and(|s| {
+        s.data
+            .blends
+            .iter()
+            .any(|b| b.ext_a.is_some() || b.ext_b.is_some())
+    }) || sketches.iter().any(|(_, _, _, _, s)| {
+        s.blends
+            .iter()
+            .any(|b| b.ext_a.is_some() || b.ext_b.is_some())
+    });
+    if has_cross_blends {
+        let mut src_polys: Vec<(u64, String, EdgeTargetRef, Vec<[f32; 3]>)> = Vec::new();
+        for (e, obj, tf, _, sk) in &sketches {
+            if tool.is_editing_entity(e) {
+                continue;
+            }
+            let m = tf.to_matrix();
+            let n = sk.support.frame().map(|(_, _, _, n)| n).unwrap_or(Vec3::Z);
+            for tgt in sk.addressable_edges() {
+                let poly = sk.evaluate_target_raw_polyline(tgt, n, 0.008);
+                if poly.len() >= 2 {
+                    let wp = poly
+                        .into_iter()
+                        .map(|p| m.transform_point3(p).to_array())
+                        .collect();
+                    src_polys.push((obj.created_order, obj.name.clone(), tgt, wp));
+                }
+            }
+        }
+        let refresh_ext = |ext: &mut ExternalEdgeRef| -> bool {
+            let Some(tgt) = ext.target else {
+                return false;
+            };
+            let hit = src_polys
+                .iter()
+                .find(|(uid, _, t, _)| *uid != 0 && *uid == ext.sketch_uid && *t == tgt)
+                .or_else(|| {
+                    src_polys
+                        .iter()
+                        .find(|(_, name, t, _)| name == &ext.sketch_name && *t == tgt)
+                });
+            if let Some((_, _, _, wp)) = hit
+                && ext.cached_polyline != *wp
+            {
+                ext.cached_polyline = wp.clone();
+                return true;
+            }
+            false
+        };
+        if let Some(ref mut sk_draft) = tool.sketch_draft {
+            let mut draft_dirty = false;
+            for bl in &mut sk_draft.data.blends {
+                if let Some(ref mut ext) = bl.ext_a {
+                    draft_dirty |= refresh_ext(ext);
+                }
+                if let Some(ref mut ext) = bl.ext_b {
+                    draft_dirty |= refresh_ext(ext);
+                }
+            }
+            if draft_dirty {
+                let n = sk_draft
+                    .data
+                    .support
+                    .frame()
+                    .map(|(_, _, _, n)| n)
+                    .unwrap_or(Vec3::Z);
+                sk_draft.data.sync_pinned_points(n);
+                any_changed = true;
+            }
+        }
+        for (e, _, _, mut topo, mut sk) in &mut sketches {
+            if tool.is_editing_entity(e) {
+                continue;
+            }
+            let mut sk_dirty = false;
+            for bl in &mut sk.blends {
+                if let Some(ref mut ext) = bl.ext_a {
+                    sk_dirty |= refresh_ext(ext);
+                }
+                if let Some(ref mut ext) = bl.ext_b {
+                    sk_dirty |= refresh_ext(ext);
+                }
+            }
+            if sk_dirty {
+                let n = sk.support.frame().map(|(_, _, _, n)| n).unwrap_or(Vec3::Z);
+                sk.sync_pinned_points(n);
+                *topo = sk.build_topology(n);
+                any_changed = true;
+            }
+        }
+    }
+
+    if any_changed {
+        cache_reset.0 = true;
+        redraw.write(RequestRedraw);
     }
 }
 
@@ -5846,24 +8338,389 @@ mod tests {
         let ga = s.data.group_points(&[a0, a1], Some(CurvePrimitiveKind::Polyline)).unwrap();
         let gb = s.data.group_points(&[b0, b1], Some(CurvePrimitiveKind::Polyline)).unwrap();
 
-        // Trigger 1: 2 endpoints (a1, b0) -> pure reference Blend (t_a=1.0, t_b=0.0)
+        // Trigger 1: 2 endpoints (a1, b0) -> Blend owns 2 endpoint points (`pt_a`, `pt_b`) and cleans them on delete
         s.toggle_point_selection(a1, false);
         s.toggle_point_selection(b0, true);
         assert!(s.create_blend_from_selection(Vec3::Z).is_ok());
         assert_eq!(s.data.blends.len(), 1);
-        assert_eq!(s.data.points.len(), 4);
+        assert_eq!(s.data.points.len(), 6);
+        assert_eq!(s.data.blends[0].pt_a, Some(4));
+        assert_eq!(s.data.blends[0].pt_b, Some(5));
         assert!((s.data.blends[0].t_a - 1.0).abs() < 1e-4);
         assert!((s.data.blends[0].t_b - 0.0).abs() < 1e-4);
+        assert!(Vec3::from_array(s.data.points[4]).distance(Vec3::new(2.0, 0.0, 0.0)) < 1e-4);
+        assert!(Vec3::from_array(s.data.points[5]).distance(Vec3::new(4.0, 2.0, 0.0)) < 1e-4);
         assert!(s.delete_active_selection().is_some());
         assert_eq!(s.data.blends.len(), 0);
         assert_eq!(s.data.points.len(), 4);
         assert_eq!(s.data.segments.len(), 2);
 
-        // Trigger 2: 2 curves (ga, gb) -> identical pure reference Blend!
+        // Trigger 2: 2 curves (ga, gb) -> Blend owns 2 endpoint points and slides seamlessly!
         s.select_group(ga, false);
         s.select_group(gb, true);
         assert!(s.create_blend_from_selection(Vec3::Z).is_ok());
         assert_eq!(s.data.blends.len(), 1);
-        assert_eq!(s.data.points.len(), 4);
+        assert_eq!(s.data.points.len(), 6);
+        assert!(s.data.slide_blend_endpoint(4, Vec3::new(1.0, 0.0, 0.0), Vec3::Z));
+        assert!((s.data.blends[0].t_a - 0.5).abs() < 1e-3);
+        assert!(Vec3::from_array(s.data.points[4]).distance(Vec3::new(1.0, 0.0, 0.0)) < 1e-3);
+    }
+
+    #[test]
+    fn midpoint_snap_and_local_move_axis_tracking_work_cleanly() {
+        let mut proj = Projection::Perspective(PerspectiveProjection::default());
+        proj.update(1000.0, 1000.0);
+        let mut cam = Camera::default();
+        cam.computed.clip_from_view = proj.get_clip_from_view();
+        cam.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1000, 1000),
+            scale_factor: 1.0,
+        });
+        let cam_tf = Transform::from_xyz(2.0, 2.0, 8.0).looking_at(Vec3::new(2.0, 2.0, 0.0), Vec3::Y);
+        let cam_gtf = GlobalTransform::from(cam_tf);
+
+        // 1. Midpoint snap hits exact edge center between (0,0,0) and (4,0,0) -> (2,0,0)
+        let mid_expected = Vec3::new(2.0, 0.0, 0.0);
+        let sp_mid = project_world_to_screen(&cam, &cam_gtf, mid_expected).unwrap();
+        let ray_mid = cam
+            .viewport_to_world(&cam_gtf, bevy::prelude::Vec2::new(sp_mid.x, sp_mid.y))
+            .unwrap();
+        let m_hit = resolve_priority_snap_with_masks(
+            sp_mid,
+            ray_mid,
+            &cam,
+            &cam_gtf,
+            cam_tf.forward().as_vec3(),
+            SnapMasks::default(),
+            (0, 1.0),
+            &[],
+            &[],
+            &[[Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)]],
+            &[],
+            &[],
+            &[],
+            &SketchPlaneSupport::XY,
+            Vec3::ZERO,
+        );
+        assert_eq!(m_hit.kind, SnapKind::Midpoint);
+        assert!(m_hit.world_pos.distance(mid_expected) < 0.05);
+
+        // 2. Local axis tracking while moving a point starting at (3.0, 2.0, 0.0) -> snaps onto X tracking axis!
+        let start_pt = Vec3::new(3.0, 2.0, 0.0);
+        let moved_along_x = Vec3::new(5.0, 2.0, 0.0);
+        let sp_ax = project_world_to_screen(&cam, &cam_gtf, moved_along_x).unwrap();
+        let ray_ax = cam
+            .viewport_to_world(&cam_gtf, bevy::prelude::Vec2::new(sp_ax.x, sp_ax.y))
+            .unwrap();
+        let a_hit = resolve_priority_snap_with_masks(
+            sp_ax,
+            ray_ax,
+            &cam,
+            &cam_gtf,
+            cam_tf.forward().as_vec3(),
+            SnapMasks::default(),
+            (0, 1.0),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &SketchPlaneSupport::XY,
+            start_pt,
+        );
+        assert_eq!(a_hit.kind, SnapKind::Axis(AxisDir::X));
+        assert!(a_hit.world_pos.distance(moved_along_x) < 0.05);
+        assert_eq!(a_hit.source_pos, Some(start_pt));
+    }
+
+    #[test]
+    fn ruler_origin_anchors_dedup_merge_and_parallel_dim_offset_work_cleanly() {
+        let mut s = SketchDraftSession::default();
+        s.data.support = SketchPlaneSupport::XY;
+        let p0 = s.data.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = s.data.add_point(Vec3::new(3.0, 0.0, 0.0));
+
+        s.toggle_ruler_anchor_selection(ConstraintAnchor::WorldOrigin, false);
+        s.toggle_ruler_anchor_selection(ConstraintAnchor::Point(p1), true);
+        assert!(s.create_constraint_from_selection().is_ok());
+        assert_eq!(s.data.constraints.len(), 1);
+        // Repeating on same anchors must NOT create a duplicate constraint
+        s.toggle_ruler_anchor_selection(ConstraintAnchor::Point(p1), false);
+        s.toggle_ruler_anchor_selection(ConstraintAnchor::WorldOrigin, true);
+        assert!(s.create_constraint_from_selection().is_ok());
+        assert_eq!(s.data.constraints.len(), 1);
+
+        // Parallel offset dimension geometry stays cleanly offset beside the line
+        let geom = compute_distance_dim_geometry(
+            &s.data.constraints[0],
+            &s.data,
+            Vec3::ZERO,
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::Z,
+            Vec3::Y,
+            0.01,
+        )
+        .unwrap();
+        assert!(geom.bar_a.y.abs() > 0.1, "Dimension bar must offset beside line");
+        assert!((geom.bar_b.x - 3.0).abs() < 1e-4);
+
+        // Draft undo record preserves and restores session cleanly without ECS overhead
+        let mut hist = SceneHistory::default();
+        let rec = UndoRecord::Draft {
+            mode: BottomToolMode::Sketch,
+            sketch_draft: Some(s.clone()),
+            plane_draft: None,
+            editing_created_order: None,
+        };
+        hist.push_record(rec);
+        assert!(hist.can_undo());
+
+        // Merge vertices via session method
+        s.clear_selection();
+        s.toggle_point_selection(p0, false);
+        s.toggle_point_selection(p1, true);
+        assert!(s.merge_selected_vertices().is_ok());
+        assert_eq!(s.data.points.len(), 1);
+    }
+
+    #[test]
+    fn explorer_constraints_list_hysteresis_and_dim_offset_work() {
+        let mut s = SketchDraftSession::default();
+        s.data.support = SketchPlaneSupport::XY;
+        let p0 = s.data.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = s.data.add_point(Vec3::new(3.0, 0.0, 0.0));
+        let p2 = s.data.add_point(Vec3::new(0.0, 4.0, 0.0));
+        let c1 = s.data.create_fixed_constraint(p0).unwrap();
+        let c2 = s
+            .data
+            .create_distance_constraint(ConstraintAnchor::Point(p0), ConstraintAnchor::Point(p1))
+            .unwrap();
+        let c3 = s
+            .data
+            .create_distance_constraint(ConstraintAnchor::Point(p0), ConstraintAnchor::Point(p2))
+            .unwrap();
+        let order = vec![c1, c2, c3];
+
+        // Explorer Shift range & Ctrl toggle on SKETCH CONSTRAINTS list
+        s.select_constraint_in_list(&order, c1, false, false);
+        assert_eq!(s.selected_constraint_ids, vec![c1]);
+        s.select_constraint_in_list(&order, c3, true, false);
+        assert_eq!(s.selected_constraint_ids, vec![c1, c2, c3]);
+        s.select_constraint_in_list(&order, c2, false, true);
+        assert_eq!(s.selected_constraint_ids, vec![c1, c3]);
+
+        // Draggable dim_offset places bar cleanly below line when negative
+        if let Some(dcn) = s.data.constraints.iter_mut().find(|c| c.id == c2) {
+            dcn.dim_offset = Some(-0.75);
+        }
+        let geom = compute_distance_dim_geometry(
+            &s.data.constraints[1],
+            &s.data,
+            Vec3::ZERO,
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::Z,
+            Vec3::Y,
+            0.01,
+        )
+        .unwrap();
+        assert!((geom.bar_a.y + 0.75).abs() < 1e-4);
+
+        // Fixed constraint label outputs compact "Lock"
+        let pts = s.data.vec3_points();
+        let (_, lock_lbl) = constraint_world_label_anchor(
+            &s.data.constraints[0],
+            &s.data,
+            &pts,
+            Vec3::Z,
+            Vec3::X,
+            Vec3::Y,
+            0.01,
+        )
+        .unwrap();
+        assert_eq!(lock_lbl, "Lock");
+
+        // Snap hysteresis retains close vertex lock against edge jitter
+        let mut proj = Projection::Perspective(PerspectiveProjection::default());
+        proj.update(1000.0, 1000.0);
+        let mut cam = Camera::default();
+        cam.computed.clip_from_view = proj.get_clip_from_view();
+        cam.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1000, 1000),
+            scale_factor: 1.0,
+        });
+        let cam_gtf = GlobalTransform::from(
+            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        let p_locked = Vec3::ZERO;
+        let sp_lock = project_world_to_screen(&cam, &cam_gtf, p_locked).unwrap();
+        let prev = SnapHit {
+            kind: SnapKind::Vertex,
+            world_pos: p_locked,
+            screen_pos: sp_lock,
+            is_origin: true,
+            source_pos: None,
+        };
+        let jitter_edge = SnapHit {
+            kind: SnapKind::Edge,
+            world_pos: Vec3::new(0.04, 0.0, 0.0),
+            screen_pos: Pos2::new(sp_lock.x + 3.0, sp_lock.y),
+            is_origin: false,
+            source_pos: None,
+        };
+        let out = stabilize_snap_with_hysteresis(
+            jitter_edge,
+            Some(prev),
+            SnapMasks::default(),
+            Pos2::new(sp_lock.x + 2.0, sp_lock.y),
+            &cam,
+            &cam_gtf,
+        );
+        assert_eq!(out.kind, SnapKind::Vertex);
+        assert_eq!(out.world_pos, p_locked);
+    }
+
+    #[test]
+    fn ruler_selection_requires_shift_for_multi_select() {
+        let mut sk = SketchDraftSession::default();
+        sk.data.support = SketchPlaneSupport::XY;
+        let p0 = sk.data.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = sk.data.add_point(Vec3::new(2.0, 0.0, 0.0));
+        let p2 = sk.data.add_point(Vec3::new(2.0, 3.0, 0.0));
+        sk.subtool = SketchSubtool::Ruler;
+
+        // Plain click replaces selection with 1 item at a time.
+        sk.toggle_ruler_anchor_selection(ConstraintAnchor::Point(p0), false);
+        assert_eq!(sk.effective_ruler_anchors(), vec![ConstraintAnchor::Point(p0)]);
+        assert_eq!(sk.selected_points, vec![p0]);
+
+        sk.toggle_ruler_anchor_selection(ConstraintAnchor::Point(p1), false);
+        assert_eq!(sk.effective_ruler_anchors(), vec![ConstraintAnchor::Point(p1)]);
+        assert_eq!(sk.selected_points, vec![p1]);
+
+        // Shift-click accumulates up to 3 anchors for Distance (2) or Angle (3).
+        sk.toggle_ruler_anchor_selection(ConstraintAnchor::Point(p2), true);
+        assert_eq!(
+            sk.effective_ruler_anchors(),
+            vec![ConstraintAnchor::Point(p1), ConstraintAnchor::Point(p2)]
+        );
+        sk.toggle_ruler_anchor_selection(ConstraintAnchor::Point(p0), true);
+        assert_eq!(
+            sk.effective_ruler_anchors(),
+            vec![
+                ConstraintAnchor::Point(p1),
+                ConstraintAnchor::Point(p2),
+                ConstraintAnchor::Point(p0),
+            ]
+        );
+    }
+
+    #[test]
+    fn orthographic_constraint_pill_hit_test_and_inline_open_work() {
+        let mut data = SketchData {
+            support: SketchPlaneSupport::XY,
+            ..Default::default()
+        };
+        let p0 = data.add_point(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = data.add_point(Vec3::new(4.0, 0.0, 0.0));
+        let p2 = data.add_point(Vec3::new(0.0, 0.0, 0.0));
+        data.constraints.push(SketchConstraint {
+            id: 42,
+            kind: SketchConstraintKind::Distance,
+            pt_a: ConstraintAnchor::Point(p0),
+            pt_b: ConstraintAnchor::Point(p1),
+            direct: true,
+            target_direct: 4.0,
+            ..Default::default()
+        });
+        data.constraints.push(SketchConstraint {
+            id: 43,
+            kind: SketchConstraintKind::Distance,
+            pt_a: ConstraintAnchor::Point(p0),
+            pt_b: ConstraintAnchor::Point(p2),
+            direct: true,
+            target_direct: 0.0,
+            ..Default::default()
+        });
+
+        let mut proj = Projection::Orthographic(OrthographicProjection::default_3d());
+        proj.update(1000.0, 1000.0);
+        let mut cam = Camera::default();
+        cam.computed.clip_from_view = proj.get_clip_from_view();
+        cam.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1000, 1000),
+            scale_factor: 1.0,
+        });
+        let cam_tf = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
+        let cam_gtf = GlobalTransform::from(cam_tf);
+
+        let pts = data.vec3_points();
+        let cam_pos = cam_gtf.translation();
+        let cam_fwd = *cam_gtf.forward();
+        let cam_right = cam_gtf.rotation() * Vec3::X;
+        let cam_up = cam_gtf.rotation() * Vec3::Y;
+        let px_w = crate::viewport::world_per_pixel_at(
+            Vec3::new(2.0, 0.0, 0.0),
+            cam_pos,
+            cam_fwd,
+            true,
+            10.0,
+            1000.0,
+        );
+        let (lbl_w, lbl_text) = constraint_world_label_anchor(
+            &data.constraints[0],
+            &data,
+            &pts,
+            Vec3::Z,
+            cam_right,
+            cam_up,
+            px_w,
+        )
+        .expect("label anchor");
+        assert_eq!(lbl_text, "4.00");
+
+        let (_, coinc_text) = constraint_world_label_anchor(
+            &data.constraints[1],
+            &data,
+            &pts,
+            Vec3::Z,
+            cam_right,
+            cam_up,
+            px_w,
+        )
+        .expect("coincident label");
+        assert_eq!(coinc_text, "0.00");
+
+        let sp = project_world_to_screen(&cam, &cam_gtf, lbl_w).expect("projected pill");
+        // Put only constraint 42 in a single-constraint test data to test exact ortho hit.
+        let mut single = data.clone();
+        single.constraints.truncate(1);
+        let hit = hit_test_sketch_constraint(
+            &single,
+            sp,
+            &cam,
+            &cam_gtf,
+            Vec3::Z,
+            true,
+            10.0,
+            1000.0,
+        );
+        assert_eq!(hit, Some(42));
+
+        let ed = open_inline_constraint_edit(
+            &single.constraints[0],
+            &single,
+            &cam,
+            &cam_gtf,
+            Vec3::Z,
+            true,
+            10.0,
+            1000.0,
+        )
+        .expect("inline editor opens");
+        assert_eq!(ed.constraint_id, 42);
+        assert_eq!(ed.channel, ConstraintChannel::Direct);
+        assert_eq!(ed.buffer, "4.00");
+        assert!(ed.select_all_on_focus);
     }
 }
