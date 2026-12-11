@@ -721,6 +721,24 @@ impl ViewportCameraState {
         })
     }
 
+    /// Active orthogonal sketch/constraint workplane:
+    /// - `Top / Bottom` (ortho): `WorkplaneKind::XY` (Blue, Normal `Z`)
+    /// - `Right / Left` (ortho): `WorkplaneKind::YZ` (Red, Normal `X`)
+    /// - `Front / Back` (ortho): `WorkplaneKind::XZ` (Green, Normal `Y`)
+    /// - Otherwise: `WorkplaneKind::Free3D`
+    pub fn active_workplane(&self) -> crate::cad_sketch::WorkplaneKind {
+        use crate::cad_sketch::WorkplaneKind;
+        if !self.orthographic {
+            return WorkplaneKind::Free3D;
+        }
+        match self.nearest_preset() {
+            Some(ViewPreset::Top | ViewPreset::Bottom) => WorkplaneKind::XY,
+            Some(ViewPreset::Right | ViewPreset::Left) => WorkplaneKind::YZ,
+            Some(ViewPreset::Front | ViewPreset::Back) => WorkplaneKind::XZ,
+            None => WorkplaneKind::Free3D,
+        }
+    }
+
     /// Active world grid plane mode (`0 = XY ground`, `1 = XZ Front/Back`, `2 = YZ Right/Left`).
     /// Free 3D view always uses `XY` ground plane; orthographic preset views dynamically align to their active plane.
     pub fn active_grid_plane_mode(&self) -> u8 {

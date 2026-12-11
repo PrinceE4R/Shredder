@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 
 use crate::cad_sketch::{
-    ConstraintAnchor, EdgeTargetRef, SketchConstraintKind, SketchData, normalize_angle_360,
-    sample_polyline_at_t,
+    ConstraintAnchor, CurvePrimitiveKind, EdgeTargetRef, SketchConstraintKind, SketchData,
+    WorkplaneKind, normalize_angle_360, sample_polyline_at_t,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -39,12 +39,32 @@ struct SolverProblem<'a> {
     fixed_vals: Vec<(f32, f32, f32, f32, f32)>,
     pin_order: Vec<usize>,
     perturb_dirs: HashMap<usize, Vec3>,
+    drag_targets: Vec<(usize, Vec3)>,
+    drag_workplane: WorkplaneKind,
+    /// Intrinsic crossing-diameter tuples `(c, a1, a2, b1, b2, equal_circle)` for active 5-pt conics.
+    active_conics: Vec<([usize; 5], bool)>,
 }
 
-/// Solves active `Fixed`, `Distance` (direct/coincident & local XYZ), and `Angle` (0..360 deg + invert)
-/// constraints simultaneously using a SolveSpace-style damped Levenberg-Marquardt exact-Jacobian solver
-/// over minimal generalized coordinates (2-DOF planar UV, 3-DOF XYZ, and 1-DOF arc-length sliding for Split pins).
 pub fn solve_sketch_constraints_lm(sketch: &mut SketchData, anchored_pts: &[usize]) {
+    solve_sketch_constraints_lm_inner(sketch, anchored_pts, &[], WorkplaneKind::Free3D);
+}
+
+/// Interactive drag solver using soft-pinning spring residuals on `drag_targets` (`w = 0.025`)
+/// so hard constraints (`w = 1.0`) remain rigid while free degrees of freedom follow the cursor.
+pub fn solve_sketch_constraints_lm_drag(
+    sketch: &mut SketchData,
+    drag_targets: &[(usize, Vec3)],
+    drag_workplane: WorkplaneKind,
+) {
+    solve_sketch_constraints_lm_inner(sketch, &[], drag_targets, drag_workplane);
+}
+
+fn solve_sketch_constraints_lm_inner(
+    sketch: &mut SketchData,
+    anchored_pts: &[usize],
+    drag_targets: &[(usize, Vec3)],
+    drag_workplane: WorkplaneKind,
+) {
     if sketch.constraints.is_empty() || sketch.points.is_empty() {
         return;
     }
@@ -68,17 +88,81 @@ pub fn solve_sketch_constraints_lm(sketch: &mut SketchData, anchored_pts: &[usiz
         }
     }
 
-    // Collect vertices referenced by active non-Fixed constraints so uninvolved points aren't needlessly perturbed.
+    // Collect vertices referenced by active constraints + touched Double-Diameter conics.
     let mut active_pts = vec![false; n_pts];
+    let mut constrained_pts = vec![false; n_pts];
     for cn in &sketch.constraints {
-        if cn.is_reference || cn.kind == SketchConstraintKind::Fixed || cn.pt_a == cn.pt_b {
+        if cn.is_reference {
             continue;
         }
-        for a_opt in [Some(cn.pt_a), Some(cn.pt_b), cn.pt_c] {
+        if cn.kind == SketchConstraintKind::Fixed {
+            if let ConstraintAnchor::Point(i) = cn.pt_a
+                && i < n_pts
+            {
+                constrained_pts[i] = true;
+            }
+            continue;
+        }
+        if cn.pt_a == cn.pt_b {
+            continue;
+        }
+        for a_opt in [Some(cn.pt_a), Some(cn.pt_b), cn.pt_c, cn.pt_d] {
             if let Some(ConstraintAnchor::Point(i)) = a_opt
                 && i < n_pts
             {
                 active_pts[i] = true;
+                constrained_pts[i] = true;
+            }
+        }
+    }
+    let mut conic_tuples: Vec<([usize; 5], bool)> = Vec::new();
+    for seg in &sketch.segments {
+        if matches!(seg.kind, CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse)
+            && seg.point_indices.len() == 5
+        {
+            let arr = [
+                seg.point_indices[0],
+                seg.point_indices[1],
+                seg.point_indices[2],
+                seg.point_indices[3],
+                seg.point_indices[4],
+            ];
+            let all_valid = arr.iter().all(|&i| i < n_pts)
+                && (0..5).all(|i| ((i + 1)..5).all(|j| arr[i] != arr[j]));
+            if all_valid {
+                conic_tuples.push((arr, seg.kind == CurvePrimitiveKind::Circle));
+            }
+        }
+    }
+    let mut active_conics: Vec<([usize; 5], bool)> = Vec::new();
+    if !conic_tuples.is_empty() {
+        let mut active_conic_flags = vec![false; conic_tuples.len()];
+        loop {
+            let mut changed = false;
+            for (ci, &(arr, _)) in conic_tuples.iter().enumerate() {
+                if active_conic_flags[ci] {
+                    continue;
+                }
+                let touched = arr
+                    .iter()
+                    .any(|&i| constrained_pts[i] || active_pts[i]);
+                if touched {
+                    active_conic_flags[ci] = true;
+                    for &i in &arr {
+                        if !active_pts[i] {
+                            active_pts[i] = true;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (ci, &entry) in conic_tuples.iter().enumerate() {
+            if active_conic_flags[ci] {
+                active_conics.push(entry);
             }
         }
     }
@@ -204,6 +288,9 @@ pub fn solve_sketch_constraints_lm(sketch: &mut SketchData, anchored_pts: &[usiz
         fixed_vals: base_vals,
         pin_order,
         perturb_dirs,
+        drag_targets: drag_targets.to_vec(),
+        drag_workplane,
+        active_conics,
     };
 
     let mut q = q0;
@@ -537,22 +624,33 @@ fn evaluate_problem(
                 let Some(pc_a) = cn.pt_c else {
                     continue;
                 };
-                if pc_a == cn.pt_a || pc_a == cn.pt_b {
-                    continue;
-                }
-                let Some(pc) = resolve_anchor(pc_a) else {
-                    continue;
+                let (u_raw, v_raw) = if let Some(pd_a) = cn.pt_d {
+                    if pc_a == pd_a {
+                        continue;
+                    }
+                    let (Some(pc), Some(pd)) = (resolve_anchor(pc_a), resolve_anchor(pd_a)) else {
+                        continue;
+                    };
+                    (
+                        [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]],
+                        [pd[0] - pc[0], pd[1] - pc[1], pd[2] - pc[2]],
+                    )
+                } else {
+                    if pc_a == cn.pt_a || pc_a == cn.pt_b {
+                        continue;
+                    }
+                    let Some(pc) = resolve_anchor(pc_a) else {
+                        continue;
+                    };
+                    (
+                        [pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]],
+                        [pc[0] - pb[0], pc[1] - pb[1], pc[2] - pb[2]],
+                    )
                 };
-                let rot_n_v3 = prob.sketch.angle_constraint_normal(
-                    cn,
-                    Vec3::new(pa[0] as f32, pa[1] as f32, pa[2] as f32),
-                    Vec3::new(pb[0] as f32, pb[1] as f32, pb[2] as f32),
-                    Vec3::new(pc[0] as f32, pc[1] as f32, pc[2] as f32),
-                    prob.ax_z,
-                );
+                let rot_n_v3 =
+                    prob.sketch
+                        .angle_constraint_normal_for_pts(cn, out_pts, prob.ax_z);
                 let rot_n = normalize3([rot_n_v3.x as f64, rot_n_v3.y as f64, rot_n_v3.z as f64]);
-                let u_raw = [pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]];
-                let v_raw = [pc[0] - pb[0], pc[1] - pb[1], pc[2] - pb[2]];
                 let u_p_vec = sub3(u_raw, scale3(rot_n, dot3(u_raw, rot_n)));
                 let v_p_vec = sub3(v_raw, scale3(rot_n, dot3(v_raw, rot_n)));
                 let lu = norm3(u_p_vec);
@@ -601,6 +699,66 @@ fn evaluate_problem(
                 }
                 let arm_scale = (0.5 * (lu + lv)).max(0.25);
                 out_r.push(err * arm_scale);
+            }
+        }
+    }
+
+    // Intrinsic Double-Diameter conic structural residuals:
+    // Center matches midpoints of both diameters, diameters intersect orthogonally,
+    // and Circles enforce equal diameter lengths cleanly without cluttering Constraints UI.
+    for &(arr, is_circle) in &prob.active_conics {
+        let [ic, ia1, ia2, ib1, ib2] = arr;
+        let pc = [out_pts[ic].x as f64, out_pts[ic].y as f64, out_pts[ic].z as f64];
+        let pa1 = [out_pts[ia1].x as f64, out_pts[ia1].y as f64, out_pts[ia1].z as f64];
+        let pa2 = [out_pts[ia2].x as f64, out_pts[ia2].y as f64, out_pts[ia2].z as f64];
+        let pb1 = [out_pts[ib1].x as f64, out_pts[ib1].y as f64, out_pts[ib1].z as f64];
+        let pb2 = [out_pts[ib2].x as f64, out_pts[ib2].y as f64, out_pts[ib2].z as f64];
+
+        let mid_a = [
+            0.5 * (pa1[0] + pa2[0]) - pc[0],
+            0.5 * (pa1[1] + pa2[1]) - pc[1],
+            0.5 * (pa1[2] + pa2[2]) - pc[2],
+        ];
+        out_r.push(dot3(mid_a, ax_x));
+        out_r.push(dot3(mid_a, ax_y));
+        if prob.plane_frame.is_none() {
+            out_r.push(dot3(mid_a, ax_z));
+        }
+
+        let mid_b = [
+            0.5 * (pb1[0] + pb2[0]) - pc[0],
+            0.5 * (pb1[1] + pb2[1]) - pc[1],
+            0.5 * (pb1[2] + pb2[2]) - pc[2],
+        ];
+        out_r.push(dot3(mid_b, ax_x));
+        out_r.push(dot3(mid_b, ax_y));
+        if prob.plane_frame.is_none() {
+            out_r.push(dot3(mid_b, ax_z));
+        }
+
+        let d1 = sub3(pa2, pa1);
+        let d2 = sub3(pb2, pb1);
+        let l1 = norm3(d1);
+        let l2 = norm3(d2);
+        let scale = l1.max(l2).max(0.1);
+        out_r.push(dot3(d1, d2) / scale);
+        if is_circle {
+            out_r.push(l1 - l2);
+        }
+    }
+
+    if !prob.drag_targets.is_empty() {
+        let vis = prob.drag_workplane.visible_world_axes();
+        let w_vis = 0.025_f64;
+        let w_depth = 0.12_f64;
+        for &(pi, tgt) in &prob.drag_targets {
+            if let Some(&cur) = out_pts.get(pi) {
+                let wx = if vis[0] { w_vis } else { w_depth };
+                let wy = if vis[1] { w_vis } else { w_depth };
+                let wz = if vis[2] { w_vis } else { w_depth };
+                out_r.push(wx * (cur.x as f64 - tgt.x as f64));
+                out_r.push(wy * (cur.y as f64 - tgt.y as f64));
+                out_r.push(wz * (cur.z as f64 - tgt.z as f64));
             }
         }
     }
@@ -919,5 +1077,197 @@ mod tests {
                 .iter()
                 .any(|sp| sp.id == split_id && sp.marks.len() == 1 && sp.split_points.contains(&p_split))
         );
+    }
+
+    #[test]
+    fn ortho_single_axis_cross_view_4pt_angle_tangency_and_negated_symmetry() {
+        use crate::cad_sketch::{ConstraintValueRef, DistanceAxisFilter, WorkplaneKind};
+
+        // 1. Multi-view single-axis constraining (XY provides dX & dY, YZ provides dZ) + duplicate guard
+        let mut sk = SketchData::default(); // None3D
+        let p0 = sk.add_point(Vec3::ZERO);
+        let p1 = sk.add_point(Vec3::new(1.0, 1.0, 1.0));
+        sk.create_fixed_constraint(p0);
+        let (cx, okx) = sk
+            .get_or_create_axis_distance_constraint(p0, p1, DistanceAxisFilter::X, WorkplaneKind::XY)
+            .unwrap();
+        assert!(okx);
+        let (cy, oky) = sk
+            .get_or_create_axis_distance_constraint(p0, p1, DistanceAxisFilter::Y, WorkplaneKind::XY)
+            .unwrap();
+        assert!(oky);
+        // Repeating Y in YZ view is blocked as duplicate on the same axis
+        let (_, dup_y) = sk
+            .get_or_create_axis_distance_constraint(p0, p1, DistanceAxisFilter::Y, WorkplaneKind::YZ)
+            .unwrap();
+        assert!(!dup_y);
+        // Adding Z in YZ view succeeds
+        let (cz, okz) = sk
+            .get_or_create_axis_distance_constraint(p0, p1, DistanceAxisFilter::Z, WorkplaneKind::YZ)
+            .unwrap();
+        assert!(okz);
+
+        sk.constraints.iter_mut().find(|c| c.id == cx).unwrap().target_x = 4.0;
+        sk.constraints.iter_mut().find(|c| c.id == cy).unwrap().target_y = 3.0;
+        sk.constraints.iter_mut().find(|c| c.id == cz).unwrap().target_z = 5.0;
+
+        // Negated Dropper link for mirror symmetry: p2.x = -p1.x = -4.0
+        let p2 = sk.add_point(Vec3::new(2.0, 0.0, 0.0));
+        let (cm, _) = sk
+            .get_or_create_axis_distance_constraint(p0, p2, DistanceAxisFilter::X, WorkplaneKind::XY)
+            .unwrap();
+        sk.constraints.iter_mut().find(|c| c.id == cm).unwrap().ref_x = Some(ConstraintValueRef {
+            source_id: cx,
+            source_channel: crate::cad_sketch::ConstraintChannel::X,
+            negated: true,
+        });
+
+        solve_sketch_constraints_lm(&mut sk, &[]);
+        let pts = sk.vec3_points();
+        assert!(pts[p1].distance(Vec3::new(4.0, 3.0, 5.0)) < 1e-3, "p1={:?}", pts[p1]);
+        assert!((pts[p2].x - (-4.0)).abs() < 1e-3, "p2.x={}", pts[p2].x);
+
+        // 2. Circle-Line Tangency via 4-pt 90° Angle + 0° Parallel 4-pt Angle on XY workplane
+        let mut st = SketchData::default();
+        let center = st.add_point(Vec3::ZERO);
+        let rim = st.add_point(Vec3::new(2.5, 2.0, 0.0));
+        let la = st.add_point(Vec3::new(3.0, -2.0, 0.0));
+        let lb = st.add_point(Vec3::new(3.0, 4.0, 0.0));
+        st.create_fixed_constraint(center);
+        st.create_fixed_constraint(la);
+        st.create_fixed_constraint(lb);
+        // Anchor rim on vertical line x=3 via dX(la, rim) = 0 and set radius perp (90 deg) via 4-pt angle
+        let (dx_id, _) = st
+            .get_or_create_axis_distance_constraint(la, rim, DistanceAxisFilter::X, WorkplaneKind::XY)
+            .unwrap();
+        st.constraints.iter_mut().find(|c| c.id == dx_id).unwrap().target_x = 0.0;
+        let (ang_t, ok_t) = st
+            .get_or_create_angle4_constraint(center, rim, la, lb, WorkplaneKind::XY)
+            .unwrap();
+        assert!(ok_t);
+        st.constraints.iter_mut().find(|c| c.id == ang_t).unwrap().target_angle_deg = 90.0;
+
+        solve_sketch_constraints_lm(&mut st, &[]);
+        let t_pts = st.vec3_points();
+        assert!(
+            t_pts[rim].distance(Vec3::new(3.0, 0.0, 0.0)) < 1e-3,
+            "tangent rim = {:?}",
+            t_pts[rim]
+        );
+
+        // 0° Parallel 4-point angle between two separate segments in XY
+        let q0 = st.add_point(Vec3::ZERO);
+        let q1 = st.add_point(Vec3::new(2.0, 0.0, 0.0));
+        let q2 = st.add_point(Vec3::new(1.0, 3.0, 0.0));
+        let q3 = st.add_point(Vec3::new(2.0, 5.0, 0.0));
+        st.create_fixed_constraint(q0);
+        st.create_fixed_constraint(q1);
+        st.create_fixed_constraint(q2);
+        let d_len = st.create_distance_constraint(q2, q3).unwrap();
+        if let Some(cn) = st.constraints.iter_mut().find(|c| c.id == d_len) {
+            cn.direct = true;
+            cn.target_direct = 4.0;
+        }
+        let (ang_par, _) = st
+            .get_or_create_angle4_constraint(q0, q1, q2, q3, WorkplaneKind::XY)
+            .unwrap();
+        st.constraints.iter_mut().find(|c| c.id == ang_par).unwrap().target_angle_deg = 0.0;
+        solve_sketch_constraints_lm(&mut st, &[]);
+        let p_pts = st.vec3_points();
+        assert!(
+            p_pts[q3].distance(Vec3::new(5.0, 3.0, 0.0)) < 1e-2,
+            "parallel end = {:?}",
+            p_pts[q3]
+        );
+    }
+
+    #[test]
+    fn soft_pinning_drag_keeps_constrained_axes_rigid() {
+        use crate::cad_sketch::{DistanceAxisFilter, WorkplaneKind};
+
+        let mut sk = SketchData::default();
+        let p0 = sk.add_point(Vec3::ZERO);
+        let p1 = sk.add_point(Vec3::new(4.0, 1.0, 0.0));
+        sk.create_fixed_constraint(p0);
+        let (cx, _) = sk
+            .get_or_create_axis_distance_constraint(p0, p1, DistanceAxisFilter::X, WorkplaneKind::XY)
+            .unwrap();
+        sk.constraints.iter_mut().find(|c| c.id == cx).unwrap().target_x = 4.0;
+
+        // Pull p1 diagonally to (9.0, 6.0, 2.0) while viewing XY:
+        // dX = 4.0 must stay rigid, Y tracks cursor ~6.0, depth Z stays ~0.0.
+        sk.points[p1] = [9.0, 6.0, 0.0];
+        solve_sketch_constraints_lm_drag(&mut sk, &[(p1, Vec3::new(9.0, 6.0, 0.0))], WorkplaneKind::XY);
+        let p1_after = Vec3::from_array(sk.points[p1]);
+        assert!((p1_after.x - 4.0).abs() < 1e-2, "dX broke under drag: x={}", p1_after.x);
+        assert!((p1_after.y - 6.0).abs() < 0.05, "free Y didn't follow cursor: y={}", p1_after.y);
+        assert!(p1_after.z.abs() < 1e-2, "depth drifted: z={}", p1_after.z);
+    }
+
+    #[test]
+    fn lm_solver_double_diameter_circle_regular_polygon_and_theta_phi() {
+        // 1. Double-Diameter Equal Circle resizes BOTH perpendicular diameters when Ø1 changes
+        let mut sc = SketchData {
+            support: crate::cad_sketch::SketchPlaneSupport::XY,
+            ..Default::default()
+        };
+        let (_, [c, a1, a2, b1, b2]) = sc
+            .create_double_diameter_circle_ellipse(
+                Vec3::new(-2.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(0.0, 2.0, 0.0),
+                true,
+                Vec3::Z,
+                WorkplaneKind::XY,
+            )
+            .unwrap();
+        sc.create_fixed_constraint(c);
+        let (d1_id, _) = sc
+            .get_or_create_axis_distance_constraint(
+                a1,
+                a2,
+                crate::cad_sketch::DistanceAxisFilter::Direct,
+                WorkplaneKind::XY,
+            )
+            .unwrap();
+        sc.constraints.iter_mut().find(|cn| cn.id == d1_id).unwrap().target_direct = 12.0;
+        solve_sketch_constraints_lm(&mut sc, &[]);
+        let pts = sc.vec3_points();
+        let l1 = pts[a2].distance(pts[a1]);
+        let l2 = pts[b2].distance(pts[b1]);
+        assert!((l1 - 12.0).abs() < 1e-3, "Ø1={l1}");
+        assert!((l2 - 12.0).abs() < 1e-3, "Circle Ø2 must equal Ø1, got {l2}");
+        assert!(((pts[a1] + pts[a2]) * 0.5).distance(pts[c]) < 1e-3);
+        assert!(((pts[b1] + pts[b2]) * 0.5).distance(pts[c]) < 1e-3);
+        assert!((pts[a2] - pts[a1]).dot(pts[b2] - pts[b1]).abs() < 1e-2);
+
+        // 2. Regular Square resizes ALL edges symmetrically when Driver Edge changes
+        let mut sr = SketchData {
+            support: crate::cad_sketch::SketchPlaneSupport::XY,
+            ..Default::default()
+        };
+        let (_, sq_pts) = sr
+            .create_regular_polygon_with_options(
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                4,
+                Vec3::Z,
+                true,
+                WorkplaneKind::XY,
+            )
+            .unwrap();
+        sr.create_fixed_constraint(sq_pts[0]);
+        let driver = sr
+            .constraints
+            .iter_mut()
+            .find(|cn| cn.kind == SketchConstraintKind::Distance)
+            .unwrap();
+        driver.target_direct = 5.0;
+        solve_sketch_constraints_lm(&mut sr, &[]);
+        let sq_w = sr.vec3_points();
+        for i in 0..4 {
+            let side = sq_w[sq_pts[i]].distance(sq_w[sq_pts[(i + 1) % 4]]);
+            assert!((side - 5.0).abs() < 1e-2, "Square side {i}={side}");
+        }
     }
 }

@@ -1,0 +1,310 @@
+================================================================================
+SHREDDER (ShredderSurfaceCAD) — Complete Project Overview, Status & AI Handoff
+================================================================================
+Generated:      2026-12-11
+Package:        shredder v27.1.0 (Release Tag: v27.1)
+Repository:     https://github.com/PrinceE4R/Shredder.git
+Base Commit:    7055439 (+ verified local working-tree implementation)
+Language/Stack: Rust (Edition 2024), Bevy 0.20, wgpu + WGSL, bevy_egui 0.43
+
+================================================================================
+1. WHAT THIS PROJECT IS TRYING TO BUILD (PRODUCT VISION)
+================================================================================
+SHREDDER (ShredderSurfaceCAD) is a native, GPU-accelerated 3D CAD & Class-A
+Surface Modeling application built from scratch in Rust on Bevy 0.20 + wgpu +
+custom WGSL shaders + bevy_egui.
+
+Instead of relying on traditional heavyweight dark-grey desktop toolkits, it
+aims to combine:
+1. A clean, ultra-modern, borderless frosted-glass pill UI design system
+   (specified in `UI_DESIGN_SPEC.txt`) with dark, low-glare studio light, and
+   dynamically derived accent palettes.
+2. Responsive real-time 3D viewport navigation (orthographic/perspective camera,
+   26-facet chamfered View Cube, anti-aliased infinite grid, HDRI reflections,
+   curvature analysis shaders like Zebra Stripes / Gaussian K / Mean H).
+3. Full 3D & planar parametric CAD sketching (arbitrary 3D sketches, Datum Planes,
+   NURBS, Rational Bezier, Fit-Point Splines, Double-Diameter Circles/Ellipses,
+   Regular Polygons, G^0..G^6 continuous Blends, non-destructive Splits/Trims,
+   Chains, Offset/Thickness, Mirror Sketches) backed by a custom Levenberg-
+   Marquardt (LM) constraint solver.
+4. Multi-stage workspace pipeline (declared in `src/view_cube.rs`):
+   - Setup Mode    [Planned]
+   - Observe Mode  [Implemented] — 3D scene inspection, selection, materials, HDRI
+   - Sketch Mode   [Implemented] — Datum Planes, 3D/planar sketching & solver
+   - Surface Mode  [Planned]     — NURBS/surface creation from sketches/rails
+   - Organic Mode  [Planned]     — Freeform / organic surface sculpting
+   - Export Mode   [Planned]     — Mesh / CAD interchange export
+   - Render Mode   [Planned]     — Offline / studio presentation rendering
+
+Up to now (v27.1), core engineering focus has been building the entire UI framework,
+3D viewport/shaders/materials/HDRI pipeline, `.shred` ZIP persistence, Datum
+Plane system, 3D parametric Sketch kernel, and Levenberg-Marquardt constraint
+solver to production-grade interactivity and stability.
+
+================================================================================
+2. CURRENT PROGRESS — WHERE WE REACHED (WORKING FEATURES)
+================================================================================
+
+A. Core App Shell, Performance & Styling (`src/main.rs`, `src/app_ui.rs`, `src/ui/`)
+--------------------------------------------------------------------------------
+- Borderless desktop window (`1440x900`, `PresentMode::AutoVsync`) with custom
+  title/top bar, SVG brand logos rasterized via `tiny-skia` (`src/svg.rs`), and
+  reactive low-power winit scheduling (`10s` focused / `60s` unfocused idle) to
+  eliminate idle CPU/GPU spin.
+- Multi-pass GPU Gaussian backdrop blur (`src/backdrop_blur.rs`,
+  `assets/shaders/backdrop_blur.wgsl`) behind docked sidebars and overlays.
+- Complete custom UI library (`src/ui/`) following `UI_DESIGN_SPEC.txt`:
+  * Fonts: `Poppins-Bold.ttf` + `egui-phosphor` Fill icons.
+  * Controls: `ShredderButton` (1:1 circle morphing 2.25x from center on hover),
+    `ShredderPillButton`, `ShredderSwitch`, `ShredderSlider` (blocks accidental
+    scroll-wheel value edits when scrolling containers), `ShredderDropdown`,
+    `ShredderTextField`, `ShredderNumberField` (Blender-style cursor wrapping at
+    screen edges during drag scrub), `ShredderCheckbox`, `ShredderRadioGroup`,
+    `ShredderColorPicker`, `ShredderDialog`, `ShredderBadge`, `ShredderToastQueue`.
+  * Themes: Standard Dark (`#000000` canvas), Low-Glare Studio Light (`#B2B8C0`
+    slate mist), and HSL-derived Dark/Light Accented palettes with live Global
+    Color Picker persistence.
+- Observe Mode left hierarchy panel: Search bar (name/type/time/date/material/flags),
+  Explorer-style Shift-range & Ctrl-toggle multi-select, inline rename, Delete key,
+  right-click context menu (Frame, Duplicate, Rename, Isolate, Show All, Delete,
+  **Mirror Sketch...**, per-object Material/View Modes/Edge/Vertex overrides).
+- Global Undo / Redo (`SceneHistory` in `src/cad_tools.rs`) & clipboard
+  Copy/Cut/Paste (`Ctrl+Z/Y/X/C/V/A`), including cross-sketch subgraph copy/paste
+  with automatic conversion between planar and 3D sketches.
+
+B. 3D Viewport, View Cube, Shaders, Materials & HDRI (`src/viewport.rs`, `src/view_cube.rs`, `src/materials.rs`, `src/hdri.rs`)
+--------------------------------------------------------------------------------
+- Camera: Default orthographic projection (`MIN_ZOOM_DISTANCE = 1e-4` to
+  `MAX_ZOOM_DISTANCE = 1e6`) with Numpad `5` / toolbar Perspective toggle,
+  Middle-Drag / `Alt+Left` roll-free Orbit, `Shift+Middle` Pan scaled accurately
+  to screen height, Wheel / `Ctrl+Middle` Zoom, Numpad `1/3/7` (`+Ctrl` flip)
+  view presets, `Home` frame object, and CW/CCW roll inverse controls.
+- Navigation gate (`ViewportInputGate`): prevents viewport pan/orbit/zoom leaks
+  over UI cards/popups while keeping dead-zone drag responsive.
+- Interactive 26-facet Chamfered View Cube + 2-row toolbar (`Display Modes`,
+  `Standard Views`, `Flip Views`, `CW/CCW`).
+- Canonical axis & grid palette (`assets/shaders/thin_grid.wgsl`, `src/viewport.rs`):
+  * Grid automatically aligns to active ortho plane (`XY`, `XZ`, `YZ`) or ground
+    `XY` in 3D view.
+  * Axis colors unified everywhere across 3D gizmos, View Cube, Workplanes, and
+    constraint badges:
+    - X = Red   `(0.84, 0.20, 0.22)`
+    - Y = Green `(0.12, 0.68, 0.34)`
+    - Z = Blue  `(0.14, 0.48, 0.90)`
+- Custom Surface Shader (`assets/shaders/cad_surface.wgsl`) & 15 Materials:
+  `Default`, `Sculpt Clay`, `Brushed Steel`, `Reflective Poly`
+  (`ReflectivePolycarbonate`), `Bronze Gold`, `Prism Silver`, `Prism Obsidian`,
+  `Emerald Gloss`, `Matte Rubber`, `Prism Glass` (translucent), `Hologram`
+  (animated translucent scanline glow shader), `Zebra Iso`, `Normal Map`,
+  `Gaussian K`, `Mean H`.
+- Startup default scene includes a `Cube` (`1.8 x 1.8 x 1.8` `PackedSolid`).
+- HDRI Engine (`src/hdri.rs`, `assets/shaders/hdri_backdrop.wgsl`):
+  8 bundled 1K `.exr` HDRIs in `assets/hdris/`, runtime OpenEXR (`.exr`) &
+  Radiance (`.hdr`) decoding, mipmapped cubemap/reflection synthesis, external
+  HDRI file linking via `rfd` with automatic fallback to default if missing,
+  and `"Only Reflections"` vs `"Full HDRI Environment"` backdrop toggle.
+
+C. Datum Planes (`src/cad_plane.rs`)
+--------------------------------------------------------------------------------
+- All-in-one parametric `DatumPlaneData` supporting FreeCAD-style `DatumPlaneAttachMode`:
+  `Auto (Smart)`, `OriginXY`, `OriginYZ`, `OriginXZ`, `ThroughPoint`,
+  `NormalToEdge`, `ThroughLineAndPoint`, `ThreePoints`, `ByTwoEdges`,
+  `TangentToSurface`.
+- Eyedropper reference picking (1–3 Vertices, Edges, or Surfaces from the scene),
+  local XYZ offset, XYZ rotation, Flip Normal, bounded plane size, `View to Plane`
+  camera alignment, and automatic visibility hiding when closing Sketch edit.
+
+D. Parametric 3D Sketch Kernel (`src/cad_sketch.rs`, `src/cad_tools.rs`, `src/cad_tools_ui.rs`)
+--------------------------------------------------------------------------------
+- Planar or 3D Sketches (`SketchPlaneSupport`): `None (3D)`, `XY`, `YZ`, `XZ`,
+  or `CustomPlane` (with live `Dependent` plane tracking vs `Independent` local
+  copy, plus `"Dependent"` live synchronization via `sync_dependent_sketches_to_planes`).
+- Drawing Tools (`DrawToolKind` + `SketchSubtool::{Draw, Select, Ruler}`):
+  1. `Points`: Places loose ungrouped Open Points without automatic grouping.
+  2. `Polyline`: Places vertices into a Polyline Point Group (group convertible
+     via `Group Settings` dropdown to `None`, `Polyline`, `Rational Bezier`,
+     `Control Pt NURBS`, `Fit Point Spline`, plus `Closed` toggle).
+  3. `Circle / Ellipse` (Unified Double-Diameter Tool):
+     Draws 5 vertices `[center, a1, a2, b1, b2]` and two crossing construction
+     diameter lines (`[a1, a2]` & `[b1, b2]`) whose cross product defines the
+     conic's 3D plane. Supports **`Circle (Equal Ø)`** checkbox (2-click in
+     planar views, 3-click plane pick in 3D) and 3-click Double-Diameter Ellipse.
+  4. `Polygon`: 3..=64-sided closed polygon (`-` / `Sides` / `+` + **`Regular
+     (Interior Angles)`** toggle that auto-generates minimal `N - 1` Dropper-linked
+     equal sides + `N - 2` interior angles).
+- Curves & NURBS Features:
+  * Rational Bezier (`Deg 1..=12`, `Auto Degree`, per-point `Weights`).
+  * Control-Pt NURBS (`Deg 1..=12`, `Auto Degree`, editable custom Knot vector,
+    `Auto Knots`, visible interactive knot diamond markers draggable like fit points).
+  * Fit-Point Spline (`BezierHandles`) with `Auto`, `Aligned`, `Free` (`Alt+Drag`)
+    Bezier handle modes.
+- Group-of-Groups & Non-Destructive Topology:
+  * **Chain (`J` / `Ctrl+G`)**: Joins mixed edges in `Chain` mode (with `G^n`
+    auto-blending across gaps) or unified `Spline` mode.
+  * **Split (`SketchSplit`)**: Multi-pass splitting of curves or existing split
+    pieces using contact pinned vertices OR off-curve perpendicular dashed
+    guidelines; supports closed-loop wrap-around splits for Circles/Ellipses/
+    Polygons (zero phantom seam pieces); toggle `SplitPiece` construction (`X`) to
+    dot & hide pieces on close. Split marks drag via `knot_drag` ignoring self-
+    vertices so they snap cleanly to Grid/Axes/Vertices/Intersections/Midpoints.
+  * **Blend (`SketchBlend`)**: Pure/point-anchored `G^0..G^6` Hermite curve bridge
+    across internal curves, closed curves, Split pieces, OR cross-sketch external
+    edges (wrapping jets smoothly on closed loops, independent per-side
+    continuity, signed tangent arm length for inverse blends, per-side Flip).
+  * **Merge (`M`)**: Merges 2 selected vertices while preserving `Circle` /
+    `Ellipse` / conic identity and translating unshared conic rim points cleanly
+    when merging centers.
+  * **Offset & Thickness (`offset_curve_targets`)**: Planar/3D curve offset using
+    a Circle's own diameter plane, the Sketch support plane, or the active View
+    normal; supports `Corner: Sharp` (mitered) and `Corner: Arc` (smooth circular
+    fillets), signed offset distance, and bidirectional `Thickness`.
+  * **Create Mirror Sketch (`CadObjectAction::CreateMirrorSketch`)**: Accessible from
+    both the Hierarchy context menu and the Sketch Editor panel; mirrors across
+    `XY`, `YZ`, `XZ`, or any scene `DatumPlane`, in `Dependent` (live-synced) or
+    `Independent` mode.
+- Viewport Snap Engine (`SnapMasks`):
+  Priority chain `Vertex (incl. World & Local Plane Origins)` -> `Intersect`
+  -> `Midpoint` -> `Grid` -> `Edge` -> `Surface` -> `Axes (X/Y/Z)` with screen-
+  space hysteresis to eliminate cursor vibration. During vertex/handle drags, all
+  points/control points across other sketches unhide temporarily for snapping.
+- Blender-Style Modal Transforms & Manipulation:
+  `G` (Grab), `S` (Scale), `R` (Rotate) with `X`/`Y`/`Z` axis lock, `Shift+X/Y/Z`
+  plane lock, AND direct numeric keyboard entry (`0..9`, `.`, `-` toggle,
+  `Backspace`, `Enter`/LMB confirm, `Esc`/RMB cancel), plus axis/center 3D Gizmo
+  and XYZ/Weight/t Inspector sliders.
+
+E. Parametric Constraint Solver (`src/constraint_solver.rs`)
+--------------------------------------------------------------------------------
+- Custom damped Levenberg-Marquardt (LM) non-linear solver (`36` max iters,
+  Cholesky `J^T J` normal equations, finite-difference Jacobian respecting
+  clamped `EdgePin` bounds and unwrapped angular branch cuts):
+  * **Fixed Position Lock** (Lock coordinate on active plane or 3D).
+  * **Distance**: `Direct` (3D distance, `0.00 = Coincident parametric snap`,
+    `Ø` Diameter or `R` Radius for Circle/Ellipse), or single-axis orthographic
+    `ΔX` / `ΔY` / `ΔZ` (local plane axes when attached to a plane; color-coded
+    X-Red, Y-Green, Z-Blue). Anchors support vertices, `WorldOrigin`, and
+    `PlaneOrigin`.
+  * **Angle**: `0°..360°` wrapping (`>360°` converts to principal angle), `Invert`
+    conjugate sweep direction; 3-pt `(A -> Corner -> C)` supports **Theta & Phi
+    separately** on distinct projection workplanes (`XY` vs `YZ` vs `XZ`); 4-pt
+    segment-to-segment angle supports Parallel (`0°/180°`), Perpendicular (`90°`),
+    and Circle/Line tangency.
+  * **Dropper Referencing (`ConstraintValueRef`)**: Eyedropper links any
+    scalar dimension/axis/angle channel to another constraint (optionally negated
+    for symmetric designs).
+  * **Intrinsic Double-Diameter Conic Equations**: Active 5-pt Circles/Ellipses
+    maintain midpoint centering, orthogonal crossing diameters, and equal diameter
+    lengths (for Circles) directly inside LM solves.
+  * **Interactive Viewport Dimensions**: Parallel offset distance bars & angle
+    arcs drag smoothly (`dim_drag`), filter by active orthographic View Cube plane,
+    and double-click to open an inline non-overlapping floating value popup.
+
+F. Project Persistence & CI/CD (`src/project_file.rs`, `.github/workflows/release.yml`)
+--------------------------------------------------------------------------------
+- `.shred` file format: ZIP archive (`shredder-project` v1, CRC32 + Deflate)
+  containing `project.json` (preferences, theme, HDRI state, workspace mode,
+  camera/display state, serialized `SketchData` & `DatumPlaneData`, `surfaces` array)
+  plus `meshes/` and `images/` asset namespaces.
+- GitHub Actions release workflow (`.github/workflows/release.yml` for `v27.1`):
+  builds & packages Windows (`x86_64-pc-windows-msvc` `.zip`) and Linux
+  (`x86_64-unknown-linux-gnu` `.tar.gz`) binaries with `assets/`.
+
+================================================================================
+3. CODEBASE ARCHITECTURE & FILE MAP
+================================================================================
+Root Files:
+- Cargo.toml                  Dependencies & dev optimization (`opt-level = 1`,
+                              deps `opt-level = 3`)
+- UI_DESIGN_SPEC.txt          Strict pixel dimensions, colors, strokes & motion rules
+- APPLICATION_INFO.txt        Original app summary created at commit 99ac26e
+- PROJECT_HANDOFF.txt         This comprehensive up-to-date project brief
+- .github/workflows/release.yml  Multi-OS CI build & GitHub Release workflow
+
+Rust Source (`src/`):
+- src/main.rs                 App boot, Bevy plugins, window, reactive Winit loop
+- src/lib.rs                  Module exports
+- src/app_ui.rs               Top bar, menus, `.shred` save/open dialogs, left Scene
+                              Objects hierarchy, right-click Context Menu (incl. Mirror)
+- src/viewport.rs             3D scene setup, camera orbit/pan/zoom, grid, picking,
+                              gizmos, and main system scheduling chain
+- src/view_cube.rs            Chamfered 3D View Cube, workspace mode definitions,
+                              top-right view/display/material/HDRI toolbar
+- src/scene_objects.rs        `CadSceneObject`, `CadObjectKind`, `CadObjectAction`,
+                              search filtering & per-object overrides
+- src/materials.rs            15 `CadMaterialKind` definitions & sphere preview renderer
+- src/hdri.rs                 EXR/HDR decoder, default & external HDRI loader, backdrop
+- src/backdrop_blur.rs        Post-3D GPU Gaussian blur render graph node for frosted UI
+- src/svg.rs                  SVG parser + `tiny-skia` straight-alpha rasterizer
+- src/cad_plane.rs            FreeCAD-style `DatumPlaneData` & 10 attachment solvers
+- src/cad_sketch.rs           Core 3D/planar Sketch data model, NURBS/Bezier/Conic/
+                              Polygon evaluation, Split/Blend/Chain/Trim/Offset/Mirror
+- src/constraint_solver.rs    Damped Levenberg-Marquardt CAD constraint solver
+- src/cad_tools.rs            Active tool state, Draft session, G/S/R modal transforms,
+                              snap engine, 3D gizmos, dimension geometry & hotkeys
+- src/cad_tools_ui.rs         Right tool cards (`Create New`, `SKETCH`, `DATUM PLANE`),
+                              Drawing/Ruler/Constraints inspector, Offset & Mirror UI,
+                              bottom bar, HUD pills & inline dimension editor
+- src/project_file.rs         `.shred` ZIP archive reader/writer & schema structs
+- src/ui/                     Custom Shredder UI kit (`theme.rs`, `button.rs`,
+                              `card.rs`, `color_picker.rs`, `dropdown.rs`, `feedback.rs`,
+                              `loader.rs`, `selection.rs`, `slider.rs`, `switch.rs`,
+                              `tabs.rs`, `text_field.rs`)
+
+Shaders & Assets (`assets/`):
+- assets/shaders/cad_surface.wgsl    Surface PBR + iridescence/hologram + curvature analysis
+- assets/shaders/thin_grid.wgsl      Anti-aliased infinite axis/grid shader
+- assets/shaders/hdri_backdrop.wgsl  Equirectangular HDRI skybox shader
+- assets/shaders/backdrop_blur.wgsl  UI Gaussian blur shader
+- assets/fonts/Poppins-Bold.ttf      Primary UI typeface
+- assets/logos/                      SVG logo & wordmark
+- assets/hdris/                      8 bundled 1K `.exr` HDRIs
+
+================================================================================
+4. WHAT IS NOT BUILT YET (NEXT FRONTIERS FOR CONTINUATION)
+================================================================================
+When continuing development, note these intentionally disabled / upcoming areas:
+1. **Surface Mode** (`WORKSPACE_MODE_ENABLED[3] == false` in `src/view_cube.rs`):
+   - Generating NURBS / B-Rep surfaces from Sketches, SplitPieces, Chains, and
+     G^n Blends (Extrude, Revolve, Loft, Sweep, Coons/Gordon/N-sided Patch,
+     Surface Trim/Split, Continuity G0..G3 combs/curvature integration).
+   - Populating the `surfaces: Vec<serde_json::Value>` field + `meshes/` ZIP
+     entries already reserved in `src/project_file.rs`.
+2. **Setup Mode, Organic Mode, Export Mode, Render Mode** (`view_cube.rs`):
+   - Export pipeline (currently placeholder toast in `src/app_ui.rs`): STL, OBJ,
+     glTF/GLB, STEP/IGES CAD export.
+   - Organic sculpting & dedicated Render Mode controls.
+3. **Sketch / Solver Refinement Opportunities**:
+   - External cross-sketch constraint references (currently cross-sketch `Blend`
+     is implemented; cross-sketch dimensions/constraints are intra-sketch + origin/
+     plane-origin anchored).
+   - Further UI polish as new surface creation tools dock into the Sketch/Surface
+     workflows.
+
+================================================================================
+5. HOW TO BUILD, TEST & VERIFY (WINDOWS MSVC / LINUX)
+================================================================================
+Important Windows Build Environment Note:
+- Compiling on Windows with `x86_64-pc-windows-msvc` requires VS Build Tools
+  `vcvars64.bat` environment initialization (or running inside a VS Developer
+  Command Prompt) so `link.exe` is on `PATH`:
+  ```bat
+  call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+  cargo test --offline
+  cargo build --offline
+  ```
+- Latest Observed Verification (2026-12-11, post-final edits):
+  * `cargo test --offline` -> **82 passed, 0 failed** (0 compiler warnings)
+  * `cargo build --offline` -> Succeeded (`dev` profile)
+  * Live executable smoke check -> `target/debug/shredder.exe` launches cleanly
+    without crash/panic.
+
+UI & Code Conventions for Contributors / AI Agents:
+- Always follow `UI_DESIGN_SPEC.txt` (no container borders on cards/dialogs/menus,
+  2 px dividers/active strokes, full pill corners `height * 0.5`, 160 ms transitions).
+- Keep Bevy `Update` systems cleanly chained around `ApplyDeferred` in
+  `src/viewport.rs` and route viewport pointer blocking through `ViewportInputGate`.
+- Ensure `WinitSettings::reactive_low_power` stays intact so the loop stays
+  event-driven when idle; request redraws explicitly via
+  `MessageWriter<RequestRedraw>` when state changes.
+- NEVER modify or rely on `guide_res/Not-For-AI` (if present locally).
+================================================================================

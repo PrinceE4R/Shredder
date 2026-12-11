@@ -216,6 +216,11 @@ pub struct CadObjectOverlays {
 pub enum CadObjectAction {
     Frame(Entity),
     Duplicate(Entity),
+    CreateMirrorSketch {
+        source: Option<Entity>,
+        plane: crate::cad_sketch::MirrorPlaneSpec,
+        dependent: bool,
+    },
     Delete(Entity),
     DeleteSelected,
     SelectAll,

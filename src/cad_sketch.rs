@@ -58,8 +58,9 @@ impl CurvePrimitiveKind {
 
     pub fn max_points(self) -> Option<usize> {
         match self {
-            Self::Line | Self::Circle => Some(2),
+            Self::Line => Some(2),
             Self::ArcThreePoint | Self::CenterArc => Some(3),
+            Self::Circle | Self::Ellipse => Some(5),
             _ => Option::None,
         }
     }
@@ -99,7 +100,7 @@ impl CurvePrimitiveKind {
         }
     }
 
-    /// Normalizes legacy kinds onto the 5 clean CAD Curve Group types.
+    /// Normalizes legacy aliases onto canonical CAD Curve Group types while preserving Circle & Ellipse.
     pub fn normalized_for_group(self, _point_count: usize) -> Self {
         match self {
             Self::Line | Self::Polyline => Self::Polyline,
@@ -107,7 +108,8 @@ impl CurvePrimitiveKind {
             Self::ArcThreePoint | Self::CenterArc | Self::ArcTwoAndMidPoint | Self::Parabola => {
                 Self::BezierNurbs
             }
-            Self::Circle | Self::Ellipse => Self::BSplineNurbs,
+            Self::Circle => Self::Circle,
+            Self::Ellipse => Self::Ellipse,
             other => other,
         }
     }
@@ -122,14 +124,15 @@ impl CurvePrimitiveKind {
 
     /// Point-count availability rules:
     /// - 1 pt : `None`, `Polyline`
-    /// - 2+pts: `None`, `Polyline`, `Rational Bezier`, `Control Pt NURBS`, `Fit Point Spline`
+    /// - 2+pts: `None`, `Polyline`, `Rational Bezier`, `Control Pt NURBS`, `Fit Point Spline`, plus `Circle`/`Ellipse` (2..=5)
     pub fn is_valid_for_count(self, point_count: usize) -> bool {
         match self {
             Self::None | Self::Polyline => point_count >= 1,
             Self::BezierNurbs | Self::BSplineNurbs | Self::BezierHandles => point_count >= 2,
-            Self::Line | Self::Circle => point_count == 2,
+            Self::Line => point_count == 2,
+            Self::Circle | Self::Ellipse => (2..=5).contains(&point_count),
             Self::ArcThreePoint | Self::CenterArc => point_count == 3,
-            Self::FitPointSpline | Self::ArcTwoAndMidPoint | Self::Parabola | Self::Ellipse => {
+            Self::FitPointSpline | Self::ArcTwoAndMidPoint | Self::Parabola => {
                 point_count >= 3
             }
         }
@@ -339,6 +342,9 @@ pub struct CurveSegment {
     pub nurbs_knots: Vec<f32>,
     /// Persistent per-point Fit Spline handle modes & offsets keyed by `point_idx`.
     pub handles: Vec<PointBezierHandle>,
+    /// Captured 3D workplane normal for non-planar-locked circles/ellipses/arcs (prevents camera billboarding).
+    #[serde(default)]
+    pub plane_normal: Option<[f32; 3]>,
     #[serde(default)]
     pub expanded: bool,
 }
@@ -357,6 +363,7 @@ impl Default for CurveSegment {
             auto_degree: false,
             nurbs_knots: Vec::new(),
             handles: Vec::new(),
+            plane_normal: Option::None,
             expanded: false,
         }
     }
@@ -807,6 +814,86 @@ impl<'de> Deserialize<'de> for ConstraintAnchor {
     }
 }
 
+/// Reference workplane context for orthographic constraints & view filtering.
+/// Matches canonical CAD orthographic axes:
+/// - `XY` (Top/Bottom): Normal = `+Z` (Blue)
+/// - `YZ` (Right/Left): Normal = `+X` (Red)
+/// - `XZ` (Front/Back): Normal = `+Y` (Green)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WorkplaneKind {
+    #[default]
+    Free3D,
+    XY,
+    YZ,
+    XZ,
+}
+
+impl WorkplaneKind {
+    pub fn normal(self) -> Vec3 {
+        match self {
+            Self::Free3D | Self::XY => Vec3::Z,
+            Self::YZ => Vec3::X,
+            Self::XZ => Vec3::Y,
+        }
+    }
+
+    pub fn from_support(support: &SketchPlaneSupport) -> Self {
+        match support {
+            SketchPlaneSupport::XY => Self::XY,
+            SketchPlaneSupport::YZ => Self::YZ,
+            SketchPlaneSupport::XZ => Self::XZ,
+            SketchPlaneSupport::None3D | SketchPlaneSupport::CustomPlane { .. } => Self::Free3D,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Free3D => "3D",
+            Self::XY => "XY",
+            Self::YZ => "YZ",
+            Self::XZ => "XZ",
+        }
+    }
+
+    pub fn view_pair_label(self) -> &'static str {
+        match self {
+            Self::Free3D => "3D View",
+            Self::XY => "XY (Top/Bottom)",
+            Self::YZ => "YZ (Right/Left)",
+            Self::XZ => "XZ (Front/Back)",
+        }
+    }
+
+    /// Returns which world axes `(X, Y, Z)` are parallel / visible in this workplane.
+    pub fn visible_world_axes(self) -> [bool; 3] {
+        match self {
+            Self::Free3D => [true, true, true],
+            Self::XY => [true, true, false],
+            Self::YZ => [false, true, true],
+            Self::XZ => [true, false, true],
+        }
+    }
+
+    /// sRGB color matching the main viewport axis colors (Blue=XY/Z, Red=YZ/X, Green=XZ/Y, Cyan=3D).
+    pub fn color_rgb(self) -> [f32; 3] {
+        match self {
+            Self::XY => [0.14, 0.48, 0.90],
+            Self::YZ => [0.84, 0.20, 0.22],
+            Self::XZ => [0.12, 0.68, 0.34],
+            Self::Free3D => [0.24, 0.88, 0.98],
+        }
+    }
+}
+
+/// Selects a single distance mode/axis channel for orthographic constraining.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DistanceAxisFilter {
+    Direct,
+    X,
+    Y,
+    Z,
+}
+
 /// Scalar channel of a parametric constraint (for instancing/referencing via Dropper).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConstraintChannel {
@@ -830,11 +917,14 @@ impl ConstraintChannel {
     }
 }
 
-/// Reference linking one constraint scalar value to another constraint's live or target value.
+/// Reference linking one constraint scalar value to another constraint's live or target value
+/// (optionally negated `= -d` for mirror symmetry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConstraintValueRef {
     pub source_id: u64,
     pub source_channel: ConstraintChannel,
+    #[serde(default)]
+    pub negated: bool,
 }
 
 /// Normalizes any angle in degrees cleanly into `[0.0, 360.0)` (`360 -> 0`, `670 -> 310`, `-30 -> 330`).
@@ -871,6 +961,12 @@ pub struct SketchConstraint {
     pub pt_a: ConstraintAnchor,
     pub pt_b: ConstraintAnchor,
     pub pt_c: Option<ConstraintAnchor>,
+    /// Optional 4th anchor (`pt_c -> pt_d`) for 4-point projected Angle between two segments `(A->B)` and `(C->D)`.
+    #[serde(default)]
+    pub pt_d: Option<ConstraintAnchor>,
+    /// Bound orthographic reference workplane (`XY` Blue, `YZ` Red, `XZ` Green, or `Free3D`).
+    #[serde(default)]
+    pub workplane: WorkplaneKind,
     /// True = constrain Euclidean distance `target_direct`; False = constrain enabled X/Y/Z axis deltas (local plane axes when attached to a plane).
     pub direct: bool,
     pub enable_x: bool,
@@ -918,6 +1014,8 @@ impl Default for SketchConstraint {
             pt_a: ConstraintAnchor::Point(0),
             pt_b: ConstraintAnchor::Point(0),
             pt_c: Option::None,
+            pt_d: Option::None,
+            workplane: WorkplaneKind::Free3D,
             direct: true,
             enable_x: true,
             enable_y: true,
@@ -943,6 +1041,65 @@ impl Default for SketchConstraint {
 }
 
 impl SketchConstraint {
+    /// Returns true if this constraint is visible & interactive inside `view_wp`.
+    /// Free 3D (`Free3D`) displays every constraint; orthographic plane views hide constraints
+    /// bound to the invisible depth axis or perpendicular projection planes.
+    pub fn is_visible_in_workplane(&self, view_wp: WorkplaneKind, in_planar_support: bool) -> bool {
+        if view_wp == WorkplaneKind::Free3D || in_planar_support {
+            return true;
+        }
+        match self.kind {
+            SketchConstraintKind::Fixed => true,
+            SketchConstraintKind::Distance => {
+                if self.direct {
+                    self.workplane == WorkplaneKind::Free3D || self.workplane == view_wp
+                } else {
+                    let vis = view_wp.visible_world_axes();
+                    (self.enable_x && vis[0])
+                        || (self.enable_y && vis[1])
+                        || (self.enable_z && vis[2])
+                }
+            }
+            SketchConstraintKind::Angle => {
+                self.workplane == WorkplaneKind::Free3D || self.workplane == view_wp
+            }
+        }
+    }
+
+    /// Returns the color-coded workplane associated with this constraint.
+    pub fn effective_workplane(&self, support: &SketchPlaneSupport) -> WorkplaneKind {
+        if self.workplane != WorkplaneKind::Free3D {
+            return self.workplane;
+        }
+        let s_wp = WorkplaneKind::from_support(support);
+        if s_wp != WorkplaneKind::Free3D {
+            return s_wp;
+        }
+        if self.kind == SketchConstraintKind::Distance && !self.direct {
+            match (self.enable_x, self.enable_y, self.enable_z) {
+                (true, _, false) if self.enable_y => return WorkplaneKind::XY,
+                (false, true, true) => return WorkplaneKind::YZ,
+                (true, false, true) => return WorkplaneKind::XZ,
+                _ => {}
+            }
+        }
+        WorkplaneKind::Free3D
+    }
+
+    /// sRGB constraint color: single-axis Distances match the main viewport X/Y/Z axis colors,
+    /// while Direct distances & Angles use their projection workplane normal color.
+    pub fn constraint_color_rgb(&self, support: &SketchPlaneSupport) -> [f32; 3] {
+        if self.kind == SketchConstraintKind::Distance && !self.direct {
+            match (self.enable_x, self.enable_y, self.enable_z) {
+                (true, false, false) => return [0.84, 0.20, 0.22],
+                (false, true, false) => return [0.12, 0.68, 0.34],
+                (false, false, true) => return [0.14, 0.48, 0.90],
+                _ => {}
+            }
+        }
+        self.effective_workplane(support).color_rgb()
+    }
+
     pub fn ref_for_channel(&self, ch: ConstraintChannel) -> Option<ConstraintValueRef> {
         match ch {
             ConstraintChannel::Direct => self.ref_direct,
@@ -974,6 +1131,74 @@ impl SketchConstraint {
     }
 }
 
+/// Reflection symmetry plane specification for Mirrored Sketches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum MirrorPlaneSpec {
+    XY,
+    YZ,
+    XZ,
+    CustomPlane {
+        plane_name: String,
+        origin: [f32; 3],
+        normal: [f32; 3],
+        #[serde(default)]
+        plane_uid: Option<u64>,
+    },
+}
+
+impl MirrorPlaneSpec {
+    pub fn origin_normal(&self) -> (Vec3, Vec3) {
+        match self {
+            Self::XY => (Vec3::ZERO, Vec3::Z),
+            Self::YZ => (Vec3::ZERO, Vec3::X),
+            Self::XZ => (Vec3::ZERO, Vec3::Y),
+            Self::CustomPlane { origin, normal, .. } => (
+                Vec3::from_array(*origin),
+                Vec3::from_array(*normal)
+                    .try_normalize()
+                    .unwrap_or(Vec3::Z),
+            ),
+        }
+    }
+
+    pub fn mirror_point(&self, p: Vec3) -> Vec3 {
+        let (o, n) = self.origin_normal();
+        p - 2.0 * (p - o).dot(n) * n
+    }
+
+    pub fn mirror_vector(&self, v: Vec3) -> Vec3 {
+        let (_, n) = self.origin_normal();
+        v - 2.0 * v.dot(n) * n
+    }
+
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::XY => "XY".to_owned(),
+            Self::YZ => "YZ".to_owned(),
+            Self::XZ => "XZ".to_owned(),
+            Self::CustomPlane { plane_name, .. } => plane_name.clone(),
+        }
+    }
+}
+
+/// Parametric mirror relationship when a Sketch mirrors another source Sketch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SketchMirrorSpec {
+    #[serde(default)]
+    pub source_uid: u64,
+    pub plane: MirrorPlaneSpec,
+    #[serde(default = "default_true_flag")]
+    pub dependent: bool,
+}
+
+/// Corner join behavior when offsetting or thickening sketch curves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OffsetCornerStyle {
+    #[default]
+    Sharp,
+    Arc,
+}
+
 /// Top-level Sketch data: planar support, vertex pool, pinned edge constraints,
 /// Curve Groups (Level 1), Group-of-Groups operators (`Chain`, `Split`, `Trim`, `Blend`),
 /// and Parametric Constraints (`Distance`, `Angle`).
@@ -992,6 +1217,8 @@ pub struct SketchData {
     pub blends: Vec<SketchBlend>,
     pub constraints: Vec<SketchConstraint>,
     pub next_segment_id: u64,
+    #[serde(default)]
+    pub mirror_source: Option<SketchMirrorSpec>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1232,14 +1459,67 @@ impl SketchData {
         }
     }
 
+    pub fn is_target_closed(&self, target: EdgeTargetRef) -> bool {
+        match self.canonical_split_host(target) {
+            EdgeTargetRef::Segment(sid) => self
+                .segments
+                .iter()
+                .find(|s| s.id == sid)
+                .is_some_and(|s| {
+                    s.closed
+                        || matches!(
+                            s.kind,
+                            CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse
+                        )
+                }),
+            EdgeTargetRef::Chain(cid) => self
+                .chains
+                .iter()
+                .find(|c| c.id == cid)
+                .is_some_and(|c| c.closed),
+            EdgeTargetRef::SplitPiece { .. } => false,
+        }
+    }
+
+    pub fn split_piece_count(&self, sp: &SketchSplit) -> usize {
+        let mark_count = sp.marks.len().max(sp.split_points.len());
+        let closed = sp.host.is_some_and(|h| self.is_target_closed(h));
+        if closed && mark_count >= 1 {
+            mark_count
+        } else {
+            mark_count + 1
+        }
+    }
+
     pub fn split_intervals_for(&self, sp: &SketchSplit, host_poly: &[Vec3]) -> Vec<(f32, f32)> {
+        let closed = sp.host.is_some_and(|h| self.is_target_closed(h));
         let mut ts: Vec<f32> = sp
             .effective_marks(&self.point_pins, &self.points, host_poly)
             .into_iter()
-            .map(|m| m.t.clamp(0.002, 0.998))
+            .map(|m| {
+                if closed {
+                    let r = m.t.rem_euclid(1.0);
+                    if r > 0.999 { 0.0 } else { r }
+                } else {
+                    m.t.clamp(0.002, 0.998)
+                }
+            })
             .collect();
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        if closed && !ts.is_empty() {
+            let mut out = Vec::with_capacity(ts.len());
+            for i in 0..ts.len() {
+                let a = ts[i];
+                let b = if i + 1 < ts.len() {
+                    ts[i + 1]
+                } else {
+                    ts[0] + 1.0
+                };
+                out.push((a, b));
+            }
+            return out;
+        }
         let mut out = Vec::with_capacity(ts.len() + 1);
         let mut prev = 0.0_f32;
         for t in ts {
@@ -1250,7 +1530,8 @@ impl SketchData {
         out
     }
 
-    fn remap_hidden_pieces(
+    fn remap_hidden_pieces_for(
+        closed: bool,
         old_ts: &[f32],
         old_hidden: &BTreeSet<usize>,
         new_ts: &[f32],
@@ -1259,6 +1540,15 @@ impl SketchData {
             return BTreeSet::new();
         }
         let intervals_from_ts = |ts: &[f32]| -> Vec<(f32, f32)> {
+            if closed && !ts.is_empty() {
+                return (0..ts.len())
+                    .map(|i| {
+                        let a = ts[i];
+                        let b = if i + 1 < ts.len() { ts[i + 1] } else { ts[0] + 1.0 };
+                        (a, b)
+                    })
+                    .collect();
+            }
             let mut out = Vec::with_capacity(ts.len() + 1);
             let mut prev = 0.0_f32;
             for &t in ts {
@@ -1273,10 +1563,11 @@ impl SketchData {
         let mut next_hidden = BTreeSet::new();
         for (new_idx, &(a, b)) in new_ivs.iter().enumerate() {
             let mid = (a + b) * 0.5;
-            if let Some(old_idx) = old_ivs
-                .iter()
-                .position(|&(oa, ob)| mid >= oa - 1e-5 && mid <= ob + 1e-5)
-                && old_hidden.contains(&old_idx)
+            let mid_wrap = mid.rem_euclid(1.0);
+            if let Some(old_idx) = old_ivs.iter().position(|&(oa, ob)| {
+                (mid >= oa - 1e-5 && mid <= ob + 1e-5)
+                    || (closed && (mid_wrap >= oa - 1e-5 && mid_wrap <= ob + 1e-5 || (mid_wrap + 1.0 >= oa - 1e-5 && mid_wrap + 1.0 <= ob + 1e-5)))
+            }) && old_hidden.contains(&old_idx)
             {
                 next_hidden.insert(new_idx);
             }
@@ -1420,22 +1711,41 @@ impl SketchData {
             let cur_marks = self.splits[s_i].effective_marks(&self.point_pins, &self.points, &poly);
             let old_ts: Vec<f32> = cur_marks.iter().map(|m| m.t).collect();
             let old_hidden = self.splits[s_i].hidden_pieces.clone();
+            let closed = self.is_target_closed(host);
 
             let mut updated_marks = cur_marks;
             for m in &mut updated_marks {
                 if !m.is_perpendicular {
                     if let Some(pin) = self.point_pins.get(&m.point_idx) {
-                        m.t = pin.t.clamp(0.005, 0.995);
+                        m.t = if closed {
+                            let r = pin.t.rem_euclid(1.0);
+                            if r > 0.999 { 0.0 } else { r }
+                        } else {
+                            pin.t.clamp(0.005, 0.995)
+                        };
+                    } else if let Some(&arr) = self.points.get(m.point_idx) {
+                        let (raw_t, _) = closest_arc_t_on_polyline(&poly, Vec3::from_array(arr));
+                        m.t = if closed {
+                            let r = raw_t.rem_euclid(1.0);
+                            if r > 0.999 { 0.0 } else { r }
+                        } else {
+                            raw_t.clamp(0.005, 0.995)
+                        };
                     }
                 } else if !m.manual_t && let Some(&arr) = self.points.get(m.point_idx) {
                     let (raw_t, _) = closest_arc_t_on_polyline(&poly, Vec3::from_array(arr));
-                    m.t = raw_t.clamp(0.005, 0.995);
+                    m.t = if closed {
+                        let r = raw_t.rem_euclid(1.0);
+                        if r > 0.999 { 0.0 } else { r }
+                    } else {
+                        raw_t.clamp(0.005, 0.995)
+                    };
                 }
             }
             updated_marks.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
             let new_ts: Vec<f32> = updated_marks.iter().map(|m| m.t).collect();
             self.splits[s_i].hidden_pieces =
-                Self::remap_hidden_pieces(&old_ts, &old_hidden, &new_ts);
+                Self::remap_hidden_pieces_for(closed, &old_ts, &old_hidden, &new_ts);
             self.splits[s_i].split_points = updated_marks.iter().map(|m| m.point_idx).collect();
             self.splits[s_i].marks = updated_marks;
         }
@@ -1455,6 +1765,7 @@ impl SketchData {
         let Some(host) = self.splits[sp_pos].host else {
             return false;
         };
+        let closed = self.is_target_closed(host);
         let poly = self.evaluate_target_raw_polyline(host, fallback_normal, 0.006);
         if poly.len() < 2 {
             return false;
@@ -1464,25 +1775,31 @@ impl SketchData {
         let old_hidden = self.splits[sp_pos].hidden_pieces.clone();
 
         let (raw_t, snapped_pos) = closest_arc_t_on_polyline(&poly, world_cursor);
-        let tc = raw_t.clamp(0.005, 0.995);
+        let tc = if closed {
+            let r = raw_t.rem_euclid(1.0);
+            if r > 0.999 { 0.0 } else { r }
+        } else {
+            raw_t.clamp(0.005, 0.995)
+        };
         let mut next_marks = cur_marks;
         let Some(mark) = next_marks.iter_mut().find(|m| m.point_idx == mark_pt_idx) else {
             return false;
         };
         mark.t = tc;
         mark.manual_t = true;
+        let is_host_ctrl = self.target_uses_point(host, mark_pt_idx);
         if !mark.is_perpendicular {
             if let Some(pin) = self.point_pins.get_mut(&mark_pt_idx) {
                 pin.t = tc;
             }
-            if let Some(slot) = self.points.get_mut(mark_pt_idx) {
+            if !is_host_ctrl && let Some(slot) = self.points.get_mut(mark_pt_idx) {
                 *slot = self.support.project_point(snapped_pos).to_array();
             }
         }
         next_marks.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
         let new_ts: Vec<f32> = next_marks.iter().map(|m| m.t).collect();
         self.splits[sp_pos].hidden_pieces =
-            Self::remap_hidden_pieces(&old_ts, &old_hidden, &new_ts);
+            Self::remap_hidden_pieces_for(closed, &old_ts, &old_hidden, &new_ts);
         self.splits[sp_pos].split_points = next_marks.iter().map(|m| m.point_idx).collect();
         self.splits[sp_pos].marks = next_marks;
         true
@@ -2026,6 +2343,7 @@ impl SketchData {
     /// leave the vertex free and create a perpendicular dashed guideline + edge split marker.
     pub fn create_split(&mut self, host: EdgeTargetRef, split_pts: &[usize], fallback_normal: Vec3) -> Option<u64> {
         let canonical = self.canonical_split_host(host);
+        let closed = self.is_target_closed(canonical);
         let poly = self.evaluate_target_raw_polyline(canonical, fallback_normal, 0.008);
         if poly.len() < 2 || split_pts.is_empty() {
             return Option::None;
@@ -2048,12 +2366,24 @@ impl SketchData {
             }
             let pos = Vec3::from_array(self.points[pi]);
             let (raw_t, closest_pt) = closest_arc_t_on_polyline(&poly, pos);
-            let tc = raw_t.clamp(0.005, 0.995);
+            let tc = if closed {
+                let r = raw_t.rem_euclid(1.0);
+                if r > 0.999 { 0.0 } else { r }
+            } else {
+                raw_t.clamp(0.005, 0.995)
+            };
             let is_ctrl = self.target_uses_point(canonical, pi);
             let dist = pos.distance(closest_pt);
-            let is_perpendicular = is_ctrl || dist > 0.08;
+            // Perimeter points already lying on closed curves (Circle/Ellipse quadrants, Polygon corners)
+            // split cleanly along the boundary without false off-curve projection or circular self-pins.
+            let on_closed_perimeter = closed && dist <= 0.08;
+            let is_perpendicular = if on_closed_perimeter {
+                false
+            } else {
+                is_ctrl || dist > 0.08
+            };
 
-            if !is_perpendicular {
+            if !is_perpendicular && !is_ctrl {
                 self.point_pins.insert(
                     pi,
                     EdgePin {
@@ -2085,7 +2415,7 @@ impl SketchData {
         next_marks.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
         next_marks.dedup_by(|a, b| a.point_idx == b.point_idx || (a.t - b.t).abs() < 1e-4);
         let new_ts: Vec<f32> = next_marks.iter().map(|m| m.t).collect();
-        let next_hidden = Self::remap_hidden_pieces(&old_ts, &old_hidden, &new_ts);
+        let next_hidden = Self::remap_hidden_pieces_for(closed, &old_ts, &old_hidden, &new_ts);
         let sp_pts: Vec<usize> = next_marks.iter().map(|m| m.point_idx).collect();
 
         if let Some(idx) = existing_idx {
@@ -2139,9 +2469,10 @@ impl SketchData {
             if kept_marks.is_empty() {
                 self.splits.remove(idx);
             } else {
+                let closed = self.splits[idx].host.is_some_and(|h| self.is_target_closed(h));
                 let new_ts: Vec<f32> = kept_marks.iter().map(|m| m.t).collect();
                 self.splits[idx].hidden_pieces =
-                    Self::remap_hidden_pieces(&old_ts, &old_hidden, &new_ts);
+                    Self::remap_hidden_pieces_for(closed, &old_ts, &old_hidden, &new_ts);
                 self.splits[idx].split_points = kept_marks.iter().map(|m| m.point_idx).collect();
                 self.splits[idx].marks = kept_marks;
                 idx += 1;
@@ -2237,7 +2568,8 @@ impl SketchData {
         Some(id)
     }
 
-    /// Creates a **Unified Blend** directly from two selected curves by picking the closest endpoints (`0.0` or `1.0`).
+    /// Creates a **Unified Blend** directly from two selected curves by picking the closest endpoints
+    /// (for open curves) or the closest perimeter sample toward the partner curve (for closed loops/circles).
     pub fn create_blend_between_edges(
         &mut self,
         edge_a: EdgeTargetRef,
@@ -2253,9 +2585,25 @@ impl SketchData {
         if poly_a.len() < 2 || poly_b.len() < 2 {
             return Option::None;
         }
-        let cands_a = [(0.0_f32, poly_a[0]), (1.0_f32, *poly_a.last().unwrap())];
-        let cands_b = [(0.0_f32, poly_b[0]), (1.0_f32, *poly_b.last().unwrap())];
-        let mut best = (f32::INFINITY, 1.0_f32, 0.0_f32);
+        let closed_a = self.is_target_closed(edge_a);
+        let closed_b = self.is_target_closed(edge_b);
+        let samples_for = |poly: &[Vec3], closed: bool| -> Vec<(f32, Vec3)> {
+            if !closed {
+                return vec![(0.0_f32, poly[0]), (1.0_f32, *poly.last().unwrap())];
+            }
+            let step = (poly.len() / 16).max(1);
+            let mut v = Vec::new();
+            let mut cum = arc_lengths_of(poly);
+            let total = cum.pop().unwrap_or(1.0).max(1e-6);
+            let full_cum = arc_lengths_of(poly);
+            for i in (0..poly.len()).step_by(step) {
+                v.push(((full_cum[i] / total).clamp(0.0, 0.999), poly[i]));
+            }
+            v
+        };
+        let cands_a = samples_for(&poly_a, closed_a);
+        let cands_b = samples_for(&poly_b, closed_b);
+        let mut best = (f32::INFINITY, 0.0_f32, 0.0_f32);
         for &(ta, pa) in &cands_a {
             for &(tb, pb) in &cands_b {
                 let d = pa.distance(pb);
@@ -2395,15 +2743,17 @@ impl SketchData {
         fallback_normal: Vec3,
         max_dist: f32,
     ) -> Option<(EdgeTargetRef, EdgeTargetRef)> {
+        let valid_edges = self.addressable_edges();
         let find_one = |pi: usize, exclude: Option<EdgeTargetRef>| -> Option<EdgeTargetRef> {
             if let Some(pin) = self.point_pins.get(&pi)
                 && exclude != Some(pin.target)
+                && valid_edges.contains(&pin.target)
             {
                 return Some(pin.target);
             }
             let wp = Vec3::from_array(*self.points.get(pi)?);
             let mut best: Option<(f32, EdgeTargetRef)> = Option::None;
-            for tgt in self.addressable_edges() {
+            for &tgt in &valid_edges {
                 if exclude == Some(tgt) {
                     continue;
                 }
@@ -2430,7 +2780,7 @@ impl SketchData {
             out.push(EdgeTargetRef::Chain(ch.id));
         }
         for sp in &self.splits {
-            let count = sp.split_points.len() + 1;
+            let count = self.split_piece_count(sp);
             for piece_idx in 0..count {
                 if !sp.hidden_pieces.contains(&piece_idx) {
                     out.push(EdgeTargetRef::SplitPiece {
@@ -2696,6 +3046,7 @@ impl SketchData {
             Vec::new()
         };
         let id = self.alloc_id();
+        let captured_n = self.support.frame().map(|(_, _, _, n)| n.normalize_or_zero().to_array());
         self.segments.push(CurveSegment {
             id,
             kind,
@@ -2703,13 +3054,748 @@ impl SketchData {
             closed: eff_closed,
             weights,
             handles,
+            plane_normal: captured_n,
             expanded: true,
             ..Default::default()
         });
         true
     }
 
+    /// Creates a 3D-anchored Circle segment (`Center`, `RimPoint`) locked to `plane_normal`
+    /// so orbiting the camera never rotates/billboards the circle.
+    pub fn create_circle_segment(
+        &mut self,
+        center_world: Vec3,
+        rim_world: Vec3,
+        plane_normal: Vec3,
+    ) -> Option<(u64, usize, usize)> {
+        let p0 = self.add_point(center_world);
+        let p1 = self.add_point(rim_world);
+        let n = if let Some((_, _, _, sn)) = self.support.frame() {
+            sn.normalize_or_zero()
+        } else if plane_normal.length_squared() > 1e-6 {
+            plane_normal.normalize()
+        } else {
+            Vec3::Z
+        };
+        let id = self.alloc_id();
+        self.segments.push(CurveSegment {
+            id,
+            kind: CurvePrimitiveKind::Circle,
+            point_indices: vec![p0, p1],
+            closed: false,
+            weights: vec![1.0, 1.0],
+            plane_normal: Some(n.to_array()),
+            expanded: true,
+            ..Default::default()
+        });
+        Some((id, p0, p1))
+    }
+
+    /// Creates a 3D-anchored Ellipse segment (`Center`, `MajorPoint`, `MinorPoint`) locked to `plane_normal`
+    /// and automatically constrains `MinorPoint` 90 deg perpendicular to `MajorPoint` around `Center`.
+    pub fn create_ellipse_segment(
+        &mut self,
+        center_world: Vec3,
+        major_world: Vec3,
+        minor_world: Vec3,
+        plane_normal: Vec3,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, usize, usize, usize)> {
+        let n = if let Some((_, _, _, sn)) = self.support.frame() {
+            sn.normalize_or_zero()
+        } else if plane_normal.length_squared() > 1e-6 {
+            plane_normal.normalize()
+        } else {
+            Vec3::Z
+        };
+        let u_raw = major_world - center_world;
+        let u = (u_raw - n * u_raw.dot(n)).normalize_or_zero();
+        let v_perp = if u.length_squared() > 1e-6 {
+            n.cross(u).normalize_or_zero()
+        } else {
+            Vec3::ZERO
+        };
+        let minor_clean = if v_perp.length_squared() > 1e-6 {
+            let signed_b = (minor_world - center_world).dot(v_perp);
+            let b_mag = signed_b.abs().max(1e-3);
+            let sign = if signed_b >= 0.0 { 1.0 } else { -1.0 };
+            center_world + v_perp * (b_mag * sign)
+        } else {
+            minor_world
+        };
+        let p0 = self.add_point(center_world);
+        let p1 = self.add_point(major_world);
+        let p2 = self.add_point(minor_clean);
+        let id = self.alloc_id();
+        self.segments.push(CurveSegment {
+            id,
+            kind: CurvePrimitiveKind::Ellipse,
+            point_indices: vec![p0, p1, p2],
+            closed: false,
+            weights: vec![1.0, 1.0, 1.0],
+            plane_normal: Some(n.to_array()),
+            expanded: true,
+            ..Default::default()
+        });
+        let eff_wp = if workplane != WorkplaneKind::Free3D {
+            workplane
+        } else {
+            WorkplaneKind::from_support(&self.support)
+        };
+        if let Some((cid, true)) = self.get_or_create_angle_constraint_on(p1, p0, p2, eff_wp)
+            && let Some(cn) = self.constraints.iter_mut().find(|c| c.id == cid)
+        {
+            cn.ref_normal = Some(n.to_array());
+            if (cn.target_angle_deg - 90.0).abs() <= 45.0 || (cn.target_angle_deg - 270.0).abs() <= 45.0 {
+                cn.target_angle_deg = if (cn.target_angle_deg - 270.0).abs() < (cn.target_angle_deg - 90.0).abs() {
+                    270.0
+                } else {
+                    90.0
+                };
+            }
+        }
+        Some((id, p0, p1, p2))
+    }
+
+    pub fn create_double_diameter_circle_ellipse(
+        &mut self,
+        p_a1: Vec3,
+        p_a2: Vec3,
+        p_b_extent: Vec3,
+        equal_circle: bool,
+        plane_normal_hint: Vec3,
+        _workplane: WorkplaneKind,
+    ) -> Option<(u64, [usize; 5])> {
+        let a1_w = self.support.project_point(p_a1);
+        let a2_w = self.support.project_point(p_a2);
+        let d1 = a2_w - a1_w;
+        let len1 = d1.length();
+        if len1 < 1e-4 {
+            return Option::None;
+        }
+        let center_w = (a1_w + a2_w) * 0.5;
+        let u = d1 / len1;
+        let r1 = len1 * 0.5;
+
+        let n = if let Some((_, _, _, sn)) = self.support.frame() {
+            sn.normalize_or_zero()
+        } else {
+            let b_raw = p_b_extent - center_w;
+            let cross = u.cross(b_raw);
+            if cross.length_squared() > 1e-6 {
+                cross.normalize()
+            } else if plane_normal_hint.length_squared() > 1e-6 {
+                plane_normal_hint.normalize()
+            } else {
+                Vec3::Z
+            }
+        };
+        let v_perp = n
+            .cross(u)
+            .try_normalize()
+            .unwrap_or_else(|| {
+                let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                alt.cross(u).normalize()
+            });
+
+        let (b1_w, b2_w) = if equal_circle {
+            (center_w - v_perp * r1, center_w + v_perp * r1)
+        } else {
+            let b_proj = self.support.project_point(p_b_extent);
+            let signed_b = (b_proj - center_w).dot(v_perp);
+            let r2 = signed_b.abs().max(1e-3);
+            let sign = if signed_b >= 0.0 { 1.0 } else { -1.0 };
+            (
+                center_w - v_perp * (r2 * sign),
+                center_w + v_perp * (r2 * sign),
+            )
+        };
+
+        let pt_c = self.add_point(center_w);
+        let pt_a1 = self.add_point(a1_w);
+        let pt_a2 = self.add_point(a2_w);
+        let pt_b1 = self.add_point(b1_w);
+        let pt_b2 = self.add_point(b2_w);
+
+        let id = self.alloc_id();
+        self.segments.push(CurveSegment {
+            id,
+            kind: if equal_circle {
+                CurvePrimitiveKind::Circle
+            } else {
+                CurvePrimitiveKind::Ellipse
+            },
+            point_indices: vec![pt_c, pt_a1, pt_a2, pt_b1, pt_b2],
+            closed: false,
+            weights: vec![1.0; 5],
+            plane_normal: Some(n.to_array()),
+            expanded: true,
+            ..Default::default()
+        });
+        // Add the two crossing Diameter construction line segments defining the conic plane.
+        let d1_id = self.alloc_id();
+        self.segments.push(CurveSegment {
+            id: d1_id,
+            kind: CurvePrimitiveKind::Line,
+            point_indices: vec![pt_a1, pt_a2],
+            is_construction: true,
+            weights: vec![1.0, 1.0],
+            plane_normal: Some(n.to_array()),
+            expanded: false,
+            ..Default::default()
+        });
+        let d2_id = self.alloc_id();
+        self.segments.push(CurveSegment {
+            id: d2_id,
+            kind: CurvePrimitiveKind::Line,
+            point_indices: vec![pt_b1, pt_b2],
+            is_construction: true,
+            weights: vec![1.0, 1.0],
+            plane_normal: Some(n.to_array()),
+            expanded: false,
+            ..Default::default()
+        });
+        Some((id, [pt_c, pt_a1, pt_a2, pt_b1, pt_b2]))
+    }
+
+    pub fn conic_diameter_radius_pairs(&self, seg_id: u64) -> Vec<(String, bool, usize, usize)> {
+        let Some(seg) = self.segments.iter().find(|s| s.id == seg_id) else {
+            return Vec::new();
+        };
+        if !matches!(
+            seg.kind,
+            CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse
+        ) {
+            return Vec::new();
+        }
+        let p = &seg.point_indices;
+        match p.len() {
+            2 => vec![("R (Radius)".to_owned(), false, p[0], p[1])],
+            3 => vec![
+                ("R1 (Major)".to_owned(), false, p[0], p[1]),
+                ("R2 (Minor)".to_owned(), false, p[0], p[2]),
+            ],
+            4 => vec![
+                ("Ø1 (Dia 1)".to_owned(), true, p[0], p[1]),
+                ("Ø2 (Dia 2)".to_owned(), true, p[2], p[3]),
+            ],
+            5 => vec![
+                ("Ø1 (Dia 1)".to_owned(), true, p[1], p[2]),
+                ("R1 (Rad 1)".to_owned(), false, p[0], p[2]),
+                ("Ø2 (Dia 2)".to_owned(), true, p[3], p[4]),
+                ("R2 (Rad 2)".to_owned(), false, p[0], p[4]),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns `Some(true)` if `(a, b)` matches a conic Diameter pair, `Some(false)` for a Radius pair.
+    pub fn is_diameter_pair(&self, a: ConstraintAnchor, b: ConstraintAnchor) -> Option<bool> {
+        let (ConstraintAnchor::Point(ia), ConstraintAnchor::Point(ib)) = (a, b) else {
+            return Option::None;
+        };
+        let same_pair = |x: usize, y: usize| (ia == x && ib == y) || (ia == y && ib == x);
+        for seg in &self.segments {
+            if !matches!(
+                seg.kind,
+                CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse
+            ) {
+                continue;
+            }
+            let p = &seg.point_indices;
+            match p.len() {
+                2 if same_pair(p[0], p[1]) => return Some(false),
+                3 if same_pair(p[0], p[1]) || same_pair(p[0], p[2]) => return Some(false),
+                4 => {
+                    if same_pair(p[0], p[1]) || same_pair(p[2], p[3]) {
+                        return Some(true);
+                    }
+                }
+                5 => {
+                    if same_pair(p[1], p[2]) || same_pair(p[3], p[4]) {
+                        return Some(true);
+                    }
+                    if same_pair(p[0], p[1])
+                        || same_pair(p[0], p[2])
+                        || same_pair(p[0], p[3])
+                        || same_pair(p[0], p[4])
+                    {
+                        return Some(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option::None
+    }
+
+    /// Creates a regular closed N-gon (`3..=64` vertices) around `center_world` with first vertex at
+    /// `first_vertex_world` on `plane_normal`, returning `(seg_id, created_point_indices)` as a standard
+    /// closed `Polyline` Point Group.
+    pub fn create_regular_polygon(
+        &mut self,
+        center_world: Vec3,
+        first_vertex_world: Vec3,
+        sides: usize,
+        plane_normal: Vec3,
+    ) -> Option<(u64, Vec<usize>)> {
+        self.create_regular_polygon_with_options(
+            center_world,
+            first_vertex_world,
+            sides,
+            plane_normal,
+            false,
+            WorkplaneKind::Free3D,
+        )
+    }
+
+    /// Creates a closed N-gon (`3..=64`) and optionally applies exact minimal equal-side & interior-angle
+    /// regular polygon constraints (`N - 1` equal sides + `N - 2` interior angles).
+    pub fn create_regular_polygon_with_options(
+        &mut self,
+        center_world: Vec3,
+        first_vertex_world: Vec3,
+        sides: usize,
+        plane_normal: Vec3,
+        apply_regular_constraints: bool,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, Vec<usize>)> {
+        let count = sides.clamp(3, 64);
+        let n = if let Some((_, _, _, sn)) = self.support.frame() {
+            sn.normalize_or_zero()
+        } else if plane_normal.length_squared() > 1e-6 {
+            plane_normal.normalize()
+        } else {
+            Vec3::Z
+        };
+        let radial = first_vertex_world - center_world;
+        let in_plane = radial - n * radial.dot(n);
+        let radius = in_plane.length();
+        if radius < 1e-5 {
+            return Option::None;
+        }
+        let u = in_plane / radius;
+        let v = n.cross(u).normalize_or_zero();
+        if v.length_squared() < 1e-6 {
+            return Option::None;
+        }
+        let mut pts = Vec::with_capacity(count);
+        for k in 0..count {
+            let th = std::f32::consts::TAU * (k as f32 / count as f32);
+            let wp = center_world + (u * th.cos() + v * th.sin()) * radius;
+            pts.push(self.add_point(wp));
+        }
+        let id = self.alloc_id();
+        self.segments.push(CurveSegment {
+            id,
+            kind: CurvePrimitiveKind::Polyline,
+            point_indices: pts.clone(),
+            closed: true,
+            weights: vec![1.0; count],
+            plane_normal: Some(n.to_array()),
+            expanded: true,
+            ..Default::default()
+        });
+        if apply_regular_constraints && count >= 3 {
+            let eff_wp = if workplane != WorkplaneKind::Free3D {
+                workplane
+            } else {
+                WorkplaneKind::from_support(&self.support)
+            };
+            let interior_deg = 180.0 * (count as f32 - 2.0) / (count as f32);
+            // Side 0 length drives Sides 1..(N-2) via Dropper reference link (`N - 1` edge constraints)
+            let driver_id = self
+                .get_or_create_axis_distance_constraint(
+                    pts[0],
+                    pts[1],
+                    DistanceAxisFilter::Direct,
+                    eff_wp,
+                )
+                .map(|(cid, _)| cid);
+            for i in 1..(count - 1) {
+                if let Some((eid, _)) = self.get_or_create_axis_distance_constraint(
+                    pts[i],
+                    pts[i + 1],
+                    DistanceAxisFilter::Direct,
+                    eff_wp,
+                ) && let Some(d_id) = driver_id
+                    && let Some(cn) = self.constraints.iter_mut().find(|c| c.id == eid)
+                {
+                    cn.ref_direct = Some(ConstraintValueRef {
+                        source_id: d_id,
+                        source_channel: ConstraintChannel::Direct,
+                        negated: false,
+                    });
+                }
+            }
+            // Interior angles at vertices 1..(N-1) (`N - 2` constraints total = `2N - 3` exact rigid DoFs)
+            for k in 1..(count - 1) {
+                let prev = pts[k - 1];
+                let curr = pts[k];
+                let next = pts[k + 1];
+                if let Some((aid, true)) =
+                    self.get_or_create_angle_constraint_on(next, curr, prev, eff_wp)
+                    && let Some(cn) = self.constraints.iter_mut().find(|c| c.id == aid)
+                {
+                    cn.ref_normal = Some(n.to_array());
+                    cn.target_angle_deg = interior_deg;
+                }
+            }
+        }
+        Some((id, pts))
+    }
+
+    /// Creates a mirrored clone of this Sketch across `plane`, optionally linked parametrically via `mirror_source`.
+    pub fn mirrored_clone(
+        &self,
+        plane: &MirrorPlaneSpec,
+        source_uid: u64,
+        dependent: bool,
+    ) -> Self {
+        let mut out = self.clone();
+        out.support = match &self.support {
+            SketchPlaneSupport::None3D => SketchPlaneSupport::None3D,
+            SketchPlaneSupport::XY => SketchPlaneSupport::XY,
+            SketchPlaneSupport::YZ => SketchPlaneSupport::YZ,
+            SketchPlaneSupport::XZ => SketchPlaneSupport::XZ,
+            SketchPlaneSupport::CustomPlane {
+                plane_name,
+                origin,
+                u_axis,
+                v_axis,
+                normal,
+                plane_uid,
+                dependent: sup_dep,
+            } => SketchPlaneSupport::CustomPlane {
+                plane_name: plane_name.clone(),
+                origin: plane.mirror_point(Vec3::from_array(*origin)).to_array(),
+                u_axis: plane.mirror_vector(Vec3::from_array(*u_axis)).to_array(),
+                v_axis: plane.mirror_vector(Vec3::from_array(*v_axis)).to_array(),
+                normal: plane.mirror_vector(Vec3::from_array(*normal)).to_array(),
+                plane_uid: *plane_uid,
+                dependent: *sup_dep,
+            },
+        };
+        for pt in &mut out.points {
+            *pt = plane.mirror_point(Vec3::from_array(*pt)).to_array();
+        }
+        for seg in &mut out.segments {
+            if let Some(pn) = seg.plane_normal {
+                seg.plane_normal = Some(plane.mirror_vector(Vec3::from_array(pn)).to_array());
+            }
+            for h in &mut seg.handles {
+                h.in_offset = plane.mirror_vector(Vec3::from_array(h.in_offset)).to_array();
+                h.out_offset = plane.mirror_vector(Vec3::from_array(h.out_offset)).to_array();
+            }
+        }
+        for ch in &mut out.chains {
+            for h in &mut ch.spline_handles {
+                h.in_offset = plane.mirror_vector(Vec3::from_array(h.in_offset)).to_array();
+                h.out_offset = plane.mirror_vector(Vec3::from_array(h.out_offset)).to_array();
+            }
+        }
+        for cn in &mut out.constraints {
+            cn.fixed_pos = plane.mirror_point(Vec3::from_array(cn.fixed_pos)).to_array();
+            if let Some(rn) = cn.ref_normal {
+                // Reverse plane normal on mirror so CCW angle orientation flips identically with reflection
+                cn.ref_normal = Some((-plane.mirror_vector(Vec3::from_array(rn))).to_array());
+            }
+            if !cn.direct && cn.kind == SketchConstraintKind::Distance {
+                let delta = plane.mirror_vector(Vec3::new(cn.target_x, cn.target_y, cn.target_z));
+                cn.target_x = delta.x;
+                cn.target_y = delta.y;
+                cn.target_z = delta.z;
+            }
+        }
+        for bl in &mut out.blends {
+            if let Some(ref mut ext) = bl.ext_a {
+                for p in &mut ext.cached_polyline {
+                    *p = plane.mirror_point(Vec3::from_array(*p)).to_array();
+                }
+            }
+            if let Some(ref mut ext) = bl.ext_b {
+                for p in &mut ext.cached_polyline {
+                    *p = plane.mirror_point(Vec3::from_array(*p)).to_array();
+                }
+            }
+        }
+        out.mirror_source = Some(SketchMirrorSpec {
+            source_uid,
+            plane: plane.clone(),
+            dependent,
+        });
+        out
+    }
+
+    /// Offsets or thickens selected curve targets (or all non-construction curves if `targets` is empty).
+    /// Circles automatically use their own diameter-defined plane; planar/3D curves use support frame or `fallback_normal`.
+    pub fn offset_curve_targets(
+        &mut self,
+        targets: &[EdgeTargetRef],
+        distance: f32,
+        style: OffsetCornerStyle,
+        thickness_both_sides: bool,
+        fallback_normal: Vec3,
+    ) -> Vec<u64> {
+        if distance.abs() < 1e-4 && !thickness_both_sides {
+            return Vec::new();
+        }
+        let target_list: Vec<EdgeTargetRef> = if targets.is_empty() {
+            self.addressable_edges()
+        } else {
+            targets.to_vec()
+        };
+        let mut created_ids = Vec::new();
+
+        for tgt in target_list {
+            let support_n = self.support.frame().map(|(_, _, _, n)| n.normalize_or_zero());
+            let mut conic_center_radii: Option<(Vec3, Vec3, Vec3, Vec3, bool, f32, f32)> =
+                Option::None;
+            let mut curve_normal = support_n.unwrap_or_else(|| fallback_normal.normalize_or_zero());
+
+            if let EdgeTargetRef::Segment(sid) = tgt
+                && let Some(seg) = self.segments.iter().find(|s| s.id == sid)
+            {
+                let pts_w = self.vec3_points();
+                if matches!(
+                    seg.kind,
+                    CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse
+                ) {
+                    if seg.point_indices.len() >= 5 {
+                        let c = pts_w[seg.point_indices[0]];
+                        let a1 = pts_w[seg.point_indices[1]];
+                        let a2 = pts_w[seg.point_indices[2]];
+                        let b1 = pts_w[seg.point_indices[3]];
+                        let b2 = pts_w[seg.point_indices[4]];
+                        let u_half = (a2 - a1) * 0.5;
+                        let v_half = (b2 - b1) * 0.5;
+                        let ra = u_half.length();
+                        let cr = u_half.cross(v_half);
+                        if let Some(cn) = cr.try_normalize() {
+                            curve_normal = cn;
+                        } else if let Some(pn) = seg.plane_normal.map(Vec3::from_array)
+                            && pn.length_squared() > 1e-6
+                        {
+                            curve_normal = pn.normalize();
+                        }
+                        if seg.kind == CurvePrimitiveKind::Circle && ra > 1e-4 {
+                            let u = u_half / ra;
+                            let v = curve_normal.cross(u).normalize();
+                            conic_center_radii = Some((c, u, v, curve_normal, true, ra, ra));
+                        }
+                    } else if seg.point_indices.len() == 2 && seg.kind == CurvePrimitiveKind::Circle
+                    {
+                        let c = pts_w[seg.point_indices[0]];
+                        let rim = pts_w[seg.point_indices[1]];
+                        let rv = rim - c;
+                        let ra = rv.length();
+                        if let Some(pn) = seg.plane_normal.map(Vec3::from_array)
+                            && pn.length_squared() > 1e-6
+                        {
+                            curve_normal = pn.normalize();
+                        }
+                        if ra > 1e-4 {
+                            let u = rv / ra;
+                            let v = curve_normal.cross(u).normalize_or_zero();
+                            conic_center_radii = Some((c, u, v, curve_normal, true, ra, ra));
+                        }
+                    }
+                } else if let Some(pn) = seg.plane_normal.map(Vec3::from_array)
+                    && pn.length_squared() > 1e-6
+                    && support_n.is_none()
+                {
+                    curve_normal = pn.normalize();
+                }
+            }
+            if curve_normal.length_squared() < 1e-6 {
+                curve_normal = Vec3::Z;
+            }
+
+            // Concentric exact Circle offset
+            if let Some((c, u, _v, n, true, r, _)) = conic_center_radii {
+                let offsets: Vec<f32> = if thickness_both_sides {
+                    let ad = distance.abs().max(0.05);
+                    vec![ad, -ad]
+                } else {
+                    vec![distance]
+                };
+                for off_d in offsets {
+                    let nr = r + off_d;
+                    if nr > 1e-3 {
+                        let a1 = c - u * nr;
+                        let a2 = c + u * nr;
+                        let b_ext = c + n.cross(u).normalize_or_zero() * nr;
+                        if let Some((cid, _)) = self.create_double_diameter_circle_ellipse(
+                            a1,
+                            a2,
+                            b_ext,
+                            true,
+                            n,
+                            WorkplaneKind::Free3D,
+                        ) {
+                            created_ids.push(cid);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let poly = self.evaluate_target_raw_polyline(tgt, curve_normal, 0.01);
+            if poly.len() < 2 {
+                continue;
+            }
+            let closed = self.is_target_closed(tgt)
+                || poly
+                    .first()
+                    .zip(poly.last())
+                    .is_some_and(|(a, b)| a.distance_squared(*b) < 1e-6);
+
+            if thickness_both_sides {
+                let ad = distance.abs().max(0.05);
+                if closed {
+                    for sd in [ad, -ad] {
+                        let off = offset_polyline_in_plane(&poly, true, curve_normal, sd, style);
+                        if off.len() >= 3
+                            && let Some(sid) =
+                                self.add_polyline_curve(&off, true, Some(curve_normal))
+                        {
+                            created_ids.push(sid);
+                        }
+                    }
+                } else {
+                    let pos = offset_polyline_in_plane(&poly, false, curve_normal, ad, style);
+                    let neg = offset_polyline_in_plane(&poly, false, curve_normal, -ad, style);
+                    if pos.len() >= 2 && neg.len() >= 2 {
+                        let mut loop_pts = pos.clone();
+                        if style == OffsetCornerStyle::Arc {
+                            let c_end = *poly.last().unwrap();
+                            let t_end = (c_end - poly[poly.len() - 2]).normalize_or_zero();
+                            append_cap_arc(
+                                &mut loop_pts,
+                                c_end,
+                                *pos.last().unwrap(),
+                                *neg.last().unwrap(),
+                                curve_normal,
+                                Some(t_end),
+                            );
+                        }
+                        for p in neg.into_iter().rev() {
+                            if loop_pts.last().is_none_or(|q| q.distance_squared(p) > 1e-8) {
+                                loop_pts.push(p);
+                            }
+                        }
+                        if style == OffsetCornerStyle::Arc {
+                            let c_start = poly[0];
+                            let t_start = (poly[0] - poly[1]).normalize_or_zero();
+                            let n_start = loop_pts.last().copied().unwrap();
+                            let p_start = pos[0];
+                            append_cap_arc(
+                                &mut loop_pts,
+                                c_start,
+                                n_start,
+                                p_start,
+                                curve_normal,
+                                Some(t_start),
+                            );
+                        }
+                        if loop_pts.len() >= 3
+                            && let Some(sid) =
+                                self.add_polyline_curve(&loop_pts, true, Some(curve_normal))
+                        {
+                            created_ids.push(sid);
+                        }
+                    }
+                }
+            } else {
+                let off = offset_polyline_in_plane(&poly, closed, curve_normal, distance, style);
+                let min_len = if closed { 3 } else { 2 };
+                if off.len() >= min_len
+                    && let Some(sid) = self.add_polyline_curve(&off, closed, Some(curve_normal))
+                {
+                    created_ids.push(sid);
+                }
+            }
+        }
+        created_ids
+    }
+
+    fn add_polyline_curve(
+        &mut self,
+        pts_in: &[Vec3],
+        closed: bool,
+        plane_normal: Option<Vec3>,
+    ) -> Option<u64> {
+        let mut pts = Vec::with_capacity(pts_in.len());
+        for &p in pts_in {
+            if pts.last().is_none_or(|q: &Vec3| q.distance_squared(p) > 1e-8) {
+                pts.push(p);
+            }
+        }
+        if closed
+            && pts.len() >= 2
+            && pts[0].distance_squared(*pts.last().unwrap()) < 1e-8
+        {
+            pts.pop();
+        }
+        let min_pts = if closed { 3 } else { 2 };
+        if pts.len() < min_pts {
+            return Option::None;
+        }
+        let mut indices = Vec::with_capacity(pts.len());
+        for p in pts {
+            let proj = self.support.project_point(p);
+            indices.push(self.add_point(proj));
+        }
+        let w = vec![1.0; indices.len()];
+        let id = self.alloc_id();
+        self.segments.push(CurveSegment {
+            id,
+            kind: CurvePrimitiveKind::Polyline,
+            point_indices: indices,
+            closed,
+            weights: w,
+            plane_normal: plane_normal.map(|n| n.to_array()),
+            expanded: true,
+            ..Default::default()
+        });
+        Some(id)
+    }
+
+    /// Captures an explicit plane normal on a segment (used when switching a 3D group to Circle/Ellipse).
+    pub fn ensure_segment_plane_normal(&mut self, seg_id: u64, fallback_n: Vec3) {
+        let support_n = self.support.frame().map(|(_, _, _, n)| n.normalize_or_zero());
+        let Some(seg) = self.segments.iter_mut().find(|s| s.id == seg_id) else {
+            return;
+        };
+        if let Some(sn) = support_n {
+            seg.plane_normal = Some(sn.to_array());
+            return;
+        }
+        if seg.plane_normal.is_some_and(|a| Vec3::from_array(a).length_squared() > 1e-6) {
+            return;
+        }
+        let mut n = fallback_n.normalize_or_zero();
+        if seg.point_indices.len() >= 3
+            && let (Some(p0), Some(p1), Some(p2)) = (
+                self.points.get(seg.point_indices[0]).map(|a| Vec3::from_array(*a)),
+                self.points.get(seg.point_indices[1]).map(|a| Vec3::from_array(*a)),
+                self.points.get(seg.point_indices[2]).map(|a| Vec3::from_array(*a)),
+            )
+        {
+            let cr = (p1 - p0).cross(p2 - p0);
+            if cr.length_squared() > 1e-6 {
+                n = cr.normalize();
+            }
+        }
+        if n.length_squared() < 1e-6 {
+            n = Vec3::Z;
+        }
+        seg.plane_normal = Some(n.to_array());
+    }
+
     pub fn change_segment_kind(&mut self, seg_id: u64, new_kind: CurvePrimitiveKind) -> bool {
+        let support_n = self.support.frame().map(|(_, _, _, n)| n.normalize_or_zero());
         let Some(seg) = self.segments.iter_mut().find(|s| s.id == seg_id) else {
             return false;
         };
@@ -2719,6 +3805,21 @@ impl SketchData {
         seg.kind = new_kind;
         if !new_kind.supports_closed() {
             seg.closed = false;
+        }
+        if matches!(
+            new_kind,
+            CurvePrimitiveKind::Circle
+                | CurvePrimitiveKind::Ellipse
+                | CurvePrimitiveKind::ArcThreePoint
+                | CurvePrimitiveKind::CenterArc
+                | CurvePrimitiveKind::ArcTwoAndMidPoint
+                | CurvePrimitiveKind::Parabola
+        ) {
+            if let Some(sn) = support_n {
+                seg.plane_normal = Some(sn.to_array());
+            } else if seg.plane_normal.is_none() {
+                seg.plane_normal = Some(Vec3::Z.to_array());
+            }
         }
         true
     }
@@ -3026,7 +4127,12 @@ impl SketchData {
 
             if !next_idx.is_empty() {
                 let norm_k = seg.kind.normalized_for_group(next_idx.len());
-                if next_idx.len() == 1 && !matches!(seg.kind, CurvePrimitiveKind::Polyline | CurvePrimitiveKind::None) {
+                if next_idx.len() == 1
+                    && !matches!(seg.kind, CurvePrimitiveKind::Polyline | CurvePrimitiveKind::None)
+                {
+                    if seg.is_construction && matches!(seg.kind, CurvePrimitiveKind::Line) {
+                        continue;
+                    }
                     seg.kind = CurvePrimitiveKind::Polyline;
                     seg.closed = false;
                 } else if !norm_k.is_valid_for_count(next_idx.len()) {
@@ -3090,7 +4196,15 @@ impl SketchData {
                         return false;
                     };
                     cn.pt_c = Some(nc);
-                    na != nb && nb != nc && na != nc
+                    if let Some(old_d) = cn.pt_d {
+                        let Some(nd) = old_d.remap_after_remove(&remap) else {
+                            return false;
+                        };
+                        cn.pt_d = Some(nd);
+                        na != nb && nc != nd
+                    } else {
+                        na != nb && nb != nc && na != nc
+                    }
                 }
             }
         });
@@ -3184,6 +4298,10 @@ impl SketchData {
                 h.in_offset = xform_vec(Vec3::from_array(h.in_offset)).to_array();
                 h.out_offset = xform_vec(Vec3::from_array(h.out_offset)).to_array();
             }
+            if let Some(n_arr) = seg.plane_normal {
+                let tn = xform_vec(Vec3::from_array(n_arr)).normalize_or_zero();
+                seg.plane_normal = Some(if tn.length_squared() > 1e-6 { tn } else { new_n }.to_array());
+            }
         }
         for ch in &mut self.chains {
             for h in &mut ch.spline_handles {
@@ -3215,6 +4333,45 @@ impl SketchData {
             return false;
         }
 
+        // Guard against collapsing two vertices of the same conic onto each other, and
+        // rigidly translate unshared conic rim points when merging its center to an external vertex.
+        let keep_p = Vec3::from_array(self.points[keep_idx]);
+        let drop_p = Vec3::from_array(self.points[drop_idx]);
+        let delta = keep_p - drop_p;
+        if delta.length_squared() > 1e-10 {
+            let mut move_indices = Vec::new();
+            for seg in &self.segments {
+                if matches!(
+                    seg.kind,
+                    CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse
+                ) && seg.point_indices.first().copied() == Some(drop_idx)
+                    && !seg.point_indices.contains(&keep_idx)
+                {
+                    for &pi in &seg.point_indices[1..] {
+                        let used_externally = self.segments.iter().any(|other| {
+                            other.id != seg.id
+                                && !other.is_construction
+                                && other.point_indices.contains(&pi)
+                        }) || self.constraints.iter().any(|cn| {
+                            cn.kind == SketchConstraintKind::Fixed
+                                && cn.pt_a == ConstraintAnchor::Point(pi)
+                        });
+                        if !used_externally && !move_indices.contains(&pi) {
+                            move_indices.push(pi);
+                        }
+                    }
+                }
+            }
+            for pi in move_indices {
+                if let Some(p) = self.points.get_mut(pi) {
+                    *p = self
+                        .support
+                        .project_point(Vec3::from_array(*p) + delta)
+                        .to_array();
+                }
+            }
+        }
+
         if !self.point_pins.contains_key(&keep_idx)
             && let Some(pin) = self.point_pins.get(&drop_idx).copied()
         {
@@ -3223,14 +4380,23 @@ impl SketchData {
         self.point_pins.remove(&drop_idx);
 
         for seg in &mut self.segments {
+            let is_conic = matches!(
+                seg.kind,
+                CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse
+            );
             let mut next_idx = Vec::with_capacity(seg.point_indices.len());
             let mut next_w = Vec::with_capacity(seg.point_indices.len());
             for (pos, &pi) in seg.point_indices.iter().enumerate() {
                 let mapped = if pi == drop_idx { keep_idx } else { pi };
-                if next_idx.last().copied() != Some(mapped) {
-                    next_idx.push(mapped);
-                    next_w.push(seg.weights.get(pos).copied().unwrap_or(1.0));
+                if is_conic {
+                    if next_idx.contains(&mapped) {
+                        continue;
+                    }
+                } else if next_idx.last().copied() == Some(mapped) {
+                    continue;
                 }
+                next_idx.push(mapped);
+                next_w.push(seg.weights.get(pos).copied().unwrap_or(1.0));
             }
             seg.point_indices = next_idx;
             seg.weights = next_w;
@@ -3289,11 +4455,18 @@ impl SketchData {
             if let Some(c) = cn.pt_c {
                 cn.pt_c = Some(c.remap_after_merge(keep_idx, drop_idx));
             }
+            if let Some(d) = cn.pt_d {
+                cn.pt_d = Some(d.remap_after_merge(keep_idx, drop_idx));
+            }
             match cn.kind {
                 SketchConstraintKind::Distance => cn.pt_a != cn.pt_b,
                 SketchConstraintKind::Fixed => true,
                 SketchConstraintKind::Angle => cn.pt_c.is_some_and(|c| {
-                    cn.pt_a != cn.pt_b && cn.pt_b != c && cn.pt_a != c
+                    if let Some(d) = cn.pt_d {
+                        cn.pt_a != cn.pt_b && c != d
+                    } else {
+                        cn.pt_a != cn.pt_b && cn.pt_b != c && cn.pt_a != c
+                    }
                 }),
             }
         });
@@ -3338,6 +4511,21 @@ impl SketchData {
         }
     }
 
+    /// Resolves the two oriented ray vectors `(u, v)` of an Angle constraint:
+    /// - 3-point corner (`pt_d == None`): `u = pa - pb`, `v = pc - pb`
+    /// - 4-point segment-pair (`pt_d == Some(pd)`): `u = pb - pa`, `v = pd - pc`
+    pub fn angle_ray_vectors(&self, cn: &SketchConstraint, pts: &[Vec3]) -> Option<(Vec3, Vec3)> {
+        let pa = self.resolve_anchor_pos(cn.pt_a, pts)?;
+        let pb = self.resolve_anchor_pos(cn.pt_b, pts)?;
+        let pc = cn.pt_c.and_then(|c| self.resolve_anchor_pos(c, pts))?;
+        if let Some(pd_a) = cn.pt_d {
+            let pd = self.resolve_anchor_pos(pd_a, pts)?;
+            Some((pb - pa, pd - pc))
+        } else {
+            Some((pa - pb, pc - pb))
+        }
+    }
+
     /// Resolves the deterministic reference normal for an Angle constraint.
     pub fn angle_constraint_normal(
         &self,
@@ -3351,6 +4539,9 @@ impl SketchData {
             && n.length_squared() > 1e-6
         {
             return n.normalize();
+        }
+        if cn.workplane != WorkplaneKind::Free3D {
+            return cn.workplane.normal();
         }
         if let Some(arr) = cn.ref_normal {
             let rn = Vec3::from_array(arr);
@@ -3368,18 +4559,51 @@ impl SketchData {
         }
     }
 
-    /// Computes `[0, 360)` oriented degree angle for `cn` respecting `cn.inverted` sweep direction.
-    pub fn measured_angle_deg(
+    /// Resolves the reference normal for a 3-point or 4-point Angle constraint.
+    pub fn angle_constraint_normal_for_pts(
         &self,
         cn: &SketchConstraint,
-        pa: Vec3,
-        pb: Vec3,
-        pc: Vec3,
+        pts: &[Vec3],
+        fallback_n: Vec3,
+    ) -> Vec3 {
+        if let Some((_, _, _, n)) = self.support.frame()
+            && n.length_squared() > 1e-6
+        {
+            return n.normalize();
+        }
+        if cn.workplane != WorkplaneKind::Free3D {
+            return cn.workplane.normal();
+        }
+        if let Some(arr) = cn.ref_normal {
+            let rn = Vec3::from_array(arr);
+            if rn.length_squared() > 1e-6 {
+                return rn.normalize();
+            }
+        }
+        if let Some((u, v)) = self.angle_ray_vectors(cn, pts) {
+            let cr = u.cross(v);
+            if cr.length_squared() > 1e-8 {
+                return cr.normalize();
+            }
+        }
+        if fallback_n.length_squared() > 1e-6 {
+            fallback_n.normalize()
+        } else {
+            Vec3::Z
+        }
+    }
+
+    /// Computes `[0, 360)` oriented degree angle for a 3-point or 4-point `Angle` constraint.
+    pub fn measured_angle_deg_for_pts(
+        &self,
+        cn: &SketchConstraint,
+        pts: &[Vec3],
         fallback_n: Vec3,
     ) -> f32 {
-        let rot_n = self.angle_constraint_normal(cn, pa, pb, pc, fallback_n);
-        let u = pa - pb;
-        let v = pc - pb;
+        let Some((u, v)) = self.angle_ray_vectors(cn, pts) else {
+            return normalize_angle_360(cn.target_angle_deg);
+        };
+        let rot_n = self.angle_constraint_normal_for_pts(cn, pts, fallback_n);
         let u_p = (u - rot_n * u.dot(rot_n)).normalize_or_zero();
         let v_p = (v - rot_n * v.dot(rot_n)).normalize_or_zero();
         if u_p.length_squared() <= 1e-6 || v_p.length_squared() <= 1e-6 {
@@ -3394,7 +4618,65 @@ impl SketchData {
         normalize_angle_360(deg)
     }
 
-    /// Prevents duplicate Distance constraints on the exact same unordered anchor pair `{a, b}`.
+    /// Computes `[0, 360)` oriented degree angle for `cn` respecting `cn.inverted` sweep direction.
+    pub fn measured_angle_deg(
+        &self,
+        cn: &SketchConstraint,
+        pa: Vec3,
+        pb: Vec3,
+        pc: Vec3,
+        fallback_n: Vec3,
+    ) -> f32 {
+        let (u, v) = if cn.pt_d.is_some()
+            && let Some(pd) = cn.pt_d.and_then(|d| {
+                let pts = self.vec3_points();
+                self.resolve_anchor_pos(d, &pts)
+            })
+        {
+            (pb - pa, pd - pc)
+        } else {
+            (pa - pb, pc - pb)
+        };
+        let rot_n = self.angle_constraint_normal(cn, pa, pb, pc, fallback_n);
+        let u_p = (u - rot_n * u.dot(rot_n)).normalize_or_zero();
+        let v_p = (v - rot_n * v.dot(rot_n)).normalize_or_zero();
+        if u_p.length_squared() <= 1e-6 || v_p.length_squared() <= 1e-6 {
+            return normalize_angle_360(cn.target_angle_deg);
+        }
+        let ccw_rad = rot_n
+            .dot(u_p.cross(v_p))
+            .atan2(u_p.dot(v_p))
+            .rem_euclid(std::f32::consts::TAU);
+        let deg_ccw = ccw_rad.to_degrees();
+        let deg = if cn.inverted { 360.0 - deg_ccw } else { deg_ccw };
+        normalize_angle_360(deg)
+    }
+
+    /// Prevents duplicate Distance constraints on the exact same unordered anchor pair `{a, b}`
+    /// sharing the same mode or axis (`X`, `Y`, `Z`, or `Direct`).
+    pub fn find_existing_distance_constraint_on_axis(
+        &self,
+        a: ConstraintAnchor,
+        b: ConstraintAnchor,
+        axis: DistanceAxisFilter,
+    ) -> Option<u64> {
+        self.constraints.iter().find_map(|c| {
+            if c.kind != SketchConstraintKind::Distance
+                || !((c.pt_a == a && c.pt_b == b) || (c.pt_a == b && c.pt_b == a))
+            {
+                return Option::None;
+            }
+            let conflict = match axis {
+                DistanceAxisFilter::Direct => c.direct,
+                DistanceAxisFilter::X => !c.direct && c.enable_x,
+                DistanceAxisFilter::Y => !c.direct && c.enable_y,
+                DistanceAxisFilter::Z => !c.direct && c.enable_z,
+            };
+            conflict.then_some(c.id)
+        })
+    }
+
+    /// Prevents duplicate Distance constraints on the exact same unordered anchor pair `{a, b}` (legacy helper).
     pub fn find_existing_distance_constraint(
         &self,
         a: ConstraintAnchor,
@@ -3407,20 +4689,56 @@ impl SketchData {
         })
     }
 
-    /// Prevents duplicate Angle constraints on the exact same corner & unordered ray pair `{a, c}`.
+    /// Checks if a 3-point Angle exists on the exact same corner, ray pair `{a, c}`, AND workplane.
+    pub fn find_existing_angle_constraint_on(
+        &self,
+        a: ConstraintAnchor,
+        corner: ConstraintAnchor,
+        c: ConstraintAnchor,
+        workplane: WorkplaneKind,
+    ) -> Option<u64> {
+        self.constraints.iter().find_map(|cn| {
+            (cn.kind == SketchConstraintKind::Angle
+                && cn.pt_d.is_none()
+                && cn.workplane == workplane
+                && cn.pt_b == corner
+                && cn.pt_c.is_some_and(|rc| {
+                    (cn.pt_a == a && rc == c) || (cn.pt_a == c && rc == a)
+                }))
+            .then_some(cn.id)
+        })
+    }
+
+    /// Prevents duplicate Angle constraints on the exact same corner & unordered ray pair `{a, c}` (on Free3D).
     pub fn find_existing_angle_constraint(
         &self,
         a: ConstraintAnchor,
         corner: ConstraintAnchor,
         c: ConstraintAnchor,
     ) -> Option<u64> {
+        self.find_existing_angle_constraint_on(a, corner, c, WorkplaneKind::Free3D)
+    }
+
+    /// Prevents duplicate 4-point Angle constraints on `{P1..P2}` & `{P3..P4}` within the same `workplane`.
+    pub fn find_existing_angle4_constraint(
+        &self,
+        p1: ConstraintAnchor,
+        p2: ConstraintAnchor,
+        p3: ConstraintAnchor,
+        p4: ConstraintAnchor,
+        workplane: WorkplaneKind,
+    ) -> Option<u64> {
+        let same_seg = |a1, a2, b1, b2| (a1 == b1 && a2 == b2) || (a1 == b2 && a2 == b1);
         self.constraints.iter().find_map(|cn| {
-            (cn.kind == SketchConstraintKind::Angle
-                && cn.pt_b == corner
-                && cn.pt_c.is_some_and(|rc| {
-                    (cn.pt_a == a && rc == c) || (cn.pt_a == c && rc == a)
-                }))
-            .then_some(cn.id)
+            if cn.kind != SketchConstraintKind::Angle || cn.workplane != workplane {
+                return Option::None;
+            }
+            let (Some(rc), Some(rd)) = (cn.pt_c, cn.pt_d) else {
+                return Option::None;
+            };
+            let match_segs = (same_seg(cn.pt_a, cn.pt_b, p1, p2) && same_seg(rc, rd, p3, p4))
+                || (same_seg(cn.pt_a, cn.pt_b, p3, p4) && same_seg(rc, rd, p1, p2));
+            match_segs.then_some(cn.id)
         })
     }
 
@@ -3496,6 +4814,7 @@ impl SketchData {
         let d = pb - pa;
         let in_plane = self.support.frame().is_some();
         let (ax_x, ax_y, ax_z) = self.constraint_local_axes();
+        let wp = WorkplaneKind::from_support(&self.support);
         let id = self.alloc_id();
         self.constraints.push(SketchConstraint {
             id,
@@ -3503,6 +4822,8 @@ impl SketchData {
             pt_a: a,
             pt_b: b,
             pt_c: Option::None,
+            pt_d: Option::None,
+            workplane: wp,
             direct: !in_plane,
             enable_x: true,
             enable_y: true,
@@ -3511,18 +4832,56 @@ impl SketchData {
             target_y: d.dot(ax_y),
             target_z: d.dot(ax_z),
             target_direct: d.length().max(0.0),
-            target_angle_deg: 90.0,
-            inverted: false,
-            ref_normal: Option::None,
-            fixed_pos: [0.0; 3],
-            dim_offset: Option::None,
-            ref_direct: Option::None,
-            ref_x: Option::None,
-            ref_y: Option::None,
-            ref_z: Option::None,
-            ref_angle: Option::None,
-            is_reference: false,
-            expanded: false,
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a Single-Axis orthographic Distance constraint (one axis at a time, colored by `workplane`)
+    /// or explicit `Direct` distance on `{pt_a, pt_b}`, checking per-axis over-constraint duplicates.
+    pub fn get_or_create_axis_distance_constraint(
+        &mut self,
+        pt_a: impl Into<ConstraintAnchor>,
+        pt_b: impl Into<ConstraintAnchor>,
+        axis: DistanceAxisFilter,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, bool)> {
+        let a = pt_a.into();
+        let b = pt_b.into();
+        if a == b || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) {
+            return Option::None;
+        }
+        if let Some(existing_id) = self.find_existing_distance_constraint_on_axis(a, b, axis) {
+            return Some((existing_id, false));
+        }
+        let pts = self.vec3_points();
+        let pa = self.resolve_anchor_pos(a, &pts)?;
+        let pb = self.resolve_anchor_pos(b, &pts)?;
+        let d = pb - pa;
+        let (ax_x, ax_y, ax_z) = self.constraint_local_axes();
+        let eff_wp = if workplane != WorkplaneKind::Free3D {
+            workplane
+        } else {
+            WorkplaneKind::from_support(&self.support)
+        };
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Distance,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Option::None,
+            pt_d: Option::None,
+            workplane: eff_wp,
+            direct: axis == DistanceAxisFilter::Direct,
+            enable_x: axis == DistanceAxisFilter::X,
+            enable_y: axis == DistanceAxisFilter::Y,
+            enable_z: axis == DistanceAxisFilter::Z,
+            target_x: d.dot(ax_x),
+            target_y: d.dot(ax_y),
+            target_z: d.dot(ax_z),
+            target_direct: d.length().max(0.0),
+            ..Default::default()
         });
         Some((id, true))
     }
@@ -3546,6 +4905,17 @@ impl SketchData {
         pt_b: impl Into<ConstraintAnchor>,
         pt_c: impl Into<ConstraintAnchor>,
     ) -> Option<(u64, bool)> {
+        self.get_or_create_angle_constraint_on(pt_a, pt_b, pt_c, WorkplaneKind::Free3D)
+    }
+
+    /// Creates a 3-point Angle constraint projected onto `workplane` (when planar/orthographic).
+    pub fn get_or_create_angle_constraint_on(
+        &mut self,
+        pt_a: impl Into<ConstraintAnchor>,
+        pt_b: impl Into<ConstraintAnchor>,
+        pt_c: impl Into<ConstraintAnchor>,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, bool)> {
         let a = pt_a.into();
         let b = pt_b.into();
         let c = pt_c.into();
@@ -3558,14 +4928,22 @@ impl SketchData {
         {
             return Option::None;
         }
-        if let Some(existing_id) = self.find_existing_angle_constraint(a, b, c) {
+        let eff_wp = if workplane != WorkplaneKind::Free3D {
+            workplane
+        } else {
+            WorkplaneKind::from_support(&self.support)
+        };
+        if let Some(existing_id) = self.find_existing_angle_constraint_on(a, b, c, eff_wp) {
             return Some((existing_id, false));
         }
         let pts = self.vec3_points();
+        let stub = SketchConstraint {
+            workplane: eff_wp,
+            ..Default::default()
+        };
         let pa = self.resolve_anchor_pos(a, &pts)?;
         let pb = self.resolve_anchor_pos(b, &pts)?;
         let pc = self.resolve_anchor_pos(c, &pts)?;
-        let stub = SketchConstraint::default();
         let rot_n = self.angle_constraint_normal(&stub, pa, pb, pc, Vec3::Z);
         let u = (pa - pb - rot_n * (pa - pb).dot(rot_n)).normalize_or_zero();
         let v = (pc - pb - rot_n * (pc - pb).dot(rot_n)).normalize_or_zero();
@@ -3585,26 +4963,71 @@ impl SketchData {
             pt_a: a,
             pt_b: b,
             pt_c: Some(c),
-            direct: true,
-            enable_x: true,
-            enable_y: true,
-            enable_z: false,
-            target_x: 0.0,
-            target_y: 0.0,
-            target_z: 0.0,
-            target_direct: 1.0,
+            pt_d: Option::None,
+            workplane: eff_wp,
             target_angle_deg: deg,
-            inverted: false,
             ref_normal: Some(rot_n.to_array()),
-            fixed_pos: [0.0; 3],
-            dim_offset: Option::None,
-            ref_direct: Option::None,
-            ref_x: Option::None,
-            ref_y: Option::None,
-            ref_z: Option::None,
-            ref_angle: Option::None,
-            is_reference: false,
-            expanded: false,
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a 4-point projected Angle constraint between vectors `(P1 -> P2)` and `(P3 -> P4)`
+    /// bound to `workplane` (`XY`, `YZ`, `XZ`, or 3D/Datum frame). Supports Parallel (`0°`/`180°`),
+    /// Perpendicular (`90°`), and Circle-Line / Circle-Circle Tangency (`90°` / `0°`).
+    pub fn get_or_create_angle4_constraint(
+        &mut self,
+        p1: impl Into<ConstraintAnchor>,
+        p2: impl Into<ConstraintAnchor>,
+        p3: impl Into<ConstraintAnchor>,
+        p4: impl Into<ConstraintAnchor>,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, bool)> {
+        let a = p1.into();
+        let b = p2.into();
+        let c = p3.into();
+        let d = p4.into();
+        if !self.is_valid_anchor(a)
+            || !self.is_valid_anchor(b)
+            || !self.is_valid_anchor(c)
+            || !self.is_valid_anchor(d)
+            || a == b
+            || c == d
+        {
+            return Option::None;
+        }
+        let eff_wp = if workplane != WorkplaneKind::Free3D {
+            workplane
+        } else {
+            WorkplaneKind::from_support(&self.support)
+        };
+        if let Some(existing_id) = self.find_existing_angle4_constraint(a, b, c, d, eff_wp) {
+            return Some((existing_id, false));
+        }
+        let pts = self.vec3_points();
+        let stub = SketchConstraint {
+            kind: SketchConstraintKind::Angle,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Some(c),
+            pt_d: Some(d),
+            workplane: eff_wp,
+            ..Default::default()
+        };
+        let rot_n = self.angle_constraint_normal_for_pts(&stub, &pts, Vec3::Z);
+        let deg = self.measured_angle_deg_for_pts(&stub, &pts, rot_n);
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Angle,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Some(c),
+            pt_d: Some(d),
+            workplane: eff_wp,
+            target_angle_deg: deg,
+            ref_normal: Some(rot_n.to_array()),
+            ..Default::default()
         });
         Some((id, true))
     }
@@ -3717,6 +5140,7 @@ impl SketchData {
                 Some(ConstraintValueRef {
                     source_id: src_id,
                     source_channel: src_channel,
+                    negated: false,
                 }),
             );
         }
@@ -3757,9 +5181,7 @@ impl SketchData {
                         v.3 = d.dot(ax_z);
                     }
                     SketchConstraintKind::Angle => {
-                        if let Some(pc) = cn.pt_c.and_then(|c| self.resolve_anchor_pos(c, pts)) {
-                            v.4 = self.measured_angle_deg(cn, pa, pb, pc, ax_z);
-                        }
+                        v.4 = self.measured_angle_deg_for_pts(cn, pts, ax_z);
                     }
                     SketchConstraintKind::Fixed => {}
                 }
@@ -3767,14 +5189,15 @@ impl SketchData {
             vals.push(v);
         }
 
-        let pick_ch = |t: (f32, f32, f32, f32, f32), ch: ConstraintChannel| -> f32 {
-            match ch {
+        let pick_ch = |t: (f32, f32, f32, f32, f32), r: ConstraintValueRef| -> f32 {
+            let raw = match r.source_channel {
                 ConstraintChannel::Direct => t.0,
                 ConstraintChannel::X => t.1,
                 ConstraintChannel::Y => t.2,
                 ConstraintChannel::Z => t.3,
                 ConstraintChannel::Angle => t.4,
-            }
+            };
+            if r.negated { -raw } else { raw }
         };
 
         for _ in 0..n {
@@ -3787,7 +5210,7 @@ impl SketchData {
                 if let Some(r) = cn.ref_direct
                     && let Some(&si) = id_to_idx.get(&r.source_id)
                 {
-                    let nv = pick_ch(vals[si], r.source_channel).abs().max(0.0);
+                    let nv = pick_ch(vals[si], r).abs().max(0.0);
                     if (vals[i].0 - nv).abs() > 1e-6 {
                         vals[i].0 = nv;
                         any = true;
@@ -3796,7 +5219,7 @@ impl SketchData {
                 if let Some(r) = cn.ref_x
                     && let Some(&si) = id_to_idx.get(&r.source_id)
                 {
-                    let nv = pick_ch(vals[si], r.source_channel);
+                    let nv = pick_ch(vals[si], r);
                     if (vals[i].1 - nv).abs() > 1e-6 {
                         vals[i].1 = nv;
                         any = true;
@@ -3805,7 +5228,7 @@ impl SketchData {
                 if let Some(r) = cn.ref_y
                     && let Some(&si) = id_to_idx.get(&r.source_id)
                 {
-                    let nv = pick_ch(vals[si], r.source_channel);
+                    let nv = pick_ch(vals[si], r);
                     if (vals[i].2 - nv).abs() > 1e-6 {
                         vals[i].2 = nv;
                         any = true;
@@ -3814,7 +5237,7 @@ impl SketchData {
                 if let Some(r) = cn.ref_z
                     && let Some(&si) = id_to_idx.get(&r.source_id)
                 {
-                    let nv = pick_ch(vals[si], r.source_channel);
+                    let nv = pick_ch(vals[si], r);
                     if (vals[i].3 - nv).abs() > 1e-6 {
                         vals[i].3 = nv;
                         any = true;
@@ -3823,7 +5246,7 @@ impl SketchData {
                 if let Some(r) = cn.ref_angle
                     && let Some(&si) = id_to_idx.get(&r.source_id)
                 {
-                    let nv = normalize_angle_360(pick_ch(vals[si], r.source_channel));
+                    let nv = normalize_angle_360(pick_ch(vals[si], r));
                     if (vals[i].4 - nv).abs() > 1e-6 {
                         vals[i].4 = nv;
                         any = true;
@@ -3837,15 +5260,26 @@ impl SketchData {
         vals
     }
 
-    /// SolveSpace-style damped Levenberg-Marquardt exact-Jacobian geometric constraint solver:
-    /// - Minimal generalized DOF (2-DOF planar UV, 3-DOF world XYZ, 1-DOF Split/EdgePin sliding along curves)
-    /// - Hard `Fixed` locks & Blend endpoint pins preserved cleanly
-    /// - Exact coupled Distance / 0-dist Coincident / Local XYZ / `0..360°` Angle + Driven ref links
     pub fn solve_constraints(&mut self, anchored_pts: &[usize]) {
         if self.constraints.is_empty() || self.points.is_empty() {
             return;
         }
         crate::constraint_solver::solve_sketch_constraints_lm(self, anchored_pts);
+        let fallback_n = self.support.frame().map(|(_, _, _, n)| n).unwrap_or(Vec3::Z);
+        self.sync_pinned_points(fallback_n);
+    }
+
+    /// Interactive drag solver with soft-pinning on active cursor targets (`w_drag` spring)
+    /// so constrained axes/angles hold rigid while unconstrained DOFs follow the cursor smoothly.
+    pub fn solve_constraints_drag(
+        &mut self,
+        drag_targets: &[(usize, Vec3)],
+        drag_workplane: WorkplaneKind,
+    ) {
+        if self.constraints.is_empty() || self.points.is_empty() {
+            return;
+        }
+        crate::constraint_solver::solve_sketch_constraints_lm_drag(self, drag_targets, drag_workplane);
         let fallback_n = self.support.frame().map(|(_, _, _, n)| n).unwrap_or(Vec3::Z);
         self.sync_pinned_points(fallback_n);
     }
@@ -4052,6 +5486,13 @@ impl SketchData {
                 },
                 Option::None => Option::None,
             };
+            let d_opt = match cn.pt_d {
+                Some(old_d) => match map_anchor(old_d) {
+                    Some(nd) => Some(nd),
+                    Option::None => continue,
+                },
+                Option::None => Option::None,
+            };
             let new_id = sub.alloc_id();
             cn_map.insert(cn.id, new_id);
             let mut copy = cn.clone();
@@ -4059,6 +5500,7 @@ impl SketchData {
             copy.pt_a = a;
             copy.pt_b = b;
             copy.pt_c = c_opt;
+            copy.pt_d = d_opt;
             sub.constraints.push(copy);
         }
         for cn in &mut sub.constraints {
@@ -4274,6 +5716,13 @@ impl SketchData {
                 },
                 Option::None => Option::None,
             };
+            let d_opt = match cn.pt_d {
+                Some(od) => match adapt_anchor(od) {
+                    Some(nd) => Some(nd),
+                    Option::None => continue,
+                },
+                Option::None => Option::None,
+            };
             let new_cid = self.alloc_id();
             cn_map.insert(cn.id, new_cid);
             let mut copy = cn.clone();
@@ -4281,6 +5730,7 @@ impl SketchData {
             copy.pt_a = a;
             copy.pt_b = b;
             copy.pt_c = c_opt;
+            copy.pt_d = d_opt;
             if copy.kind == SketchConstraintKind::Fixed {
                 copy.fixed_pos = self
                     .support
@@ -5112,6 +6562,13 @@ pub fn evaluate_curve_segment_adaptive(
         return Vec::new();
     }
 
+    let seg_normal_locked = seg
+        .plane_normal
+        .map(Vec3::from_array)
+        .filter(|v| v.length_squared() > 1e-6)
+        .map(Vec3::normalize);
+    let seg_normal = seg_normal_locked.unwrap_or(plane_normal_hint);
+
     let mut out = match seg.kind {
         CurvePrimitiveKind::None => return Vec::new(),
         CurvePrimitiveKind::Line | CurvePrimitiveKind::Polyline => {
@@ -5147,22 +6604,26 @@ pub fn evaluate_curve_segment_adaptive(
             world_per_px,
         ),
         CurvePrimitiveKind::ArcThreePoint => {
-            evaluate_circular_arc(&ctrl, plane_normal_hint, world_per_px)
+            evaluate_circular_arc(&ctrl, seg_normal, world_per_px)
         }
         CurvePrimitiveKind::CenterArc => {
-            evaluate_center_arc(&ctrl, plane_normal_hint, world_per_px)
+            evaluate_center_arc(&ctrl, seg_normal, world_per_px)
         }
         CurvePrimitiveKind::ArcTwoAndMidPoint => {
             if ctrl.len() >= 3 {
                 let reordered = [ctrl[0], ctrl[2], ctrl[1]];
-                evaluate_circular_arc(&reordered, plane_normal_hint, world_per_px)
+                evaluate_circular_arc(&reordered, seg_normal, world_per_px)
             } else {
-                evaluate_circular_arc(&ctrl, plane_normal_hint, world_per_px)
+                evaluate_circular_arc(&ctrl, seg_normal, world_per_px)
             }
         }
-        CurvePrimitiveKind::Parabola => evaluate_parabola(&ctrl, plane_normal_hint, world_per_px),
-        CurvePrimitiveKind::Circle => evaluate_circle(&ctrl, plane_normal_hint, world_per_px),
-        CurvePrimitiveKind::Ellipse => evaluate_ellipse(&ctrl, plane_normal_hint, world_per_px),
+        CurvePrimitiveKind::Parabola => evaluate_parabola(&ctrl, seg_normal, world_per_px),
+        CurvePrimitiveKind::Circle => {
+            evaluate_conic_double_diameter(&ctrl, true, seg_normal, seg_normal_locked.is_some(), world_per_px)
+        }
+        CurvePrimitiveKind::Ellipse => {
+            evaluate_conic_double_diameter(&ctrl, false, seg_normal, seg_normal_locked.is_some(), world_per_px)
+        }
     };
 
     if seg.closed
@@ -5278,6 +6739,27 @@ pub fn slice_polyline_arc(pts: &[Vec3], t0: f32, t1: f32) -> Vec<Vec3> {
     if pts.len() < 2 || t1 <= t0 + 1e-5 {
         return Vec::new();
     }
+    if t1 > 1.0 + 1e-5 {
+        let end_wrap = (t1 - 1.0).clamp(0.0, 1.0);
+        let mut part_a = slice_polyline_arc_open(pts, t0.clamp(0.0, 1.0), 1.0);
+        let part_b = slice_polyline_arc_open(pts, 0.0, end_wrap);
+        if part_a.is_empty() {
+            return part_b;
+        }
+        for p in part_b {
+            if part_a.last().is_none_or(|q| q.distance_squared(p) > 1e-10) {
+                part_a.push(p);
+            }
+        }
+        return part_a;
+    }
+    slice_polyline_arc_open(pts, t0, t1)
+}
+
+fn slice_polyline_arc_open(pts: &[Vec3], t0: f32, t1: f32) -> Vec<Vec3> {
+    if pts.len() < 2 || t1 <= t0 + 1e-5 {
+        return Vec::new();
+    }
     let t0c = t0.clamp(0.0, 1.0);
     let t1c = t1.clamp(0.0, 1.0);
     let cum = arc_lengths_of(pts);
@@ -5317,22 +6799,31 @@ fn estimate_curve_jets(poly: &[Vec3], t: f32, forward_sign: f32, max_order: usiz
         return jets;
     }
 
-    // Smooth tangent direction using direct local window fallback if very short polyline
+    let is_closed_poly = poly
+        .first()
+        .zip(poly.last())
+        .is_some_and(|(a, b)| a.distance_squared(*b) < 1e-5);
     let dt_half = 0.08_f32.min(0.45);
     let tc = t.clamp(0.0, 1.0);
     let s0 = tc * total;
     let h_s = (total * 0.14).max(total * dt_half).max(1e-3);
 
-    // Collect local `(u_i = s_offset, pt_i)` samples relative to `s0`
+    // Collect local `(u_i = s_offset, pt_i)` samples relative to `s0`, wrapping cleanly on closed loops
     let mut samples: Vec<(f32, Vec3)> = Vec::with_capacity(25);
-    let span_lo = (s0 - h_s).max(0.0) - s0;
-    let span_hi = (s0 + h_s).min(total) - s0;
+    let (span_lo, span_hi) = if is_closed_poly {
+        (-h_s, h_s)
+    } else {
+        ((s0 - h_s).max(0.0) - s0, (s0 + h_s).min(total) - s0)
+    };
     let count = 25usize;
     for i in 0..count {
         let a = i as f32 / (count - 1) as f32;
         let s_rel = span_lo + (span_hi - span_lo) * a;
-        let ti = ((s0 + s_rel) / total).clamp(0.0, 1.0);
-        // Orient parameter coordinate along `forward_sign`
+        let ti = if is_closed_poly {
+            ((s0 + s_rel).rem_euclid(total) / total).clamp(0.0, 1.0)
+        } else {
+            ((s0 + s_rel) / total).clamp(0.0, 1.0)
+        };
         let u = s_rel * forward_sign;
         samples.push((u, sample_polyline_at_t(poly, ti)));
     }
@@ -5956,6 +7447,208 @@ fn evaluate_circular_arc(ctrl: &[Vec3], normal_hint: Vec3, world_per_px: f32) ->
     sample_three_point_arc(ctrl[0], ctrl[1], ctrl[2], steps)
 }
 
+fn offset_polyline_in_plane(
+    poly: &[Vec3],
+    closed: bool,
+    normal: Vec3,
+    d: f32,
+    style: OffsetCornerStyle,
+) -> Vec<Vec3> {
+    if poly.len() < 2 || d.abs() < 1e-5 {
+        return poly.to_vec();
+    }
+    let n = normal.try_normalize().unwrap_or(Vec3::Z);
+    let mut clean: Vec<Vec3> = Vec::with_capacity(poly.len());
+    for &p in poly {
+        if clean.last().is_none_or(|q| q.distance_squared(p) > 1e-8) {
+            clean.push(p);
+        }
+    }
+    if closed
+        && clean.len() >= 2
+        && clean[0].distance_squared(*clean.last().unwrap()) < 1e-8
+    {
+        clean.pop();
+    }
+    if clean.len() < 2 {
+        return Vec::new();
+    }
+
+    let edge_count = if closed { clean.len() } else { clean.len() - 1 };
+    let mut tangents = Vec::with_capacity(edge_count);
+    let mut normals = Vec::with_capacity(edge_count);
+    for i in 0..edge_count {
+        let a = clean[i];
+        let b = clean[(i + 1) % clean.len()];
+        let dir = b - a;
+        let flat = dir - n * dir.dot(n);
+        if let Some(t) = flat.try_normalize() {
+            let m = t.cross(n).try_normalize().unwrap_or(Vec3::Y);
+            tangents.push(Some(t));
+            normals.push(Some(m));
+        } else {
+            tangents.push(Option::None);
+            normals.push(Option::None);
+        }
+    }
+
+    let mut out = Vec::with_capacity(clean.len() * 2);
+
+    if closed {
+        for i in 0..edge_count {
+            let prev_e = (i + edge_count - 1) % edge_count;
+            if let (Some(t0), Some(m0), Some(t1), Some(m1)) =
+                (tangents[prev_e], normals[prev_e], tangents[i], normals[i])
+            {
+                emit_offset_corner(&mut out, clean[i], t0, m0, t1, m1, n, d, style);
+            }
+        }
+    } else {
+        if let Some(m0) = normals.iter().flatten().next().copied() {
+            out.push(clean[0] + m0 * d);
+        }
+        for i in 1..(clean.len() - 1) {
+            if let (Some(t0), Some(m0), Some(t1), Some(m1)) =
+                (tangents[i - 1], normals[i - 1], tangents[i], normals[i])
+            {
+                emit_offset_corner(&mut out, clean[i], t0, m0, t1, m1, n, d, style);
+            }
+        }
+        if let Some(ml) = normals.iter().rev().flatten().next().copied() {
+            out.push(*clean.last().unwrap() + ml * d);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_offset_corner(
+    out: &mut Vec<Vec3>,
+    v: Vec3,
+    t0: Vec3,
+    m0: Vec3,
+    t1: Vec3,
+    m1: Vec3,
+    n: Vec3,
+    d: f32,
+    style: OffsetCornerStyle,
+) {
+    let turn = n.dot(t0.cross(t1));
+    let outer = d * turn > 1e-4;
+    if style == OffsetCornerStyle::Arc && outer {
+        let p_a = v + m0 * d;
+        let p_b = v + m1 * d;
+        out.push(p_a);
+        append_cap_arc(out, v, p_a, p_b, n, Option::None);
+        out.push(p_b);
+        return;
+    }
+    let denom = t0.cross(t1).dot(n);
+    if denom.abs() < 1e-4 {
+        out.push(v + ((m0 + m1).try_normalize().unwrap_or(m0)) * d);
+        return;
+    }
+    let p_a = v + m0 * d;
+    let p_b = v + m1 * d;
+    let rhs = p_b - p_a;
+    let s = rhs.cross(t1).dot(n) / denom;
+    let inter = p_a + t0 * s;
+    if inter.distance(v) <= d.abs() * 6.0 {
+        out.push(inter);
+    } else {
+        out.push(p_a);
+        out.push(p_b);
+    }
+}
+
+fn append_cap_arc(
+    out: &mut Vec<Vec3>,
+    center: Vec3,
+    start: Vec3,
+    end: Vec3,
+    normal: Vec3,
+    prefer_dir: Option<Vec3>,
+) {
+    let n = normal.try_normalize().unwrap_or(Vec3::Z);
+    let r0 = start - center;
+    let r1 = end - center;
+    let rad = r0.length();
+    if rad < 1e-5 {
+        return;
+    }
+    let u = r0 / rad;
+    let v = n.cross(u).try_normalize().unwrap_or(Vec3::Y);
+    let mut ang = n
+        .dot(u.cross(r1.normalize_or_zero()))
+        .atan2(u.dot(r1.normalize_or_zero()));
+    if let Some(pref) = prefer_dir {
+        let mid_a = ang * 0.5;
+        let mid_pt_dir = u * mid_a.cos() + v * mid_a.sin();
+        if mid_pt_dir.dot(pref) < 0.0 {
+            ang = if ang >= 0.0 {
+                ang - std::f32::consts::TAU
+            } else {
+                ang + std::f32::consts::TAU
+            };
+        }
+    }
+    let steps = ((ang.abs() / (std::f32::consts::PI / 16.0)).ceil() as usize).clamp(4, 24);
+    for k in 1..steps {
+        let a = ang * (k as f32 / steps as f32);
+        let p = center + (u * a.cos() + v * a.sin()) * rad;
+        if out.last().is_none_or(|q| q.distance_squared(p) > 1e-8) {
+            out.push(p);
+        }
+    }
+}
+
+fn evaluate_conic_double_diameter(
+    ctrl: &[Vec3],
+    is_circle: bool,
+    normal_hint: Vec3,
+    lock_normal: bool,
+    world_per_px: f32,
+) -> Vec<Vec3> {
+    if ctrl.len() >= 4 {
+        let (center, a1, a2, b1, b2) = if ctrl.len() >= 5 {
+            (ctrl[0], ctrl[1], ctrl[2], ctrl[3], ctrl[4])
+        } else {
+            ((ctrl[0] + ctrl[1]) * 0.5, ctrl[0], ctrl[1], ctrl[2], ctrl[3])
+        };
+        let d1_half = (a2 - a1) * 0.5;
+        let d2_half = (b2 - b1) * 0.5;
+        let a = d1_half.length().max(1e-4);
+        let u = d1_half / a;
+        let n = d1_half
+            .cross(d2_half)
+            .try_normalize()
+            .unwrap_or_else(|| {
+                normal_hint
+                    .try_normalize()
+                    .unwrap_or(Vec3::Z)
+            });
+        let v = n.cross(u).try_normalize().unwrap_or_else(|| {
+            let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            alt.cross(u).normalize()
+        });
+        let b_proj = d2_half.dot(v).abs().max(1e-4);
+        let b = if is_circle { a } else { b_proj };
+        let steps =
+            adaptive_steps_for_length(std::f32::consts::TAU * (a + b) * 0.5, world_per_px, 32, 256);
+        return (0..=steps)
+            .map(|k| {
+                let th = std::f32::consts::TAU * (k as f32 / steps as f32);
+                center + u * (a * th.cos()) + v * (b * th.sin())
+            })
+            .collect();
+    }
+    if is_circle {
+        evaluate_circle(ctrl, normal_hint, world_per_px)
+    } else {
+        evaluate_ellipse(ctrl, normal_hint, lock_normal, world_per_px)
+    }
+}
+
 fn evaluate_circle(ctrl: &[Vec3], normal_hint: Vec3, world_per_px: f32) -> Vec<Vec3> {
     let n_fallback = if normal_hint.length_squared() > 1e-6 {
         normal_hint.normalize()
@@ -5972,9 +7665,11 @@ fn evaluate_circle(ctrl: &[Vec3], normal_hint: Vec3, world_per_px: f32) -> Vec<V
     let u = rad_v / r;
     let v = n_fallback
         .cross(u)
-        .normalize_or_zero()
         .try_normalize()
-        .unwrap_or_else(|| Vec3::Y.cross(u).normalize());
+        .unwrap_or_else(|| {
+            let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            alt.cross(u).normalize()
+        });
     let steps = adaptive_steps_for_length(std::f32::consts::TAU * r, world_per_px, 32, 256);
     (0..=steps)
         .map(|k| {
@@ -5984,7 +7679,12 @@ fn evaluate_circle(ctrl: &[Vec3], normal_hint: Vec3, world_per_px: f32) -> Vec<V
         .collect()
 }
 
-fn evaluate_ellipse(ctrl: &[Vec3], normal_hint: Vec3, world_per_px: f32) -> Vec<Vec3> {
+fn evaluate_ellipse(
+    ctrl: &[Vec3],
+    normal_hint: Vec3,
+    lock_normal: bool,
+    world_per_px: f32,
+) -> Vec<Vec3> {
     if ctrl.len() < 3 {
         return evaluate_circle(ctrl, normal_hint, world_per_px);
     }
@@ -5992,14 +7692,22 @@ fn evaluate_ellipse(ctrl: &[Vec3], normal_hint: Vec3, world_per_px: f32) -> Vec<
     let u_vec = ctrl[1] - center;
     let a = u_vec.length().max(1e-3);
     let u = u_vec / a;
-    let n = u_vec
-        .cross(ctrl[2] - center)
-        .normalize_or_zero()
-        .try_normalize()
-        .unwrap_or(normal_hint);
-    let v = n.cross(u).normalize_or_zero();
+    let n = if lock_normal && normal_hint.length_squared() > 1e-6 {
+        normal_hint.normalize()
+    } else {
+        u_vec
+            .cross(ctrl[2] - center)
+            .normalize_or_zero()
+            .try_normalize()
+            .unwrap_or(normal_hint)
+    };
+    let v = n.cross(u).try_normalize().unwrap_or_else(|| {
+        let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        alt.cross(u).normalize()
+    });
     let b = (ctrl[2] - center).dot(v).abs().max(1e-3);
-    let steps = adaptive_steps_for_length(std::f32::consts::TAU * (a + b) * 0.5, world_per_px, 32, 256);
+    let steps =
+        adaptive_steps_for_length(std::f32::consts::TAU * (a + b) * 0.5, world_per_px, 32, 256);
     (0..=steps)
         .map(|k| {
             let th = std::f32::consts::TAU * (k as f32 / steps as f32);
@@ -6674,5 +8382,146 @@ mod tests {
         }
         sc.solve_constraints(&[]);
         assert!(Vec3::from_array(sc.points[q]).length() < 1e-5);
+    }
+
+    #[test]
+    fn anchored_circle_ellipse_never_billboard_and_polygon_creates_closed_polyline() {
+        // 1. 3D sketch circle captured with XY normal (+Z) never billboards toward camera hint
+        let mut s = SketchData::default(); // None3D
+        let (_, _, _) = s
+            .create_circle_segment(Vec3::ZERO, Vec3::new(3.0, 0.0, 0.0), Vec3::Z)
+            .expect("circle created");
+        let eval_top = s.evaluated_segments_with_options(Vec3::Z, 0.01, false);
+        let eval_oblique = s.evaluated_segments_with_options(Vec3::new(1.0, 1.0, 0.5).normalize(), 0.01, false);
+        assert_eq!(eval_top[0].polyline.len(), eval_oblique[0].polyline.len());
+        for pt in &eval_oblique[0].polyline {
+            assert!(pt.z.abs() < 1e-4, "Circle must stay anchored in XY, got z={}", pt.z);
+            assert!((pt.length() - 3.0).abs() < 1e-3);
+        }
+
+        // 2. 3D Ellipse anchors Minor perpendicular to Major around Center and resists camera tilt
+        let mut se = SketchData::default();
+        let (eid, c, maj, min_pt) = se
+            .create_ellipse_segment(
+                Vec3::ZERO,
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(1.0, 2.0, 0.0), // off-perpendicular raw click -> projected perpendicular to +X!
+                Vec3::Z,
+                WorkplaneKind::XY,
+            )
+            .expect("ellipse created");
+        assert!(se.points[min_pt][0].abs() < 1e-4);
+        assert!((se.points[min_pt][1] - 2.0).abs() < 1e-4);
+        assert!(se.constraints.iter().any(|cn| cn.kind == SketchConstraintKind::Angle && cn.pt_b == ConstraintAnchor::Point(c)));
+        let _ = (eid, maj);
+        let eval_el = se.evaluated_segments_with_options(Vec3::new(0.4, 0.8, 0.4).normalize(), 0.01, false);
+        for pt in &eval_el[0].polyline {
+            assert!(pt.z.abs() < 1e-4, "Ellipse must stay anchored on creation plane");
+        }
+
+        // 3. Regular Hexagon (N=6) creates 6 real closed Polyline points
+        let mut sp = SketchData::default();
+        let (pid, p_idxs) = sp
+            .create_regular_polygon(Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0), 6, Vec3::Z)
+            .expect("hexagon created");
+        assert_eq!(p_idxs.len(), 6);
+        let seg = sp.segments.iter().find(|sg| sg.id == pid).unwrap();
+        assert_eq!(seg.kind, CurvePrimitiveKind::Polyline);
+        assert!(seg.closed);
+        for i in 0..6 {
+            let a = Vec3::from_array(sp.points[p_idxs[i]]);
+            let b = Vec3::from_array(sp.points[p_idxs[(i + 1) % 6]]);
+            assert!((a.distance(b) - 2.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn double_diameter_merge_theta_phi_closed_split_mirror_and_offset() {
+        // 1. Double-diameter Circle & Ellipse + M (Merge) preserves conic kind!
+        let mut s = SketchData::default();
+        let (cid, [cc, a1, a2, b1, b2]) = s
+            .create_double_diameter_circle_ellipse(
+                Vec3::new(-3.0, 0.0, 0.0),
+                Vec3::new(3.0, 0.0, 0.0),
+                Vec3::new(0.0, 5.0, 0.0),
+                true,
+                Vec3::Z,
+                WorkplaneKind::XY,
+            )
+            .expect("double diameter circle");
+        assert_eq!(s.is_diameter_pair(ConstraintAnchor::Point(a1), ConstraintAnchor::Point(a2)), Some(true));
+        assert_eq!(s.is_diameter_pair(ConstraintAnchor::Point(cc), ConstraintAnchor::Point(a2)), Some(false));
+        assert_eq!(s.is_diameter_pair(ConstraintAnchor::Point(b1), ConstraintAnchor::Point(b2)), Some(true));
+        assert!(Vec3::from_array(s.points[b2]).distance(Vec3::new(0.0, 3.0, 0.0)) < 1e-4);
+
+        let p_ext = s.add_point(Vec3::new(6.0, 0.0, 0.0));
+        assert!(s.merge_vertices(p_ext, a2));
+        let seg_after = s.segments.iter().find(|sg| sg.id == cid).unwrap();
+        assert_eq!(seg_after.kind, CurvePrimitiveKind::Circle, "Merge must preserve Circle kind");
+        assert_eq!(seg_after.point_indices.len(), 5);
+
+        // 2. Theta + Phi separate 3-point Angles on same corner & distinct projection planes
+        let mut sa = SketchData::default();
+        let pa = sa.add_point(Vec3::new(2.0, 0.0, 0.0));
+        let pb = sa.add_point(Vec3::ZERO);
+        let pc = sa.add_point(Vec3::new(1.0, 2.0, 3.0));
+        let (_, cr1) = sa.get_or_create_angle_constraint_on(pa, pb, pc, WorkplaneKind::XY).unwrap();
+        let (_, cr2) = sa.get_or_create_angle_constraint_on(pa, pb, pc, WorkplaneKind::XZ).unwrap();
+        let (_, cr_dup) = sa.get_or_create_angle_constraint_on(pa, pb, pc, WorkplaneKind::XY).unwrap();
+        assert!(cr1 && cr2, "Should allow separate Theta (XY) and Phi (XZ) on same 3 vertices");
+        assert!(!cr_dup, "Duplicate angle on identical plane must still dedup");
+
+        // 3. Closed Circle split at 2 perimeter points -> 2 continuous pieces + Blend off split piece
+        let mut sc = SketchData::default();
+        let (circ_id, [_, ca1, ca2, _, _]) = sc
+            .create_double_diameter_circle_ellipse(
+                Vec3::new(-2.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(0.0, 2.0, 0.0),
+                true,
+                Vec3::Z,
+                WorkplaneKind::XY,
+            )
+            .unwrap();
+        let sp_id = sc.create_split(EdgeTargetRef::Segment(circ_id), &[ca1, ca2], Vec3::Z).unwrap();
+        let sp = sc.splits.iter().find(|x| x.id == sp_id).unwrap();
+        assert_eq!(sc.split_piece_count(sp), 2);
+        let evals = sc.evaluated_segments_with_options(Vec3::Z, 0.02, false);
+        assert_eq!(evals.len(), 2, "2 perimeter marks on closed circle -> exactly 2 arc pieces");
+        assert!(sc.find_two_edges_for_points(ca1, ca2, Vec3::Z, 0.25).is_some());
+
+        // 4. Regular square constraints + Offset Arc/Sharp + Thickness + Mirror Sketch
+        let mut reg = SketchData { support: SketchPlaneSupport::XY, ..Default::default() };
+        let (sq_id, _) = reg
+            .create_regular_polygon_with_options(
+                Vec3::ZERO,
+                Vec3::new(2.0, 0.0, 0.0),
+                4,
+                Vec3::Z,
+                true,
+                WorkplaneKind::XY,
+            )
+            .unwrap();
+        let dist_cns = reg.constraints.iter().filter(|c| c.kind == SketchConstraintKind::Distance).count();
+        let ang_cns = reg.constraints.iter().filter(|c| c.kind == SketchConstraintKind::Angle).count();
+        assert_eq!(dist_cns, 3);
+        assert_eq!(ang_cns, 2);
+
+        let arc_off = reg.offset_curve_targets(&[EdgeTargetRef::Segment(sq_id)], 1.0, OffsetCornerStyle::Arc, false, Vec3::Z);
+        let sharp_off = reg.offset_curve_targets(&[EdgeTargetRef::Segment(sq_id)], 1.0, OffsetCornerStyle::Sharp, false, Vec3::Z);
+        assert_eq!(arc_off.len(), 1);
+        assert_eq!(sharp_off.len(), 1);
+        let arc_pts = reg.segments.iter().find(|s| s.id == arc_off[0]).unwrap().point_indices.len();
+        let sharp_pts = reg.segments.iter().find(|s| s.id == sharp_off[0]).unwrap().point_indices.len();
+        assert!(arc_pts > sharp_pts, "Arc offset corners generate smooth fillet vertices vs sharp miters");
+
+        let mir = reg.mirrored_clone(&MirrorPlaneSpec::YZ, 7, true);
+        assert!(mir.mirror_source.as_ref().is_some_and(|m| m.dependent && m.source_uid == 7));
+        assert!((mir.points[0][0] + reg.points[0][0]).abs() < 1e-4);
+
+        // 5. X/Y/Z workplane colors match exact viewport axis palette
+        assert_eq!(WorkplaneKind::YZ.color_rgb(), [0.84, 0.20, 0.22]);
+        assert_eq!(WorkplaneKind::XZ.color_rgb(), [0.12, 0.68, 0.34]);
+        assert_eq!(WorkplaneKind::XY.color_rgb(), [0.14, 0.48, 0.90]);
     }
 }

@@ -27,7 +27,8 @@ use crate::project_file::{
 use crate::svg::rasterize_svg_to_image;
 use crate::ui::{
     ColorPickerOutcome, ExpandMode, GlobalColorPickerState, ShredderAccent, ShredderBadge,
-    ShredderButton, ShredderColorPicker, ShredderDialog, ShredderMenuEntry, ShredderThemeState,
+    ShredderButton, ShredderCheckbox, ShredderColorPicker, ShredderDialog, ShredderMenuEntry,
+    ShredderThemeState,
     ShredderToastQueue, active_palette, apply_theme_state, metrics, palette, save_theme_settings,
     show_global_color_picker_dialog, show_menu_popup, shredder_divider, text_font,
     theme::vertical_gradient_shape,
@@ -97,6 +98,9 @@ pub struct WindowChromeState {
     pub context_menu_pos: Pos2,
     pub context_menu_mat_search: String,
     pub context_menu_mat_expanded: bool,
+    pub context_menu_mirror_expanded: bool,
+    pub context_menu_mirror_plane_idx: usize,
+    pub context_menu_mirror_dependent: bool,
     pub toasts: ShredderToastQueue,
 }
 
@@ -122,6 +126,9 @@ impl Default for WindowChromeState {
             context_menu_pos: Pos2::ZERO,
             context_menu_mat_search: String::new(),
             context_menu_mat_expanded: false,
+            context_menu_mirror_expanded: false,
+            context_menu_mirror_plane_idx: 0,
+            context_menu_mirror_dependent: true,
             toasts: ShredderToastQueue::default(),
         }
     }
@@ -604,6 +611,9 @@ pub fn viewport_ui_system(
             && let Some(ref mut tool) = tool_params.tool
         {
             render_right_tool_card(ctx, right_rect, tool, &scene_planes);
+            for act in tool.pending_cad_actions.drain(..) {
+                cad_actions.push(act);
+            }
         }
     }
 
@@ -2489,6 +2499,18 @@ fn render_object_context_menu(
     mut tool_opt: Option<&mut ActiveToolState>,
 ) -> Option<Rect> {
     let target_entity = chrome.context_menu_entity?;
+    let ctx_planes: Vec<(String, DatumPlaneData)> = cad_objects
+        .iter()
+        .filter_map(|(_, o, _, pl)| {
+            pl.map(|p| {
+                let mut d = p.clone();
+                if d.uid == 0 {
+                    d.uid = o.created_order.max(1);
+                }
+                (o.name.clone(), d)
+            })
+        })
+        .collect();
     let Ok((_, mut obj, _, _)) = cad_objects.get_mut(target_entity) else {
         chrome.context_menu_entity = None;
         return None;
@@ -2711,6 +2733,97 @@ fn render_object_context_menu(
                                 close_menu = true;
                             }
                         });
+
+                        if obj.kind == CadObjectKind::Sketch {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ShredderPillButton::new("Mirror Sketch...")
+                                    .icon(icons::PARALLELOGRAM)
+                                    .accent(ShredderAccent::Blue)
+                                    .selected(chrome.context_menu_mirror_expanded)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    chrome.context_menu_mirror_expanded =
+                                        !chrome.context_menu_mirror_expanded;
+                                }
+                            });
+                            if chrome.context_menu_mirror_expanded {
+                                egui::Frame::NONE
+                                    .fill(pal.card_bottom)
+                                    .corner_radius(CornerRadius::from(10.0))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        let inner_w = (row_content_w - 16.0).max(160.0);
+                                        ui.set_min_width(inner_w);
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        let mut plane_specs: Vec<(String, crate::cad_sketch::MirrorPlaneSpec)> = vec![
+                                            ("XY Plane".to_owned(), crate::cad_sketch::MirrorPlaneSpec::XY),
+                                            ("YZ Plane".to_owned(), crate::cad_sketch::MirrorPlaneSpec::YZ),
+                                            ("XZ Plane".to_owned(), crate::cad_sketch::MirrorPlaneSpec::XZ),
+                                        ];
+                                        for (pname, pdata) in &ctx_planes {
+                                            let (o, _, _, n) = pdata.world_axes();
+                                            plane_specs.push((
+                                                format!("Plane · {pname}"),
+                                                crate::cad_sketch::MirrorPlaneSpec::CustomPlane {
+                                                    plane_name: pname.clone(),
+                                                    origin: o.to_array(),
+                                                    normal: n.to_array(),
+                                                    plane_uid: (pdata.uid != 0).then_some(pdata.uid),
+                                                },
+                                            ));
+                                        }
+                                        let max_pi = plane_specs.len().saturating_sub(1);
+                                        if chrome.context_menu_mirror_plane_idx > max_pi {
+                                            chrome.context_menu_mirror_plane_idx = 0;
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                            for (idx, (lbl, _)) in plane_specs.iter().enumerate() {
+                                                if ShredderPillButton::new(lbl)
+                                                    .accent(ShredderAccent::Blue)
+                                                    .selected(chrome.context_menu_mirror_plane_idx == idx)
+                                                    .height(24.0)
+                                                    .show(ui)
+                                                    .clicked()
+                                                {
+                                                    chrome.context_menu_mirror_plane_idx = idx;
+                                                }
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ShredderCheckbox::new(
+                                                &mut chrome.context_menu_mirror_dependent,
+                                                "Dependent",
+                                            )
+                                            .box_size(16.0)
+                                            .show(ui);
+                                            if ShredderPillButton::new("Create Mirror")
+                                                .icon(icons::CHECK)
+                                                .accent(ShredderAccent::Green)
+                                                .height(24.0)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                let (_, spec) = plane_specs
+                                                    [chrome.context_menu_mirror_plane_idx]
+                                                    .clone();
+                                                cad_actions.push(
+                                                    CadObjectAction::CreateMirrorSketch {
+                                                        source: Some(target_entity),
+                                                        plane: spec,
+                                                        dependent: chrome.context_menu_mirror_dependent,
+                                                    },
+                                                );
+                                                chrome.context_menu_mirror_expanded = false;
+                                                close_menu = true;
+                                            }
+                                        });
+                                    });
+                            }
+                        }
 
                         crate::ui::shredder_divider(ui);
 
