@@ -31,7 +31,7 @@ use half::f16;
 use image::{ColorType, ImageDecoder};
 
 use crate::ui::{
-    ShredderAccent, ShredderPillButton, ShredderSwitch, ShredderTextField, active_palette,
+    ShredderAccent, ShredderPillButton, ShredderSlider, ShredderTextField, active_palette,
     lerp_color, metrics, shredder_divider, text_font,
 };
 
@@ -67,6 +67,8 @@ pub struct HdriSettings {
 pub enum HdriAction {
     Select(String),
     SetFullViewportEnv(bool),
+    SetRotationRad(f32),
+    SetExposure(f32),
     PickExternal,
     EnsureThumbnails,
     ApplyProjectSettings {
@@ -389,6 +391,7 @@ pub fn select_hdri_entry(
     let _ = save_hdri_settings(&state.to_settings());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn trigger_external_hdri_picker(
     state: &mut GlobalHdriState,
     channels: &HdriWorkerChannels,
@@ -418,10 +421,18 @@ pub fn trigger_external_hdri_picker(
     });
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn trigger_external_hdri_picker(
+    _state: &mut GlobalHdriState,
+    _channels: &HdriWorkerChannels,
+) {
+}
+
 pub fn save_hdri_mode_settings(state: &GlobalHdriState) {
     let _ = save_hdri_settings(&state.to_settings());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn dispatch_env_load(
     state: &mut GlobalHdriState,
     channels: &HdriWorkerChannels,
@@ -467,6 +478,15 @@ fn dispatch_env_load(
         };
         let _ = tx.send(res);
     });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn dispatch_env_load(
+    state: &mut GlobalHdriState,
+    _channels: &HdriWorkerChannels,
+    _entry: &HdriEntry,
+) {
+    state.is_loading_active = false;
 }
 
 fn revert_to_default_hdri(
@@ -524,54 +544,63 @@ fn poll_hdri_workers_and_fallback(
                         save_hdri_mode_settings(&state);
                     }
                 }
+                HdriAction::SetRotationRad(rad) => {
+                    state.env_rotation_rad = rad.rem_euclid(TAU);
+                }
+                HdriAction::SetExposure(exp) => {
+                    state.env_exposure = exp.clamp(0.2, 3.0);
+                }
                 HdriAction::PickExternal => {
                     trigger_external_hdri_picker(&mut state, &channels);
                 }
                 HdriAction::EnsureThumbnails => {
                     if !state.thumbs_requested {
                         state.thumbs_requested = true;
-                        let missing: Vec<HdriEntry> = state
-                            .entries
-                            .iter()
-                            .filter(|e| !previews.by_id.contains_key(&e.id))
-                            .cloned()
-                            .collect();
-                        if !missing.is_empty() {
-                            channels.thumbs_pending.store(missing.len(), Ordering::Relaxed);
-                            let thumb_tx = channels.thumb_tx.clone();
-                            std::thread::spawn(move || {
-                                let cache_dir = hdri_thumb_cache_dir();
-                                for entry in missing {
-                                    if let Some(ref dir) = cache_dir
-                                        && let Some((preview_image, fallback_rgb)) =
-                                            load_cached_thumb(dir, &entry)
-                                    {
-                                        let _ = thumb_tx.send(DecodedThumbResult {
-                                            entry_id: entry.id,
-                                            preview_image,
-                                            fallback_rgb,
-                                        });
-                                        continue;
-                                    }
-                                    if let Ok((w, h, rgba)) = decode_hdri_file(&entry.path) {
-                                        let (preview_image, fallback_rgb) =
-                                            render_hdri_sphere_preview(w, h, &rgba, PREVIEW_SIZE);
-                                        if let Some(ref dir) = cache_dir {
-                                            let _ = save_cached_thumb(
-                                                dir,
-                                                &entry,
-                                                &preview_image,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let missing: Vec<HdriEntry> = state
+                                .entries
+                                .iter()
+                                .filter(|e| !previews.by_id.contains_key(&e.id))
+                                .cloned()
+                                .collect();
+                            if !missing.is_empty() {
+                                channels.thumbs_pending.store(missing.len(), Ordering::Relaxed);
+                                let thumb_tx = channels.thumb_tx.clone();
+                                std::thread::spawn(move || {
+                                    let cache_dir = hdri_thumb_cache_dir();
+                                    for entry in missing {
+                                        if let Some(ref dir) = cache_dir
+                                            && let Some((preview_image, fallback_rgb)) =
+                                                load_cached_thumb(dir, &entry)
+                                        {
+                                            let _ = thumb_tx.send(DecodedThumbResult {
+                                                entry_id: entry.id,
+                                                preview_image,
                                                 fallback_rgb,
-                                            );
+                                            });
+                                            continue;
                                         }
-                                        let _ = thumb_tx.send(DecodedThumbResult {
-                                            entry_id: entry.id,
-                                            preview_image,
-                                            fallback_rgb,
-                                        });
+                                        if let Ok((w, h, rgba)) = decode_hdri_file(&entry.path) {
+                                            let (preview_image, fallback_rgb) =
+                                                render_hdri_sphere_preview(w, h, &rgba, PREVIEW_SIZE);
+                                            if let Some(ref dir) = cache_dir {
+                                                let _ = save_cached_thumb(
+                                                    dir,
+                                                    &entry,
+                                                    &preview_image,
+                                                    fallback_rgb,
+                                                );
+                                            }
+                                            let _ = thumb_tx.send(DecodedThumbResult {
+                                                entry_id: entry.id,
+                                                preview_image,
+                                                fallback_rgb,
+                                            });
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            }
                         }
                     }
                 }
@@ -778,6 +807,7 @@ fn register_preview_texture(
     previews.handles.insert(entry_id.to_owned(), handle);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn locate_hdris_directory() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
@@ -800,6 +830,12 @@ pub fn locate_hdris_directory() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_dir())
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn locate_hdris_directory() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn discover_hdris_in_dir(dir: &Path) -> Vec<HdriEntry> {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -844,6 +880,11 @@ pub fn discover_hdris_in_dir(dir: &Path) -> Vec<HdriEntry> {
             }
         })
         .collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn discover_hdris_in_dir(_dir: &Path) -> Vec<HdriEntry> {
+    Vec::new()
 }
 
 fn make_external_entry(path: &Path) -> HdriEntry {
@@ -928,13 +969,17 @@ pub fn resolve_initial_active_id(
 }
 
 pub fn hdri_config_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         let base = std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("LOCALAPPDATA"))?;
         Some(PathBuf::from(base).join("SHREDDER").join("hdri.cfg"))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
     {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -984,6 +1029,7 @@ pub fn decode_hdri_settings(text: &str) -> HdriSettings {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save_hdri_settings_to(path: &Path, settings: &HdriSettings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -991,11 +1037,22 @@ pub fn save_hdri_settings_to(path: &Path, settings: &HdriSettings) -> std::io::R
     std::fs::write(path, encode_hdri_settings(settings))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn save_hdri_settings_to(_path: &Path, _settings: &HdriSettings) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_hdri_settings_from(path: &Path) -> HdriSettings {
     match std::fs::read_to_string(path) {
         Ok(content) => decode_hdri_settings(&content),
         Err(_) => HdriSettings::default(),
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_hdri_settings_from(_path: &Path) -> HdriSettings {
+    HdriSettings::default()
 }
 
 pub fn save_hdri_settings(settings: &HdriSettings) -> std::io::Result<()> {
@@ -1015,6 +1072,7 @@ fn hdri_thumb_cache_dir() -> Option<PathBuf> {
     hdri_config_path().and_then(|p| p.parent().map(|dir| dir.join("hdri_thumbs")))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn thumb_cache_file(cache_dir: &Path, entry: &HdriEntry) -> Option<PathBuf> {
     let meta = std::fs::metadata(&entry.path).ok()?;
     let len = meta.len();
@@ -1026,6 +1084,7 @@ fn thumb_cache_file(cache_dir: &Path, entry: &HdriEntry) -> Option<PathBuf> {
     Some(cache_dir.join(format!("{hash:016x}_{len}.bin")))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_cached_thumb(cache_dir: &Path, entry: &HdriEntry) -> Option<(Image, [u8; 3])> {
     let path = thumb_cache_file(cache_dir, entry)?;
     let bytes = std::fs::read(path).ok()?;
@@ -1048,6 +1107,12 @@ fn load_cached_thumb(cache_dir: &Path, entry: &HdriEntry) -> Option<(Image, [u8;
     Some((img, fallback))
 }
 
+#[cfg(target_arch = "wasm32")]
+fn load_cached_thumb(_cache_dir: &Path, _entry: &HdriEntry) -> Option<(Image, [u8; 3])> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn save_cached_thumb(
     cache_dir: &Path,
     entry: &HdriEntry,
@@ -1070,6 +1135,7 @@ fn save_cached_thumb(
     std::fs::write(path, out)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn decode_hdri_file(path: &Path) -> Result<(u32, u32, Vec<f32>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("I/O error reading HDRI: {e}"))?;
     let ext = path
@@ -1083,6 +1149,11 @@ pub fn decode_hdri_file(path: &Path) -> Result<(u32, u32, Vec<f32>), String> {
         "hdr" => decode_hdr_bytes(&bytes).or_else(|_| decode_exr_bytes(&bytes)),
         _ => Err("Unsupported HDRI extension".to_owned()),
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn decode_hdri_file(_path: &Path) -> Result<(u32, u32, Vec<f32>), String> {
+    Err("Disk HDRI loading is available in the desktop SHREDDER build".to_owned())
 }
 
 pub fn decode_exr_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<f32>), String> {
@@ -1458,9 +1529,10 @@ pub fn paint_hdri_sphere_preview(
 }
 
 /// Renders the HDRI selector popup contents:
-/// - "Full Viewport HDRI" vs "Only Reflections" toggle switch
-/// - "Link External HDRI..." button
-/// - Searchable list of HDRI environments from `assets/hdris/` + linked external file
+/// - Segmented mode switch ("Reflections Only" | "Full Backdrop")
+/// - Live Rotation (0°–360°) and Exposure (0.2x–3.0x) tuning sliders
+/// - Searchable 2-column spherical preview grid
+/// - Footer button to connect an external `.exr` / `.hdr` environment
 pub fn render_hdri_picker_list(
     ui: &mut egui::Ui,
     state: &GlobalHdriState,
@@ -1474,9 +1546,9 @@ pub fn render_hdri_picker_list(
     let base_id = egui::Id::new("global_hdri_picker_inner");
     let mut picked = false;
 
-    ui.spacing_mut().item_spacing.y = 6.0;
+    ui.spacing_mut().item_spacing.y = 7.0;
 
-    // Header + Mode badge
+    // Header + active environment name
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("HDRI ENVIRONMENT")
@@ -1484,73 +1556,99 @@ pub fn render_hdri_picker_list(
                 .color(pal.text_muted),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mode_text = if state.full_viewport_env {
-                "Full Viewport"
-            } else {
-                "Only Reflections"
-            };
-            let mode_col = if state.full_viewport_env {
-                pal.accent_primary
-            } else {
-                pal.text_muted
-            };
             ui.label(
-                egui::RichText::new(mode_text)
-                    .font(text_font(10.5))
-                    .color(mode_col),
-            );
-        });
-    });
-
-    // Mode Toggle Switch: Only Reflections <-> Full Viewport HDRI
-    let (sw_row_rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
-    ui.painter().rect_filled(
-        sw_row_rect,
-        CornerRadius::from(metrics::ITEM_RADIUS),
-        pal.surface_pressed,
-    );
-    let sw_inner = Rect::from_min_max(
-        pos2(sw_row_rect.left() + 10.0, sw_row_rect.top()),
-        pos2(sw_row_rect.right() - 8.0, sw_row_rect.bottom()),
-    );
-    let mut full_env = state.full_viewport_env;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(sw_inner), |ui| {
-        ui.horizontal_centered(|ui| {
-            ui.label(
-                egui::RichText::new("Full HDRI Backdrop")
-                    .font(text_font(12.0))
+                egui::RichText::new(state.active_display_name())
+                    .font(text_font(11.0))
                     .color(pal.text_primary),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ShredderSwitch::new(&mut full_env)
-                    .size(22.0)
-                    .show(ui)
-                    .changed()
-                {
-                    actions.push(HdriAction::SetFullViewportEnv(full_env));
-                }
-            });
         });
     });
 
-    // External HDRI linker button
-    let link_label = if state.is_picking_external {
-        "Selecting HDRI..."
-    } else if state.external_path.is_some() {
-        "Change Linked HDRI..."
-    } else {
-        "Connect External HDRI..."
-    };
-    if ShredderPillButton::new(link_label)
-        .icon(icons::UPLOAD_SIMPLE)
-        .accent(ShredderAccent::Blue)
-        .height(30.0)
-        .enabled(!state.is_picking_external)
-        .show(ui)
-        .on_hover_text("Browse for an external .exr or .hdr environment file")
-        .clicked()
+    // Full-width segmented mode control: Reflections Only | Full Backdrop
+    let seg_h = 28.0_f32;
+    let inset = 3.0_f32;
+    let (seg_outer, _) = ui.allocate_exact_size(vec2(width, seg_h), Sense::hover());
+    ui.painter().rect_filled(
+        seg_outer,
+        metrics::pill_radius(seg_h),
+        pal.surface_pressed,
+    );
+    let seg_w = ((width - inset * 2.0) * 0.5).max(40.0);
+    let inner_h = seg_h - inset * 2.0;
+    let active_idx = if state.full_viewport_env { 1.0_f32 } else { 0.0_f32 };
+    let anim_idx = ui.ctx().animate_value_with_time(
+        base_id.with("mode_indicator"),
+        active_idx,
+        metrics::ANIM_DURATION,
+    );
+    let ind_rect = Rect::from_min_size(
+        pos2(seg_outer.left() + inset + anim_idx * seg_w, seg_outer.top() + inset),
+        vec2(seg_w, inner_h),
+    );
+    ui.painter().rect_filled(
+        ind_rect,
+        metrics::pill_radius(inner_h),
+        pal.accent_primary,
+    );
+    for (idx, (label, target_full)) in [("Reflections Only", false), ("Full Backdrop", true)]
+        .into_iter()
+        .enumerate()
     {
-        actions.push(HdriAction::PickExternal);
+        let r = Rect::from_min_size(
+            pos2(seg_outer.left() + inset + idx as f32 * seg_w, seg_outer.top() + inset),
+            vec2(seg_w, inner_h),
+        );
+        let resp = ui.interact(r, base_id.with(("mode_seg", idx)), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let selected = state.full_viewport_env == target_full;
+        let fg = if selected {
+            pal.accent_fg
+        } else if resp.hovered() {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        };
+        let g = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), text_font(11.0), fg);
+        ui.painter().galley(
+            pos2(
+                r.center().x - g.size().x * 0.5,
+                r.center().y - g.size().y * 0.5,
+            ),
+            g,
+            fg,
+        );
+        if resp.clicked() && !selected {
+            actions.push(HdriAction::SetFullViewportEnv(target_full));
+        }
+    }
+
+    // Live Rotation & Exposure tuning sliders
+    let mut rot_deg = state.env_rotation_rad.to_degrees().rem_euclid(360.0);
+    let rot_label = format!("{:.0}°", rot_deg);
+    if ShredderSlider::new(&mut rot_deg, 0.0..=360.0)
+        .width(width)
+        .height(20.0)
+        .readouts("Rotation", rot_label)
+        .show(ui)
+        .changed()
+    {
+        actions.push(HdriAction::SetRotationRad(rot_deg.to_radians()));
+    }
+
+    let mut exposure = state.env_exposure.clamp(0.2, 3.0);
+    let exp_label = format!("{:.2}x", exposure);
+    if ShredderSlider::new(&mut exposure, 0.2..=3.0)
+        .width(width)
+        .height(20.0)
+        .readouts("Exposure", exp_label)
+        .show(ui)
+        .changed()
+    {
+        actions.push(HdriAction::SetExposure(exposure));
     }
 
     shredder_divider(ui);
@@ -1563,7 +1661,25 @@ pub fn render_hdri_picker_list(
         .show(ui);
 
     let q = search.trim().to_lowercase();
-    let entries_snapshot = state.entries.clone();
+    let entries_snapshot: Vec<HdriEntry> = state
+        .entries
+        .iter()
+        .filter(|entry| {
+            if q.is_empty() {
+                return true;
+            }
+            let hay = format!(
+                "{} {} {} {}",
+                entry.display_name,
+                entry.ext_badge,
+                if entry.is_external { "external linked" } else { "builtin" },
+                entry.path.to_string_lossy()
+            )
+            .to_lowercase();
+            hay.contains(&q)
+        })
+        .cloned()
+        .collect();
     let mut clicked_id: Option<String> = None;
 
     egui::ScrollArea::vertical()
@@ -1571,124 +1687,146 @@ pub fn render_hdri_picker_list(
         .max_height(max_height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
             let row_w = ui.available_width().max(width - 4.0);
-            let mut any_match = false;
+            let gap = 6.0_f32;
+            let cols: usize = 2;
+            let tile_w = ((row_w - gap) / cols as f32).floor().max(92.0);
+            let tile_h = 78.0_f32;
 
-            for entry in &entries_snapshot {
-                let hay = format!(
-                    "{} {} {} {}",
-                    entry.display_name,
-                    entry.ext_badge,
-                    if entry.is_external { "external linked" } else { "builtin" },
-                    entry.path.to_string_lossy()
-                )
-                .to_lowercase();
-                if !q.is_empty() && !hay.contains(&q) {
-                    continue;
-                }
-                any_match = true;
-                let is_selected = state.active_id == entry.id;
-                let (rect, resp) =
-                    ui.allocate_exact_size(vec2(row_w, metrics::DROPDOWN_HEIGHT), Sense::click());
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-
-                let t = ui.ctx().animate_bool_with_time(
-                    base_id.with(("hdri_row", &entry.id)),
-                    is_selected || resp.hovered(),
-                    0.12,
-                );
-                let row_bg = lerp_color(
-                    Color32::TRANSPARENT,
-                    if is_selected {
-                        pal.accent_primary
-                    } else {
-                        pal.surface_hover
-                    },
-                    t,
-                );
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::from(metrics::ITEM_RADIUS), row_bg);
-
-                let sphere_center = pos2(rect.left() + 18.0, rect.center().y);
-                let [r, g, b] = entry.fallback_rgb;
-                paint_hdri_sphere_preview(
-                    ui,
-                    sphere_center,
-                    12.0,
-                    &entry.id,
-                    Color32::from_rgb(r, g, b),
-                    previews,
-                );
-
-                let text_col = if is_selected {
-                    pal.accent_fg
-                } else {
-                    pal.text_primary
-                };
-                let badge_text = if entry.is_external {
-                    format!("EXT · {}", entry.ext_badge)
-                } else {
-                    entry.ext_badge.clone()
-                };
-                let badge_col = if is_selected {
-                    pal.accent_fg.gamma_multiply(0.85)
-                } else {
-                    pal.text_muted
-                };
-                let badge_g =
-                    ui.painter()
-                        .layout_no_wrap(badge_text, text_font(10.0), badge_col);
-                let badge_w = badge_g.size().x + 8.0;
-                ui.painter().galley(
-                    pos2(
-                        rect.right() - 8.0 - badge_g.size().x,
-                        rect.center().y - badge_g.size().y * 0.5,
-                    ),
-                    badge_g,
-                    badge_col,
-                );
-
-                let label_g = ui.painter().layout_no_wrap(
-                    entry.display_name.clone(),
-                    text_font(12.5),
-                    text_col,
-                );
-                let text_left = rect.left() + 38.0;
-                let max_text_w = (rect.right() - 10.0 - badge_w - text_left).max(20.0);
-                ui.painter()
-                    .with_clip_rect(Rect::from_min_max(
-                        pos2(text_left, rect.top()),
-                        pos2(text_left + max_text_w, rect.bottom()),
-                    ))
-                    .galley(
-                        pos2(text_left, rect.center().y - label_g.size().y * 0.5),
-                        label_g,
-                        text_col,
-                    );
-
-                let _ = resp.clone().on_hover_text(entry.path.to_string_lossy());
-                if resp.clicked() {
-                    clicked_id = Some(entry.id.clone());
-                    picked = true;
-                }
-            }
-
-            if !any_match {
+            if entries_snapshot.is_empty() {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new("No matching HDRIs")
                         .font(text_font(11.5))
                         .color(pal.text_muted),
                 );
+                return;
+            }
+
+            ui.spacing_mut().item_spacing.y = gap;
+            for chunk in entries_snapshot.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for entry in chunk {
+                        let is_selected = state.active_id == entry.id;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+
+                        let t = ui.ctx().animate_bool_with_time(
+                            base_id.with(("hdri_tile", &entry.id)),
+                            is_selected || resp.hovered(),
+                            0.12,
+                        );
+                        let tile_bg = lerp_color(
+                            pal.surface_pressed,
+                            if is_selected {
+                                pal.accent_primary
+                            } else {
+                                pal.surface_hover
+                            },
+                            t,
+                        );
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::from(metrics::ITEM_RADIUS),
+                            tile_bg,
+                        );
+
+                        let sphere_center = pos2(rect.center().x, rect.top() + 27.0);
+                        let [r, g, b] = entry.fallback_rgb;
+                        paint_hdri_sphere_preview(
+                            ui,
+                            sphere_center,
+                            18.0,
+                            &entry.id,
+                            Color32::from_rgb(r, g, b),
+                            previews,
+                        );
+
+                        let badge_text = if entry.is_external {
+                            "EXT".to_owned()
+                        } else {
+                            entry.ext_badge.clone()
+                        };
+                        let badge_col = if is_selected {
+                            pal.accent_fg.gamma_multiply(0.85)
+                        } else {
+                            pal.text_muted
+                        };
+                        let badge_g =
+                            ui.painter()
+                                .layout_no_wrap(badge_text, text_font(9.0), badge_col);
+                        ui.painter().galley(
+                            pos2(rect.right() - 6.0 - badge_g.size().x, rect.top() + 5.0),
+                            badge_g,
+                            badge_col,
+                        );
+
+                        let text_col = if is_selected {
+                            pal.accent_fg
+                        } else {
+                            pal.text_primary
+                        };
+                        let label_g = ui.painter().layout_no_wrap(
+                            entry.display_name.clone(),
+                            text_font(11.0),
+                            text_col,
+                        );
+                        let pad_x = 6.0;
+                        let avail_w = (rect.width() - pad_x * 2.0).max(20.0);
+                        let text_x = if label_g.size().x <= avail_w {
+                            rect.center().x - label_g.size().x * 0.5
+                        } else {
+                            rect.left() + pad_x
+                        };
+                        let text_y = rect.bottom() - 14.0 - label_g.size().y * 0.5;
+                        ui.painter()
+                            .with_clip_rect(Rect::from_min_max(
+                                pos2(rect.left() + pad_x, rect.bottom() - 24.0),
+                                pos2(rect.right() - pad_x, rect.bottom() - 3.0),
+                            ))
+                            .galley(pos2(text_x, text_y), label_g, text_col);
+
+                        let _ = resp.clone().on_hover_text(entry.path.to_string_lossy());
+                        if resp.clicked() {
+                            clicked_id = Some(entry.id.clone());
+                            picked = true;
+                        }
+                    }
+                });
             }
         });
 
     if let Some(id) = clicked_id {
         actions.push(HdriAction::Select(id));
     }
+
+    shredder_divider(ui);
+
+    // Footer external HDRI linker
+    let link_label = if state.is_picking_external {
+        "Selecting HDRI..."
+    } else if state.external_path.is_some() {
+        "Change Linked HDRI..."
+    } else {
+        "Connect External HDRI..."
+    };
+    ui.horizontal(|ui| {
+        if ShredderPillButton::new(link_label)
+            .icon(icons::UPLOAD_SIMPLE)
+            .accent(ShredderAccent::Blue)
+            .height(30.0)
+            .enabled(!state.is_picking_external)
+            .show(ui)
+            .on_hover_text("Browse for an external .exr or .hdr environment file")
+            .clicked()
+        {
+            actions.push(HdriAction::PickExternal);
+        }
+    });
 
     picked
 }

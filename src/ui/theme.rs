@@ -460,13 +460,17 @@ pub fn decode_theme_settings(text: &str) -> ShredderThemeState {
 
 /// Returns the user configuration file path for persistent theme preferences.
 pub fn theme_config_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         let base = std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("LOCALAPPDATA"))?;
         Some(PathBuf::from(base).join("SHREDDER").join("theme.cfg"))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
     {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -475,6 +479,7 @@ pub fn theme_config_path() -> Option<PathBuf> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save_theme_settings_to(path: &Path, state: &ShredderThemeState) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -482,11 +487,22 @@ pub fn save_theme_settings_to(path: &Path, state: &ShredderThemeState) -> std::i
     std::fs::write(path, encode_theme_settings(state))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn save_theme_settings_to(_path: &Path, _state: &ShredderThemeState) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_theme_settings_from(path: &Path) -> ShredderThemeState {
     match std::fs::read_to_string(path) {
         Ok(content) => decode_theme_settings(&content),
         Err(_) => ShredderThemeState::default(),
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_theme_settings_from(_path: &Path) -> ShredderThemeState {
+    ShredderThemeState::default()
 }
 
 pub fn save_theme_settings(state: &ShredderThemeState) -> std::io::Result<()> {

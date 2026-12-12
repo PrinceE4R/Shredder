@@ -373,6 +373,7 @@ pub fn save_project_file(path: &Path, project: &ShredderProjectFile) -> Result<P
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save_project_archive(
     path: &Path,
     archive: &ShredderProjectArchive,
@@ -388,13 +389,27 @@ pub fn save_project_archive(
     Ok(target)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn save_project_archive(
+    _path: &Path,
+    _archive: &ShredderProjectArchive,
+) -> Result<PathBuf, String> {
+    Err("Direct disk saving is available in the desktop SHREDDER build".to_owned())
+}
+
 pub fn load_project_file(path: &Path) -> Result<ShredderProjectFile, String> {
     Ok(load_project_archive(path)?.project)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_project_archive(path: &Path) -> Result<ShredderProjectArchive, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Read error: {e}"))?;
     decode_project_zip(&bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_project_archive(_path: &Path) -> Result<ShredderProjectArchive, String> {
+    Err("Direct disk loading is available in the desktop SHREDDER build".to_owned())
 }
 
 pub fn parse_project_json(raw: &str) -> Result<ShredderProjectFile, String> {
@@ -740,6 +755,7 @@ impl Default for ProjectDialogChannel {
 }
 
 impl ProjectDialogChannel {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn trigger_open(&mut self, initial_dir: Option<PathBuf>) {
         if self.pending_dialog {
             return;
@@ -759,6 +775,12 @@ impl ProjectDialogChannel {
         });
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn trigger_open(&mut self, _initial_dir: Option<PathBuf>) {
+        let _ = self.tx.send(ProjectDialogResult::OpenPicked(None));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn trigger_save_as(
         &mut self,
         initial_path: Option<&Path>,
@@ -789,6 +811,18 @@ impl ProjectDialogChannel {
                 path: dlg.save_file(),
                 archive,
             });
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn trigger_save_as(
+        &mut self,
+        _initial_path: Option<&Path>,
+        archive: ShredderProjectArchive,
+    ) {
+        let _ = self.tx.send(ProjectDialogResult::SavePicked {
+            path: None,
+            archive,
         });
     }
 

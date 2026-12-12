@@ -16,8 +16,8 @@ use crate::materials::{
     render_material_picker_list,
 };
 use crate::ui::{
-    ExpandMode, IsoFaceIcon, ShredderAccent, ShredderButton, ShredderDropdown, active_palette,
-    lerp_color, metrics, text_font,
+    ExpandMode, ShredderAccent, ShredderButton, ShredderDropdown, ShredderMenuEntry,
+    active_palette, icon_font, lerp_color, metrics, show_menu_popup, text_font,
 };
 use crate::viewport::{ViewPreset, ViewportCameraState, ViewportDisplayState, ViewportInputGate};
 
@@ -196,14 +196,11 @@ pub struct HdriToolbarContext<'a> {
     pub search: &'a mut String,
 }
 
-/// Renders the viewport toolbar strip directly below the top bar:
-/// - Left: Workspace mode selector (`Model Mode` dropdown) + Global Material button + HDRI button.
-/// - Right: `3D Cube` vertically centered on the far right, with a 5x2 grid immediately to its
-///   left:
-///   - Top row: `Front`, `Top`, `Side`, `Flip`, `Anticlockwise`
-///   - Bottom row: `Vertices`, `Boundary Edges`, `Wireframe Edges`, `Show Surfaces`, `Clockwise`
-/// All morph buttons use `ExpandMode::FromCenter` and the top bar's button size/spacing so
-/// icons unfold in place without moving neighbors.
+/// Renders the viewport toolbar strip directly inside the open viewport corridor:
+/// - Left: Workspace mode selector + Global Material swatch trigger + HDRI swatch trigger.
+/// - Right: Single-row display & camera cluster (`Views` popup, `Ortho/Persp`, `Vertices`,
+///   `Boundary`, `Wireframe`, `Surfaces`) directly beside a compact interactive 3D View Cube
+///   with inline `CCW` / `Flip` / `CW` micro-controls tucked beneath it.
 /// Returns `[left_controls_rect, right_controls_rect]` for viewport pointer gating.
 #[allow(clippy::too_many_arguments)]
 pub fn render_viewport_toolbar(
@@ -224,30 +221,47 @@ pub fn render_viewport_toolbar(
     display: &mut ViewportDisplayState,
     gate: &mut ViewportInputGate,
 ) -> [Rect; 2] {
-    let full_width = full_width.max(400.0);
-    let actual_cube_d = cube_d.clamp(68.0, 92.0).min((full_width * 0.12).max(68.0));
-    let row_gap = (btn_h * 0.42).clamp(12.0, 16.0);
-    let two_rows_h = btn_h * 2.0 + row_gap;
-    let band_h = actual_cube_d.max(two_rows_h);
+    let full_width = full_width.max(280.0);
+    let actual_cube_d = cube_d.clamp(80.0, 92.0).min((full_width * 0.22).max(80.0));
+    let roll_row_h = 24.0_f32;
+    let roll_gap = 6.0_f32;
+    let cube_col_h = actual_cube_d + roll_gap + roll_row_h;
+    let band_h = cube_col_h.max(btn_h + 8.0);
 
-    let mode_w = (full_width * 0.14).clamp(128.0, 156.0);
+    let mode_w = (full_width * 0.17).clamp(118.0, 152.0);
     let mat_btn_d = metrics::DROPDOWN_HEIGHT;
-    let mat_gap = 10.0;
+    let mat_gap = 8.0;
     let hdri_btn_d = metrics::DROPDOWN_HEIGHT;
-    let hdri_gap = 10.0;
-    let center_gap = 20.0;
-    let avail_right = (full_width
-        - left_pad
-        - mode_w
-        - mat_gap
-        - mat_btn_d
-        - hdri_gap
-        - hdri_btn_d
-        - center_gap
-        - right_pad)
-        .max(160.0);
-    let eff_spacing = ((avail_right - 5.0 * btn_h - actual_cube_d) / 5.0).clamp(8.0, btn_spacing);
-    let grid_w = 5.0 * btn_h + 4.0 * eff_spacing;
+    let hdri_gap = 8.0;
+    let center_gap = 14.0;
+    let left_cluster_w = mode_w + mat_gap + mat_btn_d + hdri_gap + hdri_btn_d;
+    let left_cluster_h = metrics::DROPDOWN_HEIGHT;
+
+    let cube_gap = 12.0_f32;
+    let avail_right = (full_width - left_pad - left_cluster_w - center_gap - right_pad)
+        .max(actual_cube_d);
+    let slot_gap = btn_spacing.clamp(6.0, 10.0);
+    let row_gap = 8.0_f32;
+    // Fixed slot width generously fits every expanded pill label ("Wireframe", "Boundary", "Surfaces", etc.)
+    // so hovering any button expands smoothly in place without shifting or colliding with neighbors.
+    let slot_w = (btn_h * metrics::BUTTON_EXPAND_RATIO).max(96.0);
+    let space_for_rows = (avail_right - actual_cube_d - cube_gap).max(0.0);
+    let two_row_cols: usize = if space_for_rows >= slot_w * 3.0 + slot_gap * 2.0 {
+        3
+    } else if space_for_rows >= slot_w * 2.0 + slot_gap {
+        2
+    } else if space_for_rows >= slot_w {
+        1
+    } else {
+        0
+    };
+    let rows_total_w = if two_row_cols > 0 {
+        slot_w * two_row_cols as f32 + slot_gap * (two_row_cols.saturating_sub(1) as f32)
+    } else {
+        0.0
+    };
+    let rows_total_h = btn_h * 2.0 + row_gap;
+    let band_h = band_h.max(rows_total_h + 6.0);
     let active_preset = cam_state.nearest_preset();
 
     let bar_rect = Rect::from_min_size(top_left, vec2(full_width, band_h));
@@ -257,13 +271,10 @@ pub fn render_viewport_toolbar(
     let pal = active_palette(ctx);
     let mat_popup_id = egui::Id::new("viewport_global_material_popup");
     let hdri_popup_id = egui::Id::new("viewport_hdri_popup");
+    let views_popup_id = egui::Id::new(("shredder_top_menu", "viewport_quick_views"));
 
-    let left_cluster_w = mode_w + mat_gap + mat_btn_d + hdri_gap + hdri_btn_d;
-    let left_cluster_h = metrics::DROPDOWN_HEIGHT;
-    let left_origin = pos2(
-        bar_rect.left() + left_pad,
-        bar_rect.center().y - left_cluster_h * 0.5,
-    );
+    let row_top_offset = ((btn_h - left_cluster_h).max(0.0) * 0.5) + 4.0;
+    let left_origin = pos2(bar_rect.left() + left_pad, bar_rect.top() + row_top_offset);
 
     let HdriToolbarContext {
         state: hdri_state,
@@ -331,7 +342,7 @@ pub fn render_viewport_toolbar(
                         .inner_margin(egui::Margin::same(8))
                         .stroke(Stroke::NONE);
 
-                    let mat_popup_w = 258.0;
+                    let mat_popup_w = 296.0;
                     if let Some(pop_resp) = egui::Popup::menu(&mat_resp)
                         .id(mat_popup_id)
                         .align(egui::RectAlign::BOTTOM_START)
@@ -353,7 +364,7 @@ pub fn render_viewport_toolbar(
                                 mat_search,
                                 "global_mat_picker",
                                 mat_popup_w - 16.0,
-                                332.0,
+                                348.0,
                             ) {
                                 ui.close();
                             }
@@ -430,7 +441,7 @@ pub fn render_viewport_toolbar(
                         "HDRI Environment: {active_name} ({mode_tag})"
                     ));
 
-                    let hdri_popup_w = 276.0;
+                    let hdri_popup_w = 304.0;
                     if let Some(h_state) = hdri_state
                         && let Some(pop_resp) = egui::Popup::menu(&hdri_resp)
                             .id(hdri_popup_id)
@@ -452,7 +463,7 @@ pub fn render_viewport_toolbar(
                                     hdri_previews,
                                     hdri_search,
                                     hdri_popup_w - 16.0,
-                                    270.0,
+                                    256.0,
                                 ) {
                                     ui.close();
                                 }
@@ -468,194 +479,373 @@ pub fn render_viewport_toolbar(
             );
         });
 
-    let right_cluster_w = grid_w + eff_spacing + actual_cube_d;
-    let right_origin_x = (bar_rect.right() - right_pad - right_cluster_w)
+    let right_area_w = avail_right;
+    let right_origin_x = (bar_rect.right() - right_pad - right_area_w)
         .max(left_origin.x + left_cluster_w + center_gap);
     egui::Area::new("shredder_viewport_toolbar_right".into())
         .order(egui::Order::Middle)
         .fixed_pos(pos2(right_origin_x, bar_rect.top()))
-        .default_size(vec2(right_cluster_w, band_h))
+        .default_size(vec2(right_area_w, band_h))
         .show(ctx, |ui| {
             ui.allocate_ui_with_layout(
-                vec2(right_cluster_w, band_h),
-                Layout::right_to_left(Align::Center),
+                vec2(right_area_w, band_h),
+                Layout::right_to_left(Align::Min),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = eff_spacing;
+                    ui.spacing_mut().item_spacing.x = 0.0;
 
-                    // Far right: Interactive 3D Cube spanning the 2-row band height
-                    let (cube_rect, cube_resp) = ui.allocate_exact_size(
-                        vec2(actual_cube_d, actual_cube_d),
-                        Sense::click_and_drag(),
-                    );
-                    max_right_x = cube_rect.right();
-                    draw_interactive_3d_cube(ui, cube_rect, &cube_resp, cam_state, gate);
-
-                    // Left-of-cube 5x2 grid so Clockwise sits directly below Anticlockwise
+                    // Far right: Crisp 80-92px 3D View Cube with generously spaced roll/flip pills below
                     ui.allocate_ui_with_layout(
-                        vec2(grid_w, two_rows_h),
-                        Layout::top_down(Align::Max),
+                        vec2(actual_cube_d, cube_col_h),
+                        Layout::top_down(Align::Center),
                         |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.spacing_mut().item_spacing.y = roll_gap;
+                            let (cube_rect, cube_resp) = ui.allocate_exact_size(
+                                vec2(actual_cube_d, actual_cube_d),
+                                Sense::click_and_drag(),
+                            );
+                            max_right_x = cube_rect.right();
+                            min_right_x = min_right_x.min(cube_rect.left());
+                            draw_interactive_3d_cube(ui, cube_rect, &cube_resp, cam_state, gate);
 
-                                // Top row (left -> right): Front | Top | Side | Flip | Anticlockwise
-                                ui.allocate_ui_with_layout(
-                                    vec2(grid_w, btn_h),
-                                    Layout::right_to_left(Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = eff_spacing;
-
-                                        if ShredderButton::new(
+                            // Spaced 3-button camera roll/flip row centered cleanly beneath the View Cube
+                            let mini_gap = 5.0_f32;
+                            let mini_w = ((actual_cube_d - mini_gap * 2.0) / 3.0)
+                                .floor()
+                                .clamp(22.0, 28.0);
+                            let roll_total_w = mini_w * 3.0 + mini_gap * 2.0;
+                            ui.allocate_ui_with_layout(
+                                vec2(roll_total_w, roll_row_h),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = mini_gap;
+                                    for (idx, (icon, tip, action)) in [
+                                        (
                                             icons::ARROW_COUNTER_CLOCKWISE,
-                                            "Anticlockwise",
-                                        )
-                                        .accent(ShredderAccent::Blue)
-                                        .height(btn_h)
-                                        .expand_mode(ExpandMode::FromCenter)
-                                        .tooltip("Rotate 90° Anticlockwise")
-                                        .show(ui)
-                                        .clicked()
-                                        {
-                                            cam_state.rotate_roll_90(false);
+                                            "Roll 90° Anticlockwise",
+                                            0u8,
+                                        ),
+                                        (icons::SWAP, "Flip Opposite View", 1u8),
+                                        (icons::ARROW_CLOCKWISE, "Roll 90° Clockwise", 2u8),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            vec2(mini_w, roll_row_h),
+                                            Sense::click(),
+                                        );
+                                        min_right_x = min_right_x.min(r.left());
+                                        max_right_x = max_right_x.max(r.right());
+                                        if resp.hovered() || resp.is_pointer_button_down_on() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            gate.pointer_over_ui = true;
                                         }
-
-                                        if ShredderButton::new(icons::SWAP, "Flip")
-                                            .accent(ShredderAccent::Blue)
-                                            .height(btn_h)
-                                            .expand_mode(ExpandMode::FromCenter)
-                                            .tooltip("Flip to Opposite View")
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            cam_state.flip_opposite();
+                                        let t = ui.ctx().animate_bool_with_time(
+                                            egui::Id::new(("vc_mini_roll", idx)),
+                                            resp.hovered(),
+                                            0.12,
+                                        );
+                                        let bg = lerp_color(pal.surface, pal.accent_primary, t);
+                                        ui.painter().rect_filled(
+                                            r,
+                                            metrics::pill_radius(roll_row_h),
+                                            bg,
+                                        );
+                                        let fg = lerp_color(pal.text_primary, pal.accent_fg, t);
+                                        let g = ui.painter().layout_no_wrap(
+                                            icon.to_owned(),
+                                            icon_font(13.0),
+                                            fg,
+                                        );
+                                        ui.painter().galley(
+                                            pos2(
+                                                r.center().x - g.size().x * 0.5,
+                                                r.center().y - g.size().y * 0.5,
+                                            ),
+                                            g,
+                                            fg,
+                                        );
+                                        if resp.on_hover_text(tip).clicked() {
+                                            match action {
+                                                0 => cam_state.rotate_roll_90(false),
+                                                1 => cam_state.flip_opposite(),
+                                                _ => cam_state.rotate_roll_90(true),
+                                            }
                                         }
+                                    }
+                                },
+                            );
+                        },
+                    );
 
-                                        if ShredderButton::new(icons::CUBE, "Side")
-                                            .iso_face(IsoFaceIcon::Side)
-                                            .accent(ShredderAccent::Blue)
-                                            .active(active_preset == Some(ViewPreset::Right))
-                                            .height(btn_h)
-                                            .expand_mode(ExpandMode::FromCenter)
-                                            .tooltip("Side View (3)")
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            cam_state.snap_to(ViewPreset::Right);
+                    // Two fixed-slot rows beside the ViewCube: every button reserves its full expanded pill width
+                    // inside a centered column slot so hovering expands smoothly with zero shifting or jitter.
+                    if two_row_cols > 0 {
+                        ui.add_space(cube_gap);
+                        let top_pad = ((actual_cube_d - rows_total_h) * 0.5).max(0.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(rows_total_w, rows_total_h + top_pad),
+                            Layout::top_down(Align::Max),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = vec2(0.0, row_gap);
+                                if top_pad > 0.5 {
+                                    ui.add_space(top_pad);
+                                }
+
+                                // Helper rendering one ShredderButton centered in a fixed `slot_w x btn_h` cell
+                                // using `ExpandMode::ReserveExpanded` so its idle & hovered center never moves.
+                                let render_slot =
+                                    |ui: &mut egui::Ui,
+                                     btn: ShredderButton<'_>,
+                                     min_rx: &mut f32,
+                                     gate: &mut ViewportInputGate|
+                                     -> egui::Response {
+                                        let inner = ui.allocate_ui_with_layout(
+                                            vec2(slot_w, btn_h),
+                                            Layout::top_down(Align::Center),
+                                            |ui| btn.expand_mode(ExpandMode::ReserveExpanded).show(ui),
+                                        );
+                                        let resp = inner.inner;
+                                        *min_rx = (*min_rx).min(inner.response.rect.left());
+                                        if resp.hovered() || resp.is_pointer_button_down_on() {
+                                            gate.pointer_over_ui = true;
                                         }
+                                        resp
+                                    };
 
-                                        if ShredderButton::new(icons::CUBE, "Top")
-                                            .iso_face(IsoFaceIcon::Top)
-                                            .accent(ShredderAccent::Blue)
-                                            .active(active_preset == Some(ViewPreset::Top))
-                                            .height(btn_h)
-                                            .expand_mode(ExpandMode::FromCenter)
-                                            .tooltip("Top View (7)")
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            cam_state.snap_to(ViewPreset::Top);
-                                        }
-
-                                        let front_resp = ShredderButton::new(icons::CUBE, "Front")
-                                            .iso_face(IsoFaceIcon::Front)
-                                            .accent(ShredderAccent::Blue)
-                                            .active(active_preset == Some(ViewPreset::Front))
-                                            .height(btn_h)
-                                            .expand_mode(ExpandMode::FromCenter)
-                                            .tooltip("Front View (1)")
-                                            .show(ui);
-                                        min_right_x = min_right_x.min(front_resp.rect.left());
-                                        if front_resp.clicked() {
-                                            cam_state.snap_to(ViewPreset::Front);
-                                        }
-                                    },
-                                );
-
-                                ui.add_space(row_gap);
-
-                                // Bottom row (left -> right): Vertices | Boundary | Wireframe | Surfaces | Clockwise
+                                // ---- TOP ROW: Views | Ortho/Persp | Surfaces ----
+                                let mut views_resp_opt: Option<egui::Response> = None;
                                 ui.allocate_ui_with_layout(
-                                    vec2(grid_w, btn_h),
-                                    Layout::right_to_left(Align::Center),
+                                    vec2(rows_total_w, btn_h),
+                                    Layout::left_to_right(Align::Center),
                                     |ui| {
-                                        ui.spacing_mut().item_spacing.x = eff_spacing;
+                                        ui.spacing_mut().item_spacing.x = slot_gap;
 
-                                        if ShredderButton::new(
-                                            icons::ARROW_CLOCKWISE,
-                                            "Clockwise",
-                                        )
-                                        .accent(ShredderAccent::Blue)
-                                        .height(btn_h)
-                                        .expand_mode(ExpandMode::FromCenter)
-                                        .tooltip("Rotate 90° Clockwise")
-                                        .show(ui)
-                                        .clicked()
-                                        {
-                                            cam_state.rotate_roll_90(true);
+                                        // Quick-Snap Views menu button
+                                        let views_open =
+                                            egui::Popup::is_id_open(ui.ctx(), views_popup_id);
+                                        let views_resp = render_slot(
+                                            ui,
+                                            ShredderButton::new(icons::CUBE, "Views")
+                                                .accent(ShredderAccent::Blue)
+                                                .active(views_open)
+                                                .height(btn_h)
+                                                .tooltip("Camera Views & Projection"),
+                                            &mut min_right_x,
+                                            gate,
+                                        );
+                                        views_resp_opt = Some(views_resp);
+
+                                        if two_row_cols >= 2 {
+                                            let proj_lbl = if cam_state.orthographic {
+                                                "Ortho"
+                                            } else {
+                                                "Persp"
+                                            };
+                                            let proj_resp = render_slot(
+                                                ui,
+                                                ShredderButton::new(icons::CUBE_FOCUS, proj_lbl)
+                                                    .accent(ShredderAccent::Blue)
+                                                    .active(cam_state.orthographic)
+                                                    .height(btn_h)
+                                                    .tooltip("Toggle Orthographic / Perspective (5)"),
+                                                &mut min_right_x,
+                                                gate,
+                                            );
+                                            if proj_resp.clicked() {
+                                                cam_state.orthographic = !cam_state.orthographic;
+                                            }
                                         }
 
-                                        if ShredderButton::new(icons::CIRCLE, "Show Surfaces")
-                                            .accent(ShredderAccent::Blue)
-                                            .active(display.show_surfaces)
-                                            .height(btn_h)
-                                            .expand_mode(ExpandMode::FromCenter)
-                                            .tooltip("Toggle Surface Shading")
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            display.show_surfaces = !display.show_surfaces;
-                                        }
-
-                                        if ShredderButton::new(
-                                            icons::GLOBE_SIMPLE,
-                                            "Wireframe Edges",
-                                        )
-                                        .accent(ShredderAccent::Blue)
-                                        .active(display.show_wireframe_edges)
-                                        .height(btn_h)
-                                        .expand_mode(ExpandMode::FromCenter)
-                                        .tooltip("Toggle Wireframe Edges")
-                                        .show(ui)
-                                        .clicked()
-                                        {
-                                            display.show_wireframe_edges =
-                                                !display.show_wireframe_edges;
-                                        }
-
-                                        if ShredderButton::new(
-                                            icons::CIRCLE_DASHED,
-                                            "Boundary Edges",
-                                        )
-                                        .accent(ShredderAccent::Blue)
-                                        .active(display.show_boundary_edges)
-                                        .height(btn_h)
-                                        .expand_mode(ExpandMode::FromCenter)
-                                        .tooltip("Toggle Boundary Edges")
-                                        .show(ui)
-                                        .clicked()
-                                        {
-                                            display.show_boundary_edges =
-                                                !display.show_boundary_edges;
-                                        }
-
-                                        let vert_resp = ShredderButton::new(
-                                            icons::DOTS_NINE,
-                                            "Vertices",
-                                        )
-                                        .accent(ShredderAccent::Blue)
-                                        .active(display.show_vertices)
-                                        .height(btn_h)
-                                        .expand_mode(ExpandMode::FromCenter)
-                                        .tooltip("Toggle Vertices")
-                                        .show(ui);
-                                        min_right_x = min_right_x.min(vert_resp.rect.left());
-                                        if vert_resp.clicked() {
-                                            display.show_vertices = !display.show_vertices;
+                                        if two_row_cols >= 3 {
+                                            let surf_resp = render_slot(
+                                                ui,
+                                                ShredderButton::new(icons::CIRCLE, "Surfaces")
+                                                    .accent(ShredderAccent::Blue)
+                                                    .active(display.show_surfaces)
+                                                    .height(btn_h)
+                                                    .tooltip("Toggle Surface Shading"),
+                                                &mut min_right_x,
+                                                gate,
+                                            );
+                                            if surf_resp.clicked() {
+                                                display.show_surfaces = !display.show_surfaces;
+                                            }
                                         }
                                     },
                                 );
-                    },
-                );
-            });
+
+                                // ---- BOTTOM ROW: Wireframe | Boundary | Vertices (or compact fallbacks) ----
+                                ui.allocate_ui_with_layout(
+                                    vec2(rows_total_w, btn_h),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = slot_gap;
+
+                                        if two_row_cols == 1 {
+                                            let proj_lbl = if cam_state.orthographic {
+                                                "Ortho"
+                                            } else {
+                                                "Persp"
+                                            };
+                                            let proj_resp = render_slot(
+                                                ui,
+                                                ShredderButton::new(icons::CUBE_FOCUS, proj_lbl)
+                                                    .accent(ShredderAccent::Blue)
+                                                    .active(cam_state.orthographic)
+                                                    .height(btn_h)
+                                                    .tooltip("Toggle Orthographic / Perspective (5)"),
+                                                &mut min_right_x,
+                                                gate,
+                                            );
+                                            if proj_resp.clicked() {
+                                                cam_state.orthographic = !cam_state.orthographic;
+                                            }
+                                        } else if two_row_cols == 2 {
+                                            let surf_resp = render_slot(
+                                                ui,
+                                                ShredderButton::new(icons::CIRCLE, "Surfaces")
+                                                    .accent(ShredderAccent::Blue)
+                                                    .active(display.show_surfaces)
+                                                    .height(btn_h)
+                                                    .tooltip("Toggle Surface Shading"),
+                                                &mut min_right_x,
+                                                gate,
+                                            );
+                                            if surf_resp.clicked() {
+                                                display.show_surfaces = !display.show_surfaces;
+                                            }
+
+                                            let wire_resp = render_slot(
+                                                ui,
+                                                ShredderButton::new(icons::GLOBE_SIMPLE, "Wireframe")
+                                                    .accent(ShredderAccent::Blue)
+                                                    .active(display.show_wireframe_edges)
+                                                    .height(btn_h)
+                                                    .tooltip("Toggle Wireframe Edges"),
+                                                &mut min_right_x,
+                                                gate,
+                                            );
+                                            if wire_resp.clicked() {
+                                                display.show_wireframe_edges =
+                                                    !display.show_wireframe_edges;
+                                            }
+                                        } else {
+                                            let wire_resp = render_slot(
+                                                ui,
+                                                ShredderButton::new(icons::GLOBE_SIMPLE, "Wireframe")
+                                                    .accent(ShredderAccent::Blue)
+                                                    .active(display.show_wireframe_edges)
+                                                    .height(btn_h)
+                                                    .tooltip("Toggle Wireframe Edges"),
+                                                &mut min_right_x,
+                                                gate,
+                                            );
+                                            if wire_resp.clicked() {
+                                                display.show_wireframe_edges =
+                                                    !display.show_wireframe_edges;
+                                            }
+
+                                            let bnd_resp = render_slot(
+                                                ui,
+                                                ShredderButton::new(icons::CIRCLE_DASHED, "Boundary")
+                                                    .accent(ShredderAccent::Blue)
+                                                    .active(display.show_boundary_edges)
+                                                    .height(btn_h)
+                                                    .tooltip("Toggle Boundary Edges"),
+                                                &mut min_right_x,
+                                                gate,
+                                            );
+                                            if bnd_resp.clicked() {
+                                                display.show_boundary_edges =
+                                                    !display.show_boundary_edges;
+                                            }
+
+                                            let vert_resp = render_slot(
+                                                ui,
+                                                ShredderButton::new(icons::DOTS_NINE, "Vertices")
+                                                    .accent(ShredderAccent::Blue)
+                                                    .active(display.show_vertices)
+                                                    .height(btn_h)
+                                                    .tooltip("Toggle Vertices"),
+                                                &mut min_right_x,
+                                                gate,
+                                            );
+                                            if vert_resp.clicked() {
+                                                display.show_vertices = !display.show_vertices;
+                                            }
+                                        }
+                                    },
+                                );
+
+                                // Quick-Snap Views popup menu attached to the Views button
+                                if let Some(ref views_resp) = views_resp_opt {
+                                    let views_open =
+                                        egui::Popup::is_id_open(ui.ctx(), views_popup_id);
+                                    let view_entries = [
+                                        ShredderMenuEntry::action("front", icons::CUBE, "Front View")
+                                            .with_shortcut("1")
+                                            .active(active_preset == Some(ViewPreset::Front)),
+                                        ShredderMenuEntry::action("top", icons::CUBE, "Top View")
+                                            .with_shortcut("7")
+                                            .active(active_preset == Some(ViewPreset::Top)),
+                                        ShredderMenuEntry::action("right", icons::CUBE, "Side View")
+                                            .with_shortcut("3")
+                                            .active(active_preset == Some(ViewPreset::Right)),
+                                        ShredderMenuEntry::action("back", icons::CUBE, "Back View")
+                                            .active(active_preset == Some(ViewPreset::Back)),
+                                        ShredderMenuEntry::action("left", icons::CUBE, "Left View")
+                                            .active(active_preset == Some(ViewPreset::Left)),
+                                        ShredderMenuEntry::action("bottom", icons::CUBE, "Bottom View")
+                                            .active(active_preset == Some(ViewPreset::Bottom)),
+                                        ShredderMenuEntry::Divider,
+                                        ShredderMenuEntry::action(
+                                            "toggle_ortho",
+                                            icons::CUBE_FOCUS,
+                                            if cam_state.orthographic {
+                                                "Switch to Perspective"
+                                            } else {
+                                                "Switch to Orthographic"
+                                            },
+                                        )
+                                        .with_shortcut("5"),
+                                        ShredderMenuEntry::action(
+                                            "frame_origin",
+                                            icons::FRAME_CORNERS,
+                                            "Frame Scene Origin",
+                                        ),
+                                    ];
+                                    if views_open {
+                                        gate.pointer_over_ui = true;
+                                    }
+                                    if let Some(picked) = show_menu_popup(
+                                        ui.ctx(),
+                                        views_resp,
+                                        "viewport_quick_views",
+                                        &view_entries,
+                                        216.0,
+                                        8.0,
+                                    ) {
+                                        match picked {
+                                            "front" => cam_state.snap_to(ViewPreset::Front),
+                                            "top" => cam_state.snap_to(ViewPreset::Top),
+                                            "right" => cam_state.snap_to(ViewPreset::Right),
+                                            "back" => cam_state.snap_to(ViewPreset::Back),
+                                            "left" => cam_state.snap_to(ViewPreset::Left),
+                                            "bottom" => cam_state.snap_to(ViewPreset::Bottom),
+                                            "toggle_ortho" => {
+                                                cam_state.orthographic = !cam_state.orthographic;
+                                            }
+                                            "frame_origin" => cam_state.frame_cube(),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                    }
+                },
+            );
         });
 
     let right_rect =
@@ -728,9 +918,12 @@ fn draw_interactive_3d_cube(
 
     visible.sort_by(|a, b| a.depth_z.total_cmp(&b.depth_z));
 
-    let pointer_pos = ui.ctx().pointer_hover_pos();
+    let pointer_pos = ui
+        .ctx()
+        .pointer_hover_pos()
+        .or_else(|| ui.ctx().pointer_interact_pos());
     let mut hovered_idx: Option<usize> = None;
-    if resp.hovered()
+    if (resp.hovered() || resp.clicked())
         && !resp.dragged()
         && let Some(ptr) = pointer_pos
     {
@@ -740,6 +933,10 @@ fn draw_interactive_3d_cube(
                 break;
             }
         }
+    }
+
+    if resp.hovered() || resp.dragged() || resp.is_pointer_button_down_on() {
+        gate.pointer_over_ui = true;
     }
 
     if resp.dragged() {

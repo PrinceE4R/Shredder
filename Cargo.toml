@@ -17,7 +17,13 @@ egui-phosphor = { version = "0.14", default-features = false, features = ["fill"
 flate2 = "1"
 half = "2"
 image = { version = "0.25", default-features = false, features = ["exr", "hdr"] }
-rfd = { version = "0.17", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd = { version = "0.17", default-features = false }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }

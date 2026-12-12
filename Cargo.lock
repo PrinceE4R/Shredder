@@ -5276,6 +5276,7 @@ dependencies = [
  "crc32fast",
  "egui-phosphor",
  "flate2",
+ "getrandom",
  "half",
  "image",
  "rfd",

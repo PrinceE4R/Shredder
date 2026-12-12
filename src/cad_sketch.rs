@@ -939,6 +939,139 @@ pub fn normalize_angle_360(deg: f32) -> f32 {
     a
 }
 
+/// Axis channel used by Global/Local Axis & Gridline `EdgeFixTarget` constraints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConstraintAxisRef {
+    X,
+    Y,
+    Z,
+}
+
+impl ConstraintAxisRef {
+    pub fn short_label(self, is_local: bool) -> &'static str {
+        if is_local {
+            match self {
+                Self::X => "Local X (U)",
+                Self::Y => "Local Y (V)",
+                Self::Z => "Local N",
+            }
+        } else {
+            match self {
+                Self::X => "World X",
+                Self::Y => "World Y",
+                Self::Z => "World Z",
+            }
+        }
+    }
+}
+
+/// Target object referenced by bilateral `PointOnObject` (Edge Fix), `Tangent`, `Symmetry`, or `Equal` constraints.
+/// Supports straight edges, curves (Circle/Ellipse/Arc/Bezier/Spline), Split pieces,
+/// Global Axes, Local Datum Axes, and Global or Local Datum Gridlines.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum EdgeFixTarget {
+    /// A specific straight sub-edge (`point_indices[edge_idx] -> point_indices[next]`) of a polyline/polygon/line.
+    SegmentEdge {
+        seg_id: u64,
+        edge_idx: usize,
+    },
+    /// An entire curve segment (Circle, Ellipse, Arc, Bezier, BSpline, Line, or Polyline).
+    CurveSegment(u64),
+    /// A specific sub-piece of a Split curve.
+    SplitPiece {
+        split_id: u64,
+        piece_idx: usize,
+    },
+    /// Infinite Global World Axis passing through `(0, 0, 0)` along `X`, `Y`, or `Z`.
+    GlobalAxis(ConstraintAxisRef),
+    /// Infinite Local Datum Plane Axis passing through Datum Origin along `Local X (U)` or `Local Y (V)`.
+    LocalDatumAxis(ConstraintAxisRef),
+    /// A Global or Local Datum Gridline (`slide_axis` is the free sliding direction; `offset_a`/`offset_b` fix the perpendicular gridline coordinates).
+    GridLine {
+        is_local: bool,
+        slide_axis: ConstraintAxisRef,
+        offset_a: f32,
+        #[serde(default)]
+        offset_b: f32,
+    },
+}
+
+impl EdgeFixTarget {
+    pub fn approx_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                Self::SegmentEdge {
+                    seg_id: s1,
+                    edge_idx: e1,
+                },
+                Self::SegmentEdge {
+                    seg_id: s2,
+                    edge_idx: e2,
+                },
+            ) => s1 == s2 && e1 == e2,
+            (Self::CurveSegment(a), Self::CurveSegment(b)) => a == b,
+            (
+                Self::SplitPiece {
+                    split_id: s1,
+                    piece_idx: p1,
+                },
+                Self::SplitPiece {
+                    split_id: s2,
+                    piece_idx: p2,
+                },
+            ) => s1 == s2 && p1 == p2,
+            (Self::GlobalAxis(a), Self::GlobalAxis(b)) => a == b,
+            (Self::LocalDatumAxis(a), Self::LocalDatumAxis(b)) => a == b,
+            (
+                Self::GridLine {
+                    is_local: l1,
+                    slide_axis: a1,
+                    offset_a: oa1,
+                    offset_b: ob1,
+                },
+                Self::GridLine {
+                    is_local: l2,
+                    slide_axis: a2,
+                    offset_a: oa2,
+                    offset_b: ob2,
+                },
+            ) => l1 == l2 && a1 == a2 && (oa1 - oa2).abs() < 1e-4 && (ob1 - ob2).abs() < 1e-4,
+            _ => false,
+        }
+    }
+}
+
+/// High-level FreeCAD Sketcher solver status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SketchSolverState {
+    #[default]
+    UnderConstrained,
+    FullyConstrained,
+    OverConstrained,
+    Conflicting,
+}
+
+/// Per-vertex constraint satisfaction / DOF status for FreeCAD-style viewport coloring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointConstraintStatus {
+    #[default]
+    Free,
+    FullyConstrained,
+    Conflicting,
+}
+
+/// Live DOF and conflict diagnostics produced by the Levenberg-Marquardt solver.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SketchSolverDiagnostics {
+    pub dof: usize,
+    pub total_vars: usize,
+    pub constraint_rank: usize,
+    pub state: SketchSolverState,
+    pub point_status: Vec<PointConstraintStatus>,
+    pub conflicting_constraint_ids: Vec<u64>,
+    pub redundant_constraint_ids: Vec<u64>,
+}
+
 /// Parametric geometric constraint kind inside a Sketch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SketchConstraintKind {
@@ -946,12 +1079,73 @@ pub enum SketchConstraintKind {
     Distance,
     Angle,
     Fixed,
+    /// Point-to-point or point-to-origin parametric Coincident (`P_a == P_b`, absorbs Merge `M`).
+    Coincident,
+    /// Bilateral Edge Fix / Point-on-Object: `pt_a` slides over `edge_target` (edge, curve, global/local axis, or gridline)
+    /// while off-axis dragging moves the host geometry; multiple `PointOnObject` constraints lock live intersections.
+    PointOnObject,
+    /// Local Horizontal alignment (`(P_b - P_a) · V_local == 0` on Datum Plane or active 3D triad plane).
+    Horizontal,
+    /// Local Vertical alignment (`(P_b - P_a) · U_local == 0` on Datum Plane or active 3D triad plane).
+    Vertical,
+    /// Parallelism between segment `(pt_a -> pt_b)` and `(pt_c -> pt_d)`.
+    Parallel,
+    /// Perpendicularity between segment `(pt_a -> pt_b)` and `(pt_c -> pt_d)`.
+    Perpendicular,
+    /// Smooth geometric tangency between line+curve, curve+curve, or circle+circle (`edge_target` & `edge_target_b`).
+    Tangent,
+    /// Midpoint symmetry (`pt_a`, `pt_b` symmetric around center `pt_c`) or mirror symmetry across `edge_target` / `pt_c..pt_d`.
+    Symmetry,
+    /// Equal length between two segments `(pt_a..pt_b)` & `(pt_c..pt_d)` or equal radius between two circles/arcs (`edge_target` & `edge_target_b`).
+    Equal,
+}
+
+impl SketchConstraintKind {
+    pub fn is_geometric(self) -> bool {
+        !matches!(self, Self::Distance | Self::Angle | Self::Fixed)
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Distance => "D",
+            Self::Angle => "∠",
+            Self::Fixed => "Fix",
+            Self::Coincident => "⊙",
+            Self::PointOnObject => "EF",
+            Self::Horizontal => "H",
+            Self::Vertical => "V",
+            Self::Parallel => "//",
+            Self::Perpendicular => "⊥",
+            Self::Tangent => "T",
+            Self::Symmetry => "><",
+            Self::Equal => "=",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Distance => "Distance",
+            Self::Angle => "Angle",
+            Self::Fixed => "Lock",
+            Self::Coincident => "Coincident",
+            Self::PointOnObject => "Edge Fix",
+            Self::Horizontal => "Horizontal",
+            Self::Vertical => "Vertical",
+            Self::Parallel => "Parallel",
+            Self::Perpendicular => "Perpendicular",
+            Self::Tangent => "Tangent",
+            Self::Symmetry => "Symmetry",
+            Self::Equal => "Equal",
+        }
+    }
 }
 
 /// Unified parametric sketch constraint covering:
-/// - **Distance / Radii / Local X-Y-Z delta** (`pt_a` <-> `pt_b`, `0.0` = coincident snap)
-/// - **Angle (`0..360°`, conjugate invert)** (`pt_a` -> corner `pt_b` -> `pt_c`)
+/// - **Distance / Radii / Local X-Y-Z delta** (`pt_a` <-> `pt_b`)
+/// - **Angle (`0..360°`, conjugate invert)** (`pt_a` -> corner `pt_b` -> `pt_c`, or 4-pt)
 /// - **Fixed Position Lock** (`pt_a` pinned to `fixed_pos`)
+/// - **FreeCAD Geometric Constraints**: `Coincident`, `PointOnObject` (Edge Fix), `Horizontal`, `Vertical`,
+///   `Parallel`, `Perpendicular`, `Tangent`, `Symmetry`, `Equal`
 /// - **Scalar instancing / referencing** via Dropper (`ref_direct`, `ref_x`, `ref_y`, `ref_z`, `ref_angle`)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -961,9 +1155,15 @@ pub struct SketchConstraint {
     pub pt_a: ConstraintAnchor,
     pub pt_b: ConstraintAnchor,
     pub pt_c: Option<ConstraintAnchor>,
-    /// Optional 4th anchor (`pt_c -> pt_d`) for 4-point projected Angle between two segments `(A->B)` and `(C->D)`.
+    /// Optional 4th anchor (`pt_c -> pt_d`) for 4-point Angle, Parallel, Perpendicular, Symmetry, or Equal.
     #[serde(default)]
     pub pt_d: Option<ConstraintAnchor>,
+    /// Primary object target for `PointOnObject` (Edge Fix), `Tangent`, `Symmetry` (mirror line/axis), or `Equal` (circle/arc).
+    #[serde(default)]
+    pub edge_target: Option<EdgeFixTarget>,
+    /// Secondary object target for `Tangent` or `Equal` between two curves/edges.
+    #[serde(default)]
+    pub edge_target_b: Option<EdgeFixTarget>,
     /// Bound orthographic reference workplane (`XY` Blue, `YZ` Red, `XZ` Green, or `Free3D`).
     #[serde(default)]
     pub workplane: WorkplaneKind,
@@ -1015,6 +1215,8 @@ impl Default for SketchConstraint {
             pt_b: ConstraintAnchor::Point(0),
             pt_c: Option::None,
             pt_d: Option::None,
+            edge_target: Option::None,
+            edge_target_b: Option::None,
             workplane: WorkplaneKind::Free3D,
             direct: true,
             enable_x: true,
@@ -1042,14 +1244,22 @@ impl Default for SketchConstraint {
 
 impl SketchConstraint {
     /// Returns true if this constraint is visible & interactive inside `view_wp`.
-    /// Free 3D (`Free3D`) displays every constraint; orthographic plane views hide constraints
-    /// bound to the invisible depth axis or perpendicular projection planes.
+    /// Free 3D (`Free3D`), Datum Planes, and all geometric constraints stay visible across views.
     pub fn is_visible_in_workplane(&self, view_wp: WorkplaneKind, in_planar_support: bool) -> bool {
         if view_wp == WorkplaneKind::Free3D || in_planar_support {
             return true;
         }
         match self.kind {
-            SketchConstraintKind::Fixed => true,
+            SketchConstraintKind::Fixed
+            | SketchConstraintKind::Coincident
+            | SketchConstraintKind::PointOnObject
+            | SketchConstraintKind::Horizontal
+            | SketchConstraintKind::Vertical
+            | SketchConstraintKind::Parallel
+            | SketchConstraintKind::Perpendicular
+            | SketchConstraintKind::Tangent
+            | SketchConstraintKind::Symmetry
+            | SketchConstraintKind::Equal => true,
             SketchConstraintKind::Distance => {
                 if self.direct {
                     self.workplane == WorkplaneKind::Free3D || self.workplane == view_wp
@@ -1086,16 +1296,29 @@ impl SketchConstraint {
         WorkplaneKind::Free3D
     }
 
-    /// sRGB constraint color: single-axis Distances match the main viewport X/Y/Z axis colors,
-    /// while Direct distances & Angles use their projection workplane normal color.
+    /// sRGB constraint color: distinct FreeCAD-inspired colors for geometric glyphs,
+    /// matching main viewport X/Y/Z axis colors for single-axis Distances.
     pub fn constraint_color_rgb(&self, support: &SketchPlaneSupport) -> [f32; 3] {
-        if self.kind == SketchConstraintKind::Distance && !self.direct {
-            match (self.enable_x, self.enable_y, self.enable_z) {
-                (true, false, false) => return [0.84, 0.20, 0.22],
-                (false, true, false) => return [0.12, 0.68, 0.34],
-                (false, false, true) => return [0.14, 0.48, 0.90],
-                _ => {}
+        match self.kind {
+            SketchConstraintKind::Horizontal => return [0.91, 0.28, 0.28],
+            SketchConstraintKind::Vertical => return [0.22, 0.78, 0.42],
+            SketchConstraintKind::Coincident => return [0.96, 0.65, 0.14],
+            SketchConstraintKind::PointOnObject => return [0.16, 0.80, 0.92],
+            SketchConstraintKind::Parallel => return [0.36, 0.66, 0.98],
+            SketchConstraintKind::Perpendicular => return [0.88, 0.36, 0.80],
+            SketchConstraintKind::Tangent => return [0.98, 0.48, 0.22],
+            SketchConstraintKind::Symmetry => return [0.68, 0.44, 0.96],
+            SketchConstraintKind::Equal => return [0.94, 0.78, 0.20],
+            SketchConstraintKind::Fixed => return [0.46, 0.64, 0.94],
+            SketchConstraintKind::Distance if !self.direct => {
+                match (self.enable_x, self.enable_y, self.enable_z) {
+                    (true, false, false) => return [0.84, 0.20, 0.22],
+                    (false, true, false) => return [0.12, 0.68, 0.34],
+                    (false, false, true) => return [0.14, 0.48, 0.90],
+                    _ => {}
+                }
             }
+            _ => {}
         }
         self.effective_workplane(support).color_rgb()
     }
@@ -1803,6 +2026,176 @@ impl SketchData {
         self.splits[sp_pos].split_points = next_marks.iter().map(|m| m.point_idx).collect();
         self.splits[sp_pos].marks = next_marks;
         true
+    }
+
+    /// Sets an exact normalized arc-length parameter `t` (`0.005..=0.995`, or `0..1` for closed curves)
+    /// on a Split mark, repositioning its pinned point smoothly on the host curve.
+    pub fn set_split_mark_t(
+        &mut self,
+        split_id: u64,
+        mark_pt_idx: usize,
+        new_t: f32,
+        fallback_normal: Vec3,
+    ) -> bool {
+        let Some(sp_pos) = self.splits.iter().position(|s| s.id == split_id) else {
+            return false;
+        };
+        let Some(host) = self.splits[sp_pos].host else {
+            return false;
+        };
+        let closed = self.is_target_closed(host);
+        let poly = self.evaluate_target_raw_polyline(host, fallback_normal, 0.006);
+        if poly.len() < 2 {
+            return false;
+        }
+        let tc = if closed {
+            let r = new_t.rem_euclid(1.0);
+            if r > 0.999 { 0.0 } else { r }
+        } else {
+            new_t.clamp(0.005, 0.995)
+        };
+        let snapped_pos = sample_polyline_at_t(&poly, tc);
+        let cur_marks = self.splits[sp_pos].effective_marks(&self.point_pins, &self.points, &poly);
+        let old_ts: Vec<f32> = cur_marks.iter().map(|m| m.t).collect();
+        let old_hidden = self.splits[sp_pos].hidden_pieces.clone();
+
+        let mut next_marks = cur_marks;
+        let Some(mark) = next_marks.iter_mut().find(|m| m.point_idx == mark_pt_idx) else {
+            return false;
+        };
+        mark.t = tc;
+        mark.manual_t = true;
+        let is_host_ctrl = self.target_uses_point(host, mark_pt_idx);
+        if !mark.is_perpendicular {
+            if let Some(pin) = self.point_pins.get_mut(&mark_pt_idx) {
+                pin.t = tc;
+            }
+            if !is_host_ctrl
+                && let Some(slot) = self.points.get_mut(mark_pt_idx)
+            {
+                *slot = self.support.project_point(snapped_pos).to_array();
+            }
+        }
+        next_marks.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        let new_ts: Vec<f32> = next_marks.iter().map(|m| m.t).collect();
+        self.splits[sp_pos].hidden_pieces =
+            Self::remap_hidden_pieces_for(closed, &old_ts, &old_hidden, &new_ts);
+        self.splits[sp_pos].split_points = next_marks.iter().map(|m| m.point_idx).collect();
+        self.splits[sp_pos].marks = next_marks;
+        true
+    }
+
+    /// Cuts `host` at exact normalized arc-length parameter `t`, allocating a pinned point on the curve
+    /// and appending a new `SplitMark` (or creating a new `SketchSplit`).
+    pub fn split_curve_at_t(
+        &mut self,
+        host: EdgeTargetRef,
+        t: f32,
+        fallback_normal: Vec3,
+    ) -> Option<(u64, usize)> {
+        let canonical = self.canonical_split_host(host);
+        let closed = self.is_target_closed(canonical);
+        let poly = self.evaluate_target_raw_polyline(canonical, fallback_normal, 0.006);
+        if poly.len() < 2 {
+            return Option::None;
+        }
+        let tc = if closed {
+            t.rem_euclid(1.0)
+        } else {
+            t.clamp(0.005, 0.995)
+        };
+        let pos = sample_polyline_at_t(&poly, tc);
+        let pt_idx = self.add_point(pos);
+        let sid = self.create_split(canonical, &[pt_idx], fallback_normal)?;
+        let _ = self.set_split_mark_t(sid, pt_idx, tc, fallback_normal);
+        Some((sid, pt_idx))
+    }
+
+    /// Splits `host` into `count` equal arc-length pieces (`count >= 2`), replacing any previous marks on `host`.
+    pub fn split_curve_equal_n(
+        &mut self,
+        host: EdgeTargetRef,
+        count: usize,
+        fallback_normal: Vec3,
+    ) -> Option<u64> {
+        let n = count.clamp(2, 16);
+        let canonical = self.canonical_split_host(host);
+        let closed = self.is_target_closed(canonical);
+        let poly = self.evaluate_target_raw_polyline(canonical, fallback_normal, 0.006);
+        if poly.len() < 2 {
+            return Option::None;
+        }
+        if let Some(existing_sid) = self
+            .splits
+            .iter()
+            .find(|s| s.host == Some(canonical))
+            .map(|s| s.id)
+        {
+            let _ = self.ungroup_split(existing_sid);
+        }
+        let mut cut_pts = Vec::with_capacity(n);
+        let mark_ts: Vec<f32> = if closed {
+            (0..n).map(|k| k as f32 / n as f32).collect()
+        } else {
+            (1..n).map(|k| k as f32 / n as f32).collect()
+        };
+        for &tc in &mark_ts {
+            let pos = sample_polyline_at_t(&poly, tc);
+            let pi = self.add_point(pos);
+            cut_pts.push((pi, tc));
+        }
+        let pt_indices: Vec<usize> = cut_pts.iter().map(|&(pi, _)| pi).collect();
+        let sid = self.create_split(canonical, &pt_indices, fallback_normal)?;
+        for (pi, tc) in cut_pts {
+            let _ = self.set_split_mark_t(sid, pi, tc, fallback_normal);
+        }
+        Some(sid)
+    }
+
+    /// Computes `(total_curve_len, per_piece_lengths)` for `split_id`.
+    pub fn split_piece_lengths(&self, split_id: u64, fallback_normal: Vec3) -> (f32, Vec<f32>) {
+        let Some(sp) = self.splits.iter().find(|s| s.id == split_id) else {
+            return (0.0, Vec::new());
+        };
+        let Some(host) = sp.host else {
+            return (0.0, Vec::new());
+        };
+        let poly = self.evaluate_target_raw_polyline(host, fallback_normal, 0.008);
+        let total = polyline_length(&poly);
+        let intervals = self.split_intervals_for(sp, &poly);
+        let piece_lens = intervals
+            .into_iter()
+            .map(|(t0, t1)| {
+                let frac = if t1 >= t0 {
+                    (t1 - t0).clamp(0.0, 1.0)
+                } else {
+                    (1.0 - t0 + t1).clamp(0.0, 1.0)
+                };
+                total * frac
+            })
+            .collect();
+        (total, piece_lens)
+    }
+
+    /// Returns the evaluated 3D polyline for a single piece `piece_idx` of `split_id` (used for hover highlight).
+    pub fn evaluate_split_piece_polyline(
+        &self,
+        split_id: u64,
+        piece_idx: usize,
+        fallback_normal: Vec3,
+    ) -> Vec<Vec3> {
+        let Some(sp) = self.splits.iter().find(|s| s.id == split_id) else {
+            return Vec::new();
+        };
+        let Some(host) = sp.host else {
+            return Vec::new();
+        };
+        let poly = self.evaluate_target_raw_polyline(host, fallback_normal, 0.008);
+        let intervals = self.split_intervals_for(sp, &poly);
+        let Some(&(t0, t1)) = intervals.get(piece_idx) else {
+            return Vec::new();
+        };
+        slice_polyline_arc(&poly, t0, t1)
     }
 
     /// Evaluates `(split_id, point_idx, is_perpendicular, pt_world, marker_on_edge_world)` for all Split marks.
@@ -3158,107 +3551,303 @@ impl SketchData {
         Some((id, p0, p1, p2))
     }
 
-    pub fn create_double_diameter_circle_ellipse(
+    /// Creates a 3-point Circle / Ellipse `[center, p1, p2]` passing directly through `p1` and `p2`
+    /// with center at `center`. `(p1 - center)` and `(p2 - center)` always form a perpendicular
+    /// 3D L-polyline `[p1, center, p2]` (no constraints required). Equal radii automatically create a
+    /// `Circle`; unequal radii automatically create an `Ellipse`.
+    pub fn create_radius_pair_circle_ellipse(
         &mut self,
-        p_a1: Vec3,
-        p_a2: Vec3,
-        p_b_extent: Vec3,
-        equal_circle: bool,
+        center: Vec3,
+        p1: Vec3,
+        p2: Vec3,
         plane_normal_hint: Vec3,
-        _workplane: WorkplaneKind,
-    ) -> Option<(u64, [usize; 5])> {
-        let a1_w = self.support.project_point(p_a1);
-        let a2_w = self.support.project_point(p_a2);
-        let d1 = a2_w - a1_w;
-        let len1 = d1.length();
-        if len1 < 1e-4 {
+    ) -> Option<(u64, [usize; 3])> {
+        let c_w = self.support.project_point(center);
+        let p1_w = self.support.project_point(p1);
+        let u_vec = p1_w - c_w;
+        let r1 = u_vec.length();
+        if r1 < 1e-4 {
             return Option::None;
         }
-        let center_w = (a1_w + a2_w) * 0.5;
-        let u = d1 / len1;
-        let r1 = len1 * 0.5;
+        let u = u_vec / r1;
 
-        let n = if let Some((_, _, _, sn)) = self.support.frame() {
-            sn.normalize_or_zero()
-        } else {
-            let b_raw = p_b_extent - center_w;
-            let cross = u.cross(b_raw);
-            if cross.length_squared() > 1e-6 {
-                cross.normalize()
-            } else if plane_normal_hint.length_squared() > 1e-6 {
-                plane_normal_hint.normalize()
-            } else {
-                Vec3::Z
-            }
-        };
-        let v_perp = n
-            .cross(u)
-            .try_normalize()
-            .unwrap_or_else(|| {
+        let support_n = self.support.frame().map(|(_, _, _, sn)| sn.normalize_or_zero());
+        let p2_raw = self.support.project_point(p2);
+        let v_raw = p2_raw - c_w;
+        let v_perp = v_raw - u * v_raw.dot(u);
+
+        let (v_dir, r2, n) = if let Some(sn) = support_n.filter(|v| v.length_squared() > 1e-6) {
+            let v_base = sn.cross(u).try_normalize().unwrap_or_else(|| {
                 let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
                 alt.cross(u).normalize()
             });
-
-        let (b1_w, b2_w) = if equal_circle {
-            (center_w - v_perp * r1, center_w + v_perp * r1)
+            let signed = v_raw.dot(v_base);
+            if signed.abs() >= 1e-4 {
+                let dir = if signed >= 0.0 { v_base } else { -v_base };
+                (dir, signed.abs(), sn)
+            } else {
+                (v_base, r1, sn)
+            }
+        } else if v_perp.length() >= 1e-4 {
+            let dir = v_perp.normalize();
+            let dist = v_perp.length();
+            let normal = u
+                .cross(dir)
+                .try_normalize()
+                .unwrap_or_else(|| plane_normal_hint.try_normalize().unwrap_or(Vec3::Z));
+            (dir, dist, normal)
         } else {
-            let b_proj = self.support.project_point(p_b_extent);
-            let signed_b = (b_proj - center_w).dot(v_perp);
-            let r2 = signed_b.abs().max(1e-3);
-            let sign = if signed_b >= 0.0 { 1.0 } else { -1.0 };
-            (
-                center_w - v_perp * (r2 * sign),
-                center_w + v_perp * (r2 * sign),
-            )
+            let normal = plane_normal_hint
+                .try_normalize()
+                .unwrap_or_else(|| {
+                    let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                    u.cross(alt).normalize()
+                });
+            let dir = normal.cross(u).try_normalize().unwrap_or_else(|| {
+                let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                alt.cross(u).normalize()
+            });
+            (dir, r1, normal)
         };
 
-        let pt_c = self.add_point(center_w);
-        let pt_a1 = self.add_point(a1_w);
-        let pt_a2 = self.add_point(a2_w);
-        let pt_b1 = self.add_point(b1_w);
-        let pt_b2 = self.add_point(b2_w);
+        let is_circle = (r1 - r2).abs() <= 1e-3 * r1.max(r2).max(1.0);
+        let eff_r2 = if is_circle { r1 } else { r2 };
+        let p2_w = self.support.project_point(c_w + v_dir * eff_r2);
+
+        let pt_c = self.add_point(c_w);
+        let pt_p1 = self.add_point(p1_w);
+        let pt_p2 = self.add_point(p2_w);
 
         let id = self.alloc_id();
         self.segments.push(CurveSegment {
             id,
-            kind: if equal_circle {
+            kind: if is_circle {
                 CurvePrimitiveKind::Circle
             } else {
                 CurvePrimitiveKind::Ellipse
             },
-            point_indices: vec![pt_c, pt_a1, pt_a2, pt_b1, pt_b2],
+            point_indices: vec![pt_c, pt_p1, pt_p2],
             closed: false,
-            weights: vec![1.0; 5],
+            weights: vec![1.0; 3],
             plane_normal: Some(n.to_array()),
             expanded: true,
             ..Default::default()
         });
-        // Add the two crossing Diameter construction line segments defining the conic plane.
-        let d1_id = self.alloc_id();
+        // Add the intrinsic perpendicular radii polyline `P1 — Center — P2` (construction guide).
+        let poly_id = self.alloc_id();
         self.segments.push(CurveSegment {
-            id: d1_id,
-            kind: CurvePrimitiveKind::Line,
-            point_indices: vec![pt_a1, pt_a2],
+            id: poly_id,
+            kind: CurvePrimitiveKind::Polyline,
+            point_indices: vec![pt_p1, pt_c, pt_p2],
             is_construction: true,
-            weights: vec![1.0, 1.0],
+            weights: vec![1.0; 3],
             plane_normal: Some(n.to_array()),
             expanded: false,
             ..Default::default()
         });
-        let d2_id = self.alloc_id();
-        self.segments.push(CurveSegment {
-            id: d2_id,
-            kind: CurvePrimitiveKind::Line,
-            point_indices: vec![pt_b1, pt_b2],
-            is_construction: true,
-            weights: vec![1.0, 1.0],
-            plane_normal: Some(n.to_array()),
-            expanded: false,
-            ..Default::default()
-        });
-        Some((id, [pt_c, pt_a1, pt_a2, pt_b1, pt_b2]))
+        Some((id, [pt_c, pt_p1, pt_p2]))
     }
 
+    /// Re-syncs `kind` (`Circle` when `R1 == R2`, `Ellipse` otherwise) and `plane_normal` on every
+    /// 3-point perpendicular-radii conic `[center, p1, p2]`.
+    pub fn sync_conic_kinds_and_normals(&mut self) {
+        let support_n = self.support.frame().map(|(_, _, _, n)| n.normalize_or_zero());
+        for seg in &mut self.segments {
+            if !matches!(seg.kind, CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse)
+                || seg.point_indices.len() != 3
+            {
+                continue;
+            }
+            let (ic, i1, i2) = (seg.point_indices[0], seg.point_indices[1], seg.point_indices[2]);
+            if ic >= self.points.len() || i1 >= self.points.len() || i2 >= self.points.len() {
+                continue;
+            }
+            let c = Vec3::from_array(self.points[ic]);
+            let p1 = Vec3::from_array(self.points[i1]);
+            let p2 = Vec3::from_array(self.points[i2]);
+            let u = p1 - c;
+            let v = p2 - c;
+            let r1 = u.length();
+            let r2 = v.length();
+            if r1 > 1e-4 && r2 > 1e-4 {
+                seg.kind = if (r1 - r2).abs() <= 1e-3 * r1.max(r2).max(1.0) {
+                    CurvePrimitiveKind::Circle
+                } else {
+                    CurvePrimitiveKind::Ellipse
+                };
+                if let Some(sn) = support_n.filter(|v| v.length_squared() > 1e-6) {
+                    seg.plane_normal = Some(sn.to_array());
+                } else if let Some(cn) = u.cross(v).try_normalize() {
+                    seg.plane_normal = Some(cn.to_array());
+                }
+            }
+        }
+    }
+
+    /// Structurally maintains perpendicularity `(P1 - C) ⊥ (P2 - C)` for every 3-point
+    /// Circle/Ellipse `[center, p1, p2]` whenever any vertex is dragged in 3D or on a Datum Plane —
+    /// no explicit angle constraint required. Automatically updates Circle vs Ellipse kind based on
+    /// whether `|P1 - C| == |P2 - C|`.
+    pub fn sync_conic_invariants(&mut self, moved_indices: &[usize], prev_points: &[[f32; 3]]) {
+        if moved_indices.is_empty() {
+            return;
+        }
+        let support_n = self.support.frame().map(|(_, _, _, n)| n.normalize_or_zero());
+        let conics: Vec<(usize, [usize; 3], Option<[f32; 3]>)> = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(sidx, seg)| {
+                if matches!(seg.kind, CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse)
+                    && seg.point_indices.len() == 3
+                {
+                    let arr = [
+                        seg.point_indices[0],
+                        seg.point_indices[1],
+                        seg.point_indices[2],
+                    ];
+                    if arr.iter().all(|&i| i < self.points.len() && i < prev_points.len()) {
+                        return Some((sidx, arr, seg.plane_normal));
+                    }
+                }
+                Option::None
+            })
+            .collect();
+
+        for (sidx, [ic, i1, i2], seg_n_arr) in conics {
+            let m_c = moved_indices.contains(&ic);
+            let m_1 = moved_indices.contains(&i1);
+            let m_2 = moved_indices.contains(&i2);
+            if !(m_c || m_1 || m_2) {
+                continue;
+            }
+            let old_c = Vec3::from_array(prev_points[ic]);
+            let old_p1 = Vec3::from_array(prev_points[i1]);
+            let old_p2 = Vec3::from_array(prev_points[i2]);
+
+            let new_c = Vec3::from_array(self.points[ic]);
+            let new_p1 = Vec3::from_array(self.points[i1]);
+            let new_p2 = Vec3::from_array(self.points[i2]);
+
+            let old_n = support_n
+                .filter(|v| v.length_squared() > 1e-6)
+                .or_else(|| (old_p1 - old_c).cross(old_p2 - old_c).try_normalize())
+                .or_else(|| seg_n_arr.map(Vec3::from_array).and_then(|v| v.try_normalize()))
+                .unwrap_or(Vec3::Z);
+
+            // 1. Center moved alone -> rigidly translate P1 and P2 with C (preserving radii & 90 deg)
+            if m_c && !m_1 && !m_2 {
+                let delta = new_c - old_c;
+                self.points[i1] = self.support.project_point(old_p1 + delta).to_array();
+                self.points[i2] = self.support.project_point(old_p2 + delta).to_array();
+                continue;
+            }
+
+            // 2. P1 dragged (free in 3D or on Datum Plane) -> swing P2 perpendicular to (P1 - C), keeping R2!
+            if m_1 && !m_2 {
+                let c = if m_c { new_c } else { old_c };
+                let u_vec = new_p1 - c;
+                let r1 = u_vec.length().max(1e-4);
+                let u = u_vec / r1;
+                let old_v = old_p2 - old_c;
+                let r2 = old_v.length().max(1e-4);
+
+                let v_dir = if let Some(sn) = support_n.filter(|v| v.length_squared() > 1e-6) {
+                    let vb = sn.cross(u).try_normalize().unwrap_or(Vec3::Y);
+                    if old_v.dot(vb) < 0.0 { -vb } else { vb }
+                } else {
+                    let v_perp = old_v - u * old_v.dot(u);
+                    if let Some(vp) = v_perp.try_normalize() {
+                        vp
+                    } else {
+                        old_n.cross(u).try_normalize().unwrap_or_else(|| {
+                            let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                            alt.cross(u).normalize()
+                        })
+                    }
+                };
+                let final_p2 = self.support.project_point(c + v_dir * r2);
+                self.points[i2] = final_p2.to_array();
+                if let Some(seg) = self.segments.get_mut(sidx) {
+                    seg.kind = if (r1 - r2).abs() <= 1e-3 * r1.max(r2).max(1.0) {
+                        CurvePrimitiveKind::Circle
+                    } else {
+                        CurvePrimitiveKind::Ellipse
+                    };
+                    if let Some(nn) = u.cross(v_dir).try_normalize() {
+                        seg.plane_normal = Some(nn.to_array());
+                    }
+                }
+                continue;
+            }
+
+            // 3. P2 dragged (free in 3D or on Datum Plane) -> swing P1 perpendicular to (P2 - C), keeping R1!
+            if m_2 && !m_1 {
+                let c = if m_c { new_c } else { old_c };
+                let v_vec = new_p2 - c;
+                let r2 = v_vec.length().max(1e-4);
+                let v = v_vec / r2;
+                let old_u = old_p1 - old_c;
+                let r1 = old_u.length().max(1e-4);
+
+                let u_dir = if let Some(sn) = support_n.filter(|v| v.length_squared() > 1e-6) {
+                    let ub = v.cross(sn).try_normalize().unwrap_or(Vec3::X);
+                    if old_u.dot(ub) < 0.0 { -ub } else { ub }
+                } else {
+                    let u_perp = old_u - v * old_u.dot(v);
+                    if let Some(up) = u_perp.try_normalize() {
+                        up
+                    } else {
+                        v.cross(old_n).try_normalize().unwrap_or_else(|| {
+                            let alt = if v.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                            alt.cross(v).normalize()
+                        })
+                    }
+                };
+                let final_p1 = self.support.project_point(c + u_dir * r1);
+                self.points[i1] = final_p1.to_array();
+                if let Some(seg) = self.segments.get_mut(sidx) {
+                    seg.kind = if (r1 - r2).abs() <= 1e-3 * r1.max(r2).max(1.0) {
+                        CurvePrimitiveKind::Circle
+                    } else {
+                        CurvePrimitiveKind::Ellipse
+                    };
+                    if let Some(nn) = u_dir.cross(v).try_normalize() {
+                        seg.plane_normal = Some(nn.to_array());
+                    }
+                }
+                continue;
+            }
+
+            // 4. Both P1 & P2 moved together (e.g. transform/scale/rotate) -> keep perpendicular around C
+            let c = new_c;
+            let u_vec = new_p1 - c;
+            let r1 = u_vec.length().max(1e-4);
+            let u = u_vec / r1;
+            let v_vec = new_p2 - c;
+            let r2 = v_vec.length().max(1e-4);
+            let v_perp = v_vec - u * v_vec.dot(u);
+            let v_dir = v_perp.try_normalize().unwrap_or_else(|| {
+                old_n.cross(u).try_normalize().unwrap_or_else(|| {
+                    let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                    alt.cross(u).normalize()
+                })
+            });
+            self.points[i2] = self.support.project_point(c + v_dir * r2).to_array();
+            if let Some(seg) = self.segments.get_mut(sidx) {
+                seg.kind = if (r1 - r2).abs() <= 1e-3 * r1.max(r2).max(1.0) {
+                    CurvePrimitiveKind::Circle
+                } else {
+                    CurvePrimitiveKind::Ellipse
+                };
+                if let Some(nn) = u.cross(v_dir).try_normalize() {
+                    seg.plane_normal = Some(nn.to_array());
+                }
+            }
+        }
+    }
+
+    /// Returns 1-click Radius dimension pairs (`R1`, `R2`) for a selected Circle / Ellipse.
     pub fn conic_diameter_radius_pairs(&self, seg_id: u64) -> Vec<(String, bool, usize, usize)> {
         let Some(seg) = self.segments.iter().find(|s| s.id == seg_id) else {
             return Vec::new();
@@ -3273,24 +3862,15 @@ impl SketchData {
         match p.len() {
             2 => vec![("R (Radius)".to_owned(), false, p[0], p[1])],
             3 => vec![
-                ("R1 (Major)".to_owned(), false, p[0], p[1]),
-                ("R2 (Minor)".to_owned(), false, p[0], p[2]),
-            ],
-            4 => vec![
-                ("Ø1 (Dia 1)".to_owned(), true, p[0], p[1]),
-                ("Ø2 (Dia 2)".to_owned(), true, p[2], p[3]),
-            ],
-            5 => vec![
-                ("Ø1 (Dia 1)".to_owned(), true, p[1], p[2]),
-                ("R1 (Rad 1)".to_owned(), false, p[0], p[2]),
-                ("Ø2 (Dia 2)".to_owned(), true, p[3], p[4]),
-                ("R2 (Rad 2)".to_owned(), false, p[0], p[4]),
+                ("R1 (Radius 1)".to_owned(), false, p[0], p[1]),
+                ("R2 (Radius 2)".to_owned(), false, p[0], p[2]),
             ],
             _ => Vec::new(),
         }
     }
 
-    /// Returns `Some(true)` if `(a, b)` matches a conic Diameter pair, `Some(false)` for a Radius pair.
+    /// Returns `Some(false)` for a conic Radius pair (`R` prefix). No diameter pairs are emitted
+    /// under the 3-point perpendicular-radii Circle/Ellipse model.
     pub fn is_diameter_pair(&self, a: ConstraintAnchor, b: ConstraintAnchor) -> Option<bool> {
         let (ConstraintAnchor::Point(ia), ConstraintAnchor::Point(ib)) = (a, b) else {
             return Option::None;
@@ -3307,23 +3887,6 @@ impl SketchData {
             match p.len() {
                 2 if same_pair(p[0], p[1]) => return Some(false),
                 3 if same_pair(p[0], p[1]) || same_pair(p[0], p[2]) => return Some(false),
-                4 => {
-                    if same_pair(p[0], p[1]) || same_pair(p[2], p[3]) {
-                        return Some(true);
-                    }
-                }
-                5 => {
-                    if same_pair(p[1], p[2]) || same_pair(p[3], p[4]) {
-                        return Some(true);
-                    }
-                    if same_pair(p[0], p[1])
-                        || same_pair(p[0], p[2])
-                        || same_pair(p[0], p[3])
-                        || same_pair(p[0], p[4])
-                    {
-                        return Some(false);
-                    }
-                }
                 _ => {}
             }
         }
@@ -3446,6 +4009,277 @@ impl SketchData {
         Some((id, pts))
     }
 
+    /// Computes `(arc_midpoint, radius)` for a G1-smooth circular arc starting at `start`
+    /// tangent to unit `tangent` and ending at `end` in full 3D space.
+    pub fn compute_tangent_arc_midpoint(
+        start: Vec3,
+        tangent: Vec3,
+        end: Vec3,
+    ) -> Option<(Vec3, f32)> {
+        let t_hat = tangent.try_normalize()?;
+        let chord = end - start;
+        let chord_len = chord.length();
+        if chord_len < 1e-4 {
+            return Option::None;
+        }
+        let d_par = chord.dot(t_hat);
+        let c_perp = chord - t_hat * d_par;
+        let h = c_perp.length();
+        if h < 1e-5 {
+            // Collinear fallback
+            return Some(((start + end) * 0.5, f32::INFINITY));
+        }
+        let n_perp = c_perp / h;
+        let alpha = h.atan2(d_par); // half-sweep angle in (0, PI)
+        let radius = (chord_len * chord_len) / (2.0 * h);
+        let center = start + n_perp * radius;
+        let mid = center + (-n_perp * alpha.cos() + t_hat * alpha.sin()) * radius;
+        Some((mid, radius))
+    }
+
+    /// Creates a true circular 3-point arc segment (`ArcThreePoint`) through `start -> mid -> end`,
+    /// optionally reusing `start_idx` so it chains seamlessly onto an existing vertex.
+    pub fn create_three_point_arc(
+        &mut self,
+        start: Vec3,
+        start_idx: Option<usize>,
+        mid: Vec3,
+        end: Vec3,
+        plane_normal: Vec3,
+    ) -> Option<(u64, usize)> {
+        if start.distance(end) < 1e-4 {
+            return Option::None;
+        }
+        let p0 = start_idx
+            .filter(|&i| i < self.points.len())
+            .unwrap_or_else(|| self.add_point(start));
+        let p1 = self.add_point(mid);
+        let p2 = self.add_point(end);
+        let n = plane_normal.try_normalize().unwrap_or(Vec3::Z);
+        let id = self.alloc_id();
+        self.segments.push(CurveSegment {
+            id,
+            kind: CurvePrimitiveKind::ArcThreePoint,
+            point_indices: vec![p0, p1, p2],
+            closed: false,
+            weights: vec![1.0, 1.0, 1.0],
+            plane_normal: Some(n.to_array()),
+            expanded: true,
+            ..Default::default()
+        });
+        Some((id, p2))
+    }
+
+    /// Evaluates exact 3D corner trim points `(trim_a, trim_b, arc_mid_opt, effective_val)`
+    /// for filleting (`is_fillet = true`, `param = radius`) or chamfering (`is_fillet = false`, `param = distance`)
+    /// a corner `(a -> corner -> c)` in its true 3D plane.
+    pub fn evaluate_3d_corner_trim(
+        a: Vec3,
+        corner: Vec3,
+        c: Vec3,
+        param: f32,
+        is_fillet: bool,
+    ) -> Option<(Vec3, Vec3, Option<Vec3>, f32)> {
+        if param <= 1e-4 {
+            return Option::None;
+        }
+        let va = a - corner;
+        let vb = c - corner;
+        let la = va.length();
+        let lb = vb.length();
+        if la < 1e-4 || lb < 1e-4 {
+            return Option::None;
+        }
+        let ua = va / la;
+        let ub = vb / lb;
+        let cos_phi = ua.dot(ub).clamp(-0.9999, 0.9999);
+        let phi = cos_phi.acos();
+        if !(0.05..=(std::f32::consts::PI - 0.05)).contains(&phi) {
+            return Option::None;
+        }
+        let max_trim = la.min(lb) * 0.48;
+        if max_trim < 1e-4 {
+            return Option::None;
+        }
+        if !is_fillet {
+            let t = param.min(max_trim);
+            let trim_a = corner + ua * t;
+            let trim_b = corner + ub * t;
+            return Some((trim_a, trim_b, Option::None, t));
+        }
+        let half_phi = phi * 0.5;
+        let tan_half = half_phi.tan();
+        let sin_half = half_phi.sin();
+        if tan_half < 1e-4 || sin_half < 1e-4 {
+            return Option::None;
+        }
+        let t = (param / tan_half).min(max_trim);
+        let eff_r = t * tan_half;
+        let trim_a = corner + ua * t;
+        let trim_b = corner + ub * t;
+        let bisector = (ua + ub).try_normalize()?;
+        let dist_center = eff_r / sin_half;
+        let arc_mid = corner + bisector * (dist_center - eff_r);
+        Some((trim_a, trim_b, Some(arc_mid), eff_r))
+    }
+
+    /// Applies an exact 3D symmetric Chamfer to `corner_slot` of polyline segment `segment_id`.
+    /// Returns `(segment_id, effective_chamfer_distance)`.
+    pub fn apply_3d_corner_chamfer(
+        &mut self,
+        segment_id: u64,
+        corner_slot: usize,
+        distance: f32,
+    ) -> Option<(u64, f32)> {
+        let seg_pos = self.segments.iter().position(|s| s.id == segment_id)?;
+        let (closed, pts_idx) = {
+            let s = &self.segments[seg_pos];
+            if !matches!(s.effective_kind(), CurvePrimitiveKind::Polyline | CurvePrimitiveKind::Line)
+                || s.point_indices.len() < 3
+            {
+                return Option::None;
+            }
+            (s.closed, s.point_indices.clone())
+        };
+        let n = pts_idx.len();
+        let (prev_i, curr_i, next_i) = if closed {
+            if corner_slot >= n {
+                return Option::None;
+            }
+            (pts_idx[(corner_slot + n - 1) % n], pts_idx[corner_slot], pts_idx[(corner_slot + 1) % n])
+        } else {
+            if corner_slot == 0 || corner_slot + 1 >= n {
+                return Option::None;
+            }
+            (pts_idx[corner_slot - 1], pts_idx[corner_slot], pts_idx[corner_slot + 1])
+        };
+        let pa = Vec3::from_array(*self.points.get(prev_i)?);
+        let pb = Vec3::from_array(*self.points.get(curr_i)?);
+        let pc = Vec3::from_array(*self.points.get(next_i)?);
+        let (trim_a, trim_b, _, eff_d) =
+            Self::evaluate_3d_corner_trim(pa, pb, pc, distance, false)?;
+        let idx_ta = self.add_point(trim_a);
+        let idx_tb = self.add_point(trim_b);
+
+        if let Some(seg) = self.segments.get_mut(seg_pos) {
+            seg.kind = CurvePrimitiveKind::Polyline;
+            seg.point_indices.splice(corner_slot..=corner_slot, [idx_ta, idx_tb]);
+            let w_old = seg.weights.get(corner_slot).copied().unwrap_or(1.0);
+            if corner_slot < seg.weights.len() {
+                seg.weights.splice(corner_slot..=corner_slot, [w_old, w_old]);
+            } else {
+                seg.weights = vec![1.0; seg.point_indices.len()];
+            }
+        }
+        Some((segment_id, eff_d))
+    }
+
+    /// Applies an exact 3D Fillet to `corner_slot` of polyline segment `segment_id`,
+    /// trimming both legs and inserting a true tangent `ArcThreePoint` segment.
+    /// Returns `(arc_segment_id, effective_radius)`.
+    pub fn apply_3d_corner_fillet(
+        &mut self,
+        segment_id: u64,
+        corner_slot: usize,
+        radius: f32,
+    ) -> Option<(u64, f32)> {
+        let seg_pos = self.segments.iter().position(|s| s.id == segment_id)?;
+        let (closed, is_construction, plane_normal, pts_idx) = {
+            let s = &self.segments[seg_pos];
+            if !matches!(s.effective_kind(), CurvePrimitiveKind::Polyline | CurvePrimitiveKind::Line)
+                || s.point_indices.len() < 3
+            {
+                return Option::None;
+            }
+            (s.closed, s.is_construction, s.plane_normal, s.point_indices.clone())
+        };
+        let n = pts_idx.len();
+        let (prev_i, curr_i, next_i) = if closed {
+            if corner_slot >= n {
+                return Option::None;
+            }
+            (pts_idx[(corner_slot + n - 1) % n], pts_idx[corner_slot], pts_idx[(corner_slot + 1) % n])
+        } else {
+            if corner_slot == 0 || corner_slot + 1 >= n {
+                return Option::None;
+            }
+            (pts_idx[corner_slot - 1], pts_idx[corner_slot], pts_idx[corner_slot + 1])
+        };
+        let pa = Vec3::from_array(*self.points.get(prev_i)?);
+        let pb = Vec3::from_array(*self.points.get(curr_i)?);
+        let pc = Vec3::from_array(*self.points.get(next_i)?);
+        let (trim_a, trim_b, arc_mid_opt, eff_r) =
+            Self::evaluate_3d_corner_trim(pa, pb, pc, radius, true)?;
+        let arc_mid = arc_mid_opt?;
+        let corner_n = (pa - pb)
+            .cross(pc - pb)
+            .try_normalize()
+            .or_else(|| plane_normal.map(Vec3::from_array))
+            .unwrap_or(Vec3::Z);
+
+        let idx_ta = self.add_point(trim_a);
+        let idx_mid = self.add_point(arc_mid);
+        let idx_tb = self.add_point(trim_b);
+
+        if closed {
+            // Unwrap closed polygon into one open polyline from trim_b around to trim_a
+            let mut unwrapped = Vec::with_capacity(n + 1);
+            unwrapped.push(idx_tb);
+            for step in 1..n {
+                unwrapped.push(pts_idx[(corner_slot + step) % n]);
+            }
+            unwrapped.push(idx_ta);
+            if let Some(seg) = self.segments.get_mut(seg_pos) {
+                seg.kind = CurvePrimitiveKind::Polyline;
+                seg.closed = false;
+                seg.weights = vec![1.0; unwrapped.len()];
+                seg.point_indices = unwrapped;
+            }
+        } else {
+            let mut prefix: Vec<usize> = pts_idx[..corner_slot].to_vec();
+            prefix.push(idx_ta);
+            let mut suffix: Vec<usize> = Vec::with_capacity(n - corner_slot);
+            suffix.push(idx_tb);
+            suffix.extend_from_slice(&pts_idx[(corner_slot + 1)..]);
+
+            if let Some(seg) = self.segments.get_mut(seg_pos) {
+                seg.kind = CurvePrimitiveKind::Polyline;
+                seg.closed = false;
+                seg.weights = vec![1.0; prefix.len()];
+                seg.point_indices = prefix;
+            }
+            if suffix.len() >= 2 {
+                let suf_id = self.alloc_id();
+                let suf_w = vec![1.0; suffix.len()];
+                self.segments.push(CurveSegment {
+                    id: suf_id,
+                    kind: CurvePrimitiveKind::Polyline,
+                    point_indices: suffix,
+                    closed: false,
+                    is_construction,
+                    weights: suf_w,
+                    plane_normal,
+                    expanded: true,
+                    ..Default::default()
+                });
+            }
+        }
+
+        let arc_id = self.alloc_id();
+        self.segments.push(CurveSegment {
+            id: arc_id,
+            kind: CurvePrimitiveKind::ArcThreePoint,
+            point_indices: vec![idx_ta, idx_mid, idx_tb],
+            closed: false,
+            is_construction,
+            weights: vec![1.0, 1.0, 1.0],
+            plane_normal: Some(corner_n.to_array()),
+            expanded: true,
+            ..Default::default()
+        });
+        Some((arc_id, eff_r))
+    }
+
     /// Creates a mirrored clone of this Sketch across `plane`, optionally linked parametrically via `mirror_source`.
     pub fn mirrored_clone(
         &self,
@@ -3562,27 +4396,27 @@ impl SketchData {
                     seg.kind,
                     CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse
                 ) {
-                    if seg.point_indices.len() >= 5 {
+                    if seg.point_indices.len() == 3 {
                         let c = pts_w[seg.point_indices[0]];
-                        let a1 = pts_w[seg.point_indices[1]];
-                        let a2 = pts_w[seg.point_indices[2]];
-                        let b1 = pts_w[seg.point_indices[3]];
-                        let b2 = pts_w[seg.point_indices[4]];
-                        let u_half = (a2 - a1) * 0.5;
-                        let v_half = (b2 - b1) * 0.5;
-                        let ra = u_half.length();
-                        let cr = u_half.cross(v_half);
-                        if let Some(cn) = cr.try_normalize() {
+                        let p1 = pts_w[seg.point_indices[1]];
+                        let p2 = pts_w[seg.point_indices[2]];
+                        let u_vec = p1 - c;
+                        let v_vec = p2 - c;
+                        let r1 = u_vec.length();
+                        let r2 = v_vec.length();
+                        if let Some(cn) = u_vec.cross(v_vec).try_normalize() {
                             curve_normal = cn;
                         } else if let Some(pn) = seg.plane_normal.map(Vec3::from_array)
                             && pn.length_squared() > 1e-6
                         {
                             curve_normal = pn.normalize();
                         }
-                        if seg.kind == CurvePrimitiveKind::Circle && ra > 1e-4 {
-                            let u = u_half / ra;
-                            let v = curve_normal.cross(u).normalize();
-                            conic_center_radii = Some((c, u, v, curve_normal, true, ra, ra));
+                        if r1 > 1e-4 && r2 > 1e-4 {
+                            let u = u_vec / r1;
+                            let v = (v_vec - u * v_vec.dot(u))
+                                .try_normalize()
+                                .unwrap_or_else(|| curve_normal.cross(u).normalize_or_zero());
+                            conic_center_radii = Some((c, u, v, curve_normal, true, r1, r2));
                         }
                     } else if seg.point_indices.len() == 2 && seg.kind == CurvePrimitiveKind::Circle
                     {
@@ -3612,8 +4446,8 @@ impl SketchData {
                 curve_normal = Vec3::Z;
             }
 
-            // Concentric exact Circle offset
-            if let Some((c, u, _v, n, true, r, _)) = conic_center_radii {
+            // Concentric exact Circle / Ellipse offset
+            if let Some((c, u, v, n, true, r1, r2)) = conic_center_radii {
                 let offsets: Vec<f32> = if thickness_both_sides {
                     let ad = distance.abs().max(0.05);
                     vec![ad, -ad]
@@ -3621,19 +4455,13 @@ impl SketchData {
                     vec![distance]
                 };
                 for off_d in offsets {
-                    let nr = r + off_d;
-                    if nr > 1e-3 {
-                        let a1 = c - u * nr;
-                        let a2 = c + u * nr;
-                        let b_ext = c + n.cross(u).normalize_or_zero() * nr;
-                        if let Some((cid, _)) = self.create_double_diameter_circle_ellipse(
-                            a1,
-                            a2,
-                            b_ext,
-                            true,
-                            n,
-                            WorkplaneKind::Free3D,
-                        ) {
+                    let nr1 = r1 + off_d;
+                    let nr2 = r2 + off_d;
+                    if nr1 > 1e-3 && nr2 > 1e-3 {
+                        let p1 = c + u * nr1;
+                        let p2 = c + v * nr2;
+                        if let Some((cid, _)) = self.create_radius_pair_circle_ellipse(c, p1, p2, n)
+                        {
                             created_ids.push(cid);
                         }
                     }
@@ -4176,41 +5004,128 @@ impl SketchData {
             tr.pt_b = nb;
             true
         });
+        let valid_segs: BTreeSet<u64> = self.segments.iter().map(|s| s.id).collect();
+        let valid_chains: BTreeSet<u64> = self.chains.iter().map(|c| c.id).collect();
+        let valid_splits: BTreeSet<u64> = self.splits.iter().map(|s| s.id).collect();
+        let target_still_valid = |tgt: EdgeFixTarget, segs: &[CurveSegment], splits: &BTreeSet<u64>| -> bool {
+            match tgt {
+                EdgeFixTarget::SegmentEdge { seg_id, edge_idx } => segs.iter().any(|s| {
+                    s.id == seg_id
+                        && s.point_indices.len() >= 2
+                        && edge_idx < if s.closed { s.point_indices.len() } else { s.point_indices.len() - 1 }
+                }),
+                EdgeFixTarget::CurveSegment(seg_id) => segs.iter().any(|s| s.id == seg_id && s.point_indices.len() >= 2),
+                EdgeFixTarget::SplitPiece { split_id, .. } => splits.contains(&split_id),
+                EdgeFixTarget::GlobalAxis(_)
+                | EdgeFixTarget::LocalDatumAxis(_)
+                | EdgeFixTarget::GridLine { .. } => true,
+            }
+        };
+        let segs_snapshot = &self.segments;
         self.constraints.retain_mut(|cn| {
-            let (Some(na), Some(nb)) = (
-                cn.pt_a.remap_after_remove(&remap),
-                cn.pt_b.remap_after_remove(&remap),
-            ) else {
-                return false;
-            };
-            cn.pt_a = na;
-            cn.pt_b = nb;
-            match cn.kind {
-                SketchConstraintKind::Distance => na != nb,
-                SketchConstraintKind::Fixed => {
-                    cn.pt_b = na;
-                    true
+            let remap_anchor_opt = |opt: Option<ConstraintAnchor>| -> Option<Option<ConstraintAnchor>> {
+                match opt {
+                    Some(a) => a.remap_after_remove(&remap).map(Some),
+                    Option::None => Some(Option::None),
                 }
-                SketchConstraintKind::Angle => {
-                    let Some(nc) = cn.pt_c.and_then(|c| c.remap_after_remove(&remap)) else {
+            };
+            match cn.kind {
+                SketchConstraintKind::PointOnObject => {
+                    let Some(na) = cn.pt_a.remap_after_remove(&remap) else {
                         return false;
                     };
-                    cn.pt_c = Some(nc);
-                    if let Some(old_d) = cn.pt_d {
-                        let Some(nd) = old_d.remap_after_remove(&remap) else {
-                            return false;
-                        };
-                        cn.pt_d = Some(nd);
-                        na != nb && nc != nd
+                    cn.pt_a = na;
+                    cn.pt_b = na;
+                    cn.edge_target
+                        .is_some_and(|t| target_still_valid(t, segs_snapshot, &valid_splits))
+                }
+                SketchConstraintKind::Tangent => {
+                    if let Some(a_rem) = cn.pt_a.remap_after_remove(&remap) {
+                        cn.pt_a = a_rem;
+                        cn.pt_b = a_rem;
                     } else {
-                        na != nb && nb != nc && na != nc
+                        cn.pt_a = ConstraintAnchor::WorldOrigin;
+                        cn.pt_b = ConstraintAnchor::WorldOrigin;
+                    }
+                    cn.edge_target
+                        .is_some_and(|t| target_still_valid(t, segs_snapshot, &valid_splits))
+                        && cn.edge_target_b
+                            .is_some_and(|t| target_still_valid(t, segs_snapshot, &valid_splits))
+                }
+                SketchConstraintKind::Equal if cn.edge_target.is_some() && cn.edge_target_b.is_some() => {
+                    cn.edge_target
+                        .is_some_and(|t| target_still_valid(t, segs_snapshot, &valid_splits))
+                        && cn.edge_target_b
+                            .is_some_and(|t| target_still_valid(t, segs_snapshot, &valid_splits))
+                }
+                _ => {
+                    let (Some(na), Some(nb)) = (
+                        cn.pt_a.remap_after_remove(&remap),
+                        cn.pt_b.remap_after_remove(&remap),
+                    ) else {
+                        return false;
+                    };
+                    cn.pt_a = na;
+                    cn.pt_b = nb;
+                    match cn.kind {
+                        SketchConstraintKind::Distance
+                        | SketchConstraintKind::Coincident
+                        | SketchConstraintKind::Horizontal
+                        | SketchConstraintKind::Vertical => na != nb,
+                        SketchConstraintKind::Fixed => {
+                            cn.pt_b = na;
+                            true
+                        }
+                        SketchConstraintKind::Angle => {
+                            let Some(nc) = cn.pt_c.and_then(|c| c.remap_after_remove(&remap)) else {
+                                return false;
+                            };
+                            cn.pt_c = Some(nc);
+                            if let Some(old_d) = cn.pt_d {
+                                let Some(nd) = old_d.remap_after_remove(&remap) else {
+                                    return false;
+                                };
+                                cn.pt_d = Some(nd);
+                                na != nb && nc != nd
+                            } else {
+                                na != nb && nb != nc && na != nc
+                            }
+                        }
+                        SketchConstraintKind::Parallel
+                        | SketchConstraintKind::Perpendicular
+                        | SketchConstraintKind::Equal => {
+                            let (Some(Some(nc)), Some(Some(nd))) =
+                                (remap_anchor_opt(cn.pt_c), remap_anchor_opt(cn.pt_d))
+                            else {
+                                return false;
+                            };
+                            cn.pt_c = Some(nc);
+                            cn.pt_d = Some(nd);
+                            na != nb && nc != nd
+                        }
+                        SketchConstraintKind::Symmetry => {
+                            if let Some(tgt) = cn.edge_target {
+                                na != nb && target_still_valid(tgt, segs_snapshot, &valid_splits)
+                            } else if let Some(nc) = cn.pt_c.and_then(|c| c.remap_after_remove(&remap)) {
+                                cn.pt_c = Some(nc);
+                                if let Some(old_d) = cn.pt_d {
+                                    let Some(nd) = old_d.remap_after_remove(&remap) else {
+                                        return false;
+                                    };
+                                    cn.pt_d = Some(nd);
+                                    na != nb && nc != nd
+                                } else {
+                                    na != nb && na != nc && nb != nc
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        SketchConstraintKind::PointOnObject | SketchConstraintKind::Tangent => true,
                     }
                 }
             }
         });
-        let valid_segs: BTreeSet<u64> = self.segments.iter().map(|s| s.id).collect();
-        let valid_chains: BTreeSet<u64> = self.chains.iter().map(|c| c.id).collect();
-        let valid_splits: BTreeSet<u64> = self.splits.iter().map(|s| s.id).collect();
         self.blends.retain_mut(|bl| {
             let side_ok = |edge: Option<EdgeTargetRef>, ext: Option<&ExternalEdgeRef>| {
                 if ext.is_some_and(|e| e.cached_polyline.len() >= 2) {
@@ -4459,8 +5374,13 @@ impl SketchData {
                 cn.pt_d = Some(d.remap_after_merge(keep_idx, drop_idx));
             }
             match cn.kind {
-                SketchConstraintKind::Distance => cn.pt_a != cn.pt_b,
-                SketchConstraintKind::Fixed => true,
+                SketchConstraintKind::Distance
+                | SketchConstraintKind::Coincident
+                | SketchConstraintKind::Horizontal
+                | SketchConstraintKind::Vertical => cn.pt_a != cn.pt_b,
+                SketchConstraintKind::Fixed
+                | SketchConstraintKind::PointOnObject
+                | SketchConstraintKind::Tangent => true,
                 SketchConstraintKind::Angle => cn.pt_c.is_some_and(|c| {
                     if let Some(d) = cn.pt_d {
                         cn.pt_a != cn.pt_b && c != d
@@ -4468,6 +5388,24 @@ impl SketchData {
                         cn.pt_a != cn.pt_b && cn.pt_b != c && cn.pt_a != c
                     }
                 }),
+                SketchConstraintKind::Parallel | SketchConstraintKind::Perpendicular => {
+                    cn.pt_c.zip(cn.pt_d).is_some_and(|(c, d)| cn.pt_a != cn.pt_b && c != d)
+                }
+                SketchConstraintKind::Equal => {
+                    (cn.edge_target.is_some() && cn.edge_target_b.is_some())
+                        || cn.pt_c.zip(cn.pt_d).is_some_and(|(c, d)| cn.pt_a != cn.pt_b && c != d)
+                }
+                SketchConstraintKind::Symmetry => {
+                    cn.pt_a != cn.pt_b
+                        && (cn.edge_target.is_some()
+                            || cn.pt_c.is_some_and(|c| {
+                                if let Some(d) = cn.pt_d {
+                                    c != d
+                                } else {
+                                    cn.pt_a != c && cn.pt_b != c
+                                }
+                            }))
+                }
             }
         });
         for bl in &mut self.blends {
@@ -4783,6 +5721,770 @@ impl SketchData {
         Some((id, true))
     }
 
+    /// Resolves straight-line endpoints `(p0, p1)` if `target` is a straight segment edge or 2-pt line.
+    pub fn resolve_edge_fix_target_endpoints(&self, target: EdgeFixTarget) -> Option<(usize, usize)> {
+        match target {
+            EdgeFixTarget::SegmentEdge { seg_id, edge_idx } => {
+                let seg = self.segments.iter().find(|s| s.id == seg_id)?;
+                let n = seg.point_indices.len();
+                if n < 2 {
+                    return Option::None;
+                }
+                let a = seg.point_indices.get(edge_idx).copied()?;
+                let b = if edge_idx + 1 < n {
+                    seg.point_indices[edge_idx + 1]
+                } else if seg.closed {
+                    seg.point_indices[0]
+                } else {
+                    return Option::None;
+                };
+                (a != b).then_some((a, b))
+            }
+            EdgeFixTarget::CurveSegment(seg_id) => {
+                let seg = self.segments.iter().find(|s| s.id == seg_id)?;
+                if matches!(seg.kind, CurvePrimitiveKind::Line | CurvePrimitiveKind::Polyline)
+                    && seg.point_indices.len() == 2
+                    && seg.point_indices[0] != seg.point_indices[1]
+                {
+                    Some((seg.point_indices[0], seg.point_indices[1]))
+                } else {
+                    Option::None
+                }
+            }
+            _ => Option::None,
+        }
+    }
+
+    /// Returns all sketch vertex indices participating in an `EdgeFixTarget` (so bilateral LM solving
+    /// moves the host edge/curve whenever a point fixed to it is dragged off-axis!).
+    pub fn resolve_edge_fix_target_points(&self, target: EdgeFixTarget) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut push_uniq = |i: usize| {
+            if i < self.points.len() && !out.contains(&i) {
+                out.push(i);
+            }
+        };
+        match target {
+            EdgeFixTarget::SegmentEdge { seg_id, edge_idx } => {
+                if let Some((a, b)) = self.resolve_edge_fix_target_endpoints(EdgeFixTarget::SegmentEdge {
+                    seg_id,
+                    edge_idx,
+                }) {
+                    push_uniq(a);
+                    push_uniq(b);
+                }
+            }
+            EdgeFixTarget::CurveSegment(seg_id) => {
+                if let Some(seg) = self.segments.iter().find(|s| s.id == seg_id) {
+                    for &pi in &seg.point_indices {
+                        push_uniq(pi);
+                    }
+                }
+            }
+            EdgeFixTarget::SplitPiece { split_id, .. } => {
+                if let Some(sp) = self.splits.iter().find(|s| s.id == split_id) {
+                    if let Some(EdgeTargetRef::Segment(sid)) = sp.host
+                        && let Some(seg) = self.segments.iter().find(|s| s.id == sid)
+                    {
+                        for &pi in &seg.point_indices {
+                            push_uniq(pi);
+                        }
+                    }
+                    for m in &sp.marks {
+                        push_uniq(m.point_idx);
+                    }
+                }
+            }
+            EdgeFixTarget::GlobalAxis(_)
+            | EdgeFixTarget::LocalDatumAxis(_)
+            | EdgeFixTarget::GridLine { .. } => {}
+        }
+        out
+    }
+
+    /// Returns every sketch vertex index referenced by `cn` (both anchor points and bilateral `EdgeFixTarget` vertices).
+    pub fn constraint_referenced_points(&self, cn: &SketchConstraint) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut push_uniq = |i: usize| {
+            if i < self.points.len() && !out.contains(&i) {
+                out.push(i);
+            }
+        };
+        for a_opt in [Some(cn.pt_a), Some(cn.pt_b), cn.pt_c, cn.pt_d] {
+            if let Some(ConstraintAnchor::Point(i)) = a_opt {
+                push_uniq(i);
+            }
+        }
+        if let Some(t) = cn.edge_target {
+            for i in self.resolve_edge_fix_target_points(t) {
+                push_uniq(i);
+            }
+        }
+        if let Some(tb) = cn.edge_target_b {
+            for i in self.resolve_edge_fix_target_points(tb) {
+                push_uniq(i);
+            }
+        }
+        out
+    }
+
+    pub fn is_valid_edge_fix_target(&self, target: EdgeFixTarget) -> bool {
+        match target {
+            EdgeFixTarget::SegmentEdge { seg_id, edge_idx } => self
+                .resolve_edge_fix_target_endpoints(EdgeFixTarget::SegmentEdge { seg_id, edge_idx })
+                .is_some(),
+            EdgeFixTarget::CurveSegment(seg_id) => self
+                .segments
+                .iter()
+                .any(|s| s.id == seg_id && s.point_indices.len() >= 2),
+            EdgeFixTarget::SplitPiece { split_id, .. } => {
+                self.splits.iter().any(|s| s.id == split_id)
+            }
+            EdgeFixTarget::GlobalAxis(_) => true,
+            EdgeFixTarget::LocalDatumAxis(_) => self.support.frame().is_some(),
+            EdgeFixTarget::GridLine { is_local, .. } => !is_local || self.support.frame().is_some(),
+        }
+    }
+
+    pub fn edge_fix_target_label(&self, target: EdgeFixTarget) -> String {
+        match target {
+            EdgeFixTarget::SegmentEdge { seg_id, edge_idx } => {
+                if let Some((a, b)) = self.resolve_edge_fix_target_endpoints(target) {
+                    format!("Edge P{}-P{}", a + 1, b + 1)
+                } else {
+                    format!("Seg #{seg_id}[{edge_idx}]")
+                }
+            }
+            EdgeFixTarget::CurveSegment(seg_id) => {
+                if let Some(seg) = self.segments.iter().find(|s| s.id == seg_id) {
+                    let kind_s = match seg.kind {
+                        CurvePrimitiveKind::Circle => "Circle",
+                        CurvePrimitiveKind::Ellipse => "Ellipse",
+                        CurvePrimitiveKind::ArcThreePoint
+                        | CurvePrimitiveKind::CenterArc
+                        | CurvePrimitiveKind::ArcTwoAndMidPoint => "Arc",
+                        CurvePrimitiveKind::BezierNurbs | CurvePrimitiveKind::BezierHandles => {
+                            "Bezier"
+                        }
+                        CurvePrimitiveKind::BSplineNurbs | CurvePrimitiveKind::FitPointSpline => {
+                            "Spline"
+                        }
+                        CurvePrimitiveKind::Parabola => "Parabola",
+                        CurvePrimitiveKind::Line => "Line",
+                        CurvePrimitiveKind::Polyline | CurvePrimitiveKind::None => "Polyline",
+                    };
+                    format!("{kind_s} #{seg_id}")
+                } else {
+                    format!("Curve #{seg_id}")
+                }
+            }
+            EdgeFixTarget::SplitPiece {
+                split_id,
+                piece_idx,
+            } => format!("Split #{split_id}.{}", piece_idx + 1),
+            EdgeFixTarget::GlobalAxis(ax) => ax.short_label(false).to_owned(),
+            EdgeFixTarget::LocalDatumAxis(ax) => ax.short_label(true).to_owned(),
+            EdgeFixTarget::GridLine {
+                is_local,
+                slide_axis,
+                offset_a,
+                ..
+            } => {
+                let prefix = if is_local { "Local Grid" } else { "Grid" };
+                let fixed_lbl = match (is_local, slide_axis) {
+                    (true, ConstraintAxisRef::X) => "V",
+                    (true, ConstraintAxisRef::Y) => "U",
+                    (false, ConstraintAxisRef::X) => "Y",
+                    (false, ConstraintAxisRef::Y) => "X",
+                    _ => "Z",
+                };
+                format!("{prefix} {fixed_lbl}={offset_a:.2}")
+            }
+        }
+    }
+
+    pub fn edge_fix_target_midpoint(&self, target: EdgeFixTarget, pts: &[Vec3]) -> Option<Vec3> {
+        let (ax_x, ax_y, ax_z) = self.constraint_local_axes();
+        let origin = self.support.frame().map(|(o, ..)| o).unwrap_or(Vec3::ZERO);
+        match target {
+            EdgeFixTarget::SegmentEdge { seg_id, edge_idx } => {
+                let (a, b) = self.resolve_edge_fix_target_endpoints(EdgeFixTarget::SegmentEdge {
+                    seg_id,
+                    edge_idx,
+                })?;
+                Some((*pts.get(a)? + *pts.get(b)?) * 0.5)
+            }
+            EdgeFixTarget::CurveSegment(seg_id) => {
+                let seg = self.segments.iter().find(|s| s.id == seg_id)?;
+                if matches!(seg.kind, CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse)
+                    && seg.point_indices.len() >= 2
+                {
+                    let c = *pts.get(seg.point_indices[0])?;
+                    let p1 = *pts.get(seg.point_indices[1])?;
+                    return Some(p1 + (p1 - c).normalize_or_zero() * 0.01);
+                }
+                let poly = self.evaluate_target_raw_polyline(
+                    EdgeTargetRef::Segment(seg.id),
+                    ax_z,
+                    0.02,
+                );
+                if poly.len() >= 2 {
+                    Some(sample_polyline_at_t(&poly, 0.5))
+                } else {
+                    seg.point_indices.first().and_then(|&i| pts.get(i).copied())
+                }
+            }
+            EdgeFixTarget::SplitPiece {
+                split_id,
+                piece_idx,
+            } => {
+                let mut cache = HashMap::new();
+                let poly = self.evaluate_target_raw_polyline_cached(
+                    EdgeTargetRef::SplitPiece {
+                        split_id,
+                        piece_idx,
+                    },
+                    pts,
+                    ax_z,
+                    0.02,
+                    &mut cache,
+                    0,
+                );
+                (poly.len() >= 2).then(|| sample_polyline_at_t(&poly, 0.5))
+            }
+            EdgeFixTarget::GlobalAxis(ax) => Some(match ax {
+                ConstraintAxisRef::X => Vec3::X * 0.6,
+                ConstraintAxisRef::Y => Vec3::Y * 0.6,
+                ConstraintAxisRef::Z => Vec3::Z * 0.6,
+            }),
+            EdgeFixTarget::LocalDatumAxis(ax) => Some(match ax {
+                ConstraintAxisRef::X => origin + ax_x * 0.6,
+                ConstraintAxisRef::Y => origin + ax_y * 0.6,
+                ConstraintAxisRef::Z => origin + ax_z * 0.6,
+            }),
+            EdgeFixTarget::GridLine {
+                is_local,
+                slide_axis,
+                offset_a,
+                offset_b,
+            } => {
+                let (o, ux, uy, uz) = if is_local {
+                    (origin, ax_x, ax_y, ax_z)
+                } else {
+                    (Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z)
+                };
+                Some(match slide_axis {
+                    ConstraintAxisRef::X => o + uy * offset_a + uz * offset_b,
+                    ConstraintAxisRef::Y => o + ux * offset_a + uz * offset_b,
+                    ConstraintAxisRef::Z => o + ux * offset_a + uy * offset_b,
+                })
+            }
+        }
+    }
+
+    /// Creates a parametric Coincident constraint (`P_a == P_b`, FreeCAD `C` / replaces Merge `M`).
+    pub fn get_or_create_coincident_constraint(
+        &mut self,
+        pt_a: impl Into<ConstraintAnchor>,
+        pt_b: impl Into<ConstraintAnchor>,
+    ) -> Option<(u64, bool)> {
+        let a = pt_a.into();
+        let b = pt_b.into();
+        if a == b || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) {
+            return Option::None;
+        }
+        if a.is_origin() && b.is_origin() {
+            return Option::None;
+        }
+        if let Some(eid) = self.constraints.iter().find_map(|c| {
+            (c.kind == SketchConstraintKind::Coincident
+                && ((c.pt_a == a && c.pt_b == b) || (c.pt_a == b && c.pt_b == a)))
+            .then_some(c.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Coincident,
+            pt_a: a,
+            pt_b: b,
+            workplane: WorkplaneKind::from_support(&self.support),
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a bilateral Edge Fix (`PointOnObject`) constraint sliding `pt_idx` on `target`
+    /// (supports multiple separate targets on the same point for live intersections!).
+    pub fn get_or_create_point_on_object_constraint(
+        &mut self,
+        pt_idx: usize,
+        target: EdgeFixTarget,
+    ) -> Option<(u64, bool)> {
+        if pt_idx >= self.points.len() || !self.is_valid_edge_fix_target(target) {
+            return Option::None;
+        }
+        // Prevent fixing a vertex onto an edge that strictly owns that exact vertex as an endpoint
+        if let Some((ea, eb)) = self.resolve_edge_fix_target_endpoints(target)
+            && (pt_idx == ea || pt_idx == eb)
+        {
+            return Option::None;
+        }
+        let anchor = ConstraintAnchor::Point(pt_idx);
+        if let Some(eid) = self.constraints.iter().find_map(|c| {
+            (c.kind == SketchConstraintKind::PointOnObject
+                && c.pt_a == anchor
+                && c.edge_target.is_some_and(|t| t.approx_eq(target)))
+            .then_some(c.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::PointOnObject,
+            pt_a: anchor,
+            pt_b: anchor,
+            edge_target: Some(target),
+            workplane: WorkplaneKind::from_support(&self.support),
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a local Horizontal alignment constraint (`(P_b - P_a) · V_local == 0`).
+    pub fn get_or_create_horizontal_constraint(
+        &mut self,
+        pt_a: impl Into<ConstraintAnchor>,
+        pt_b: impl Into<ConstraintAnchor>,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, bool)> {
+        let a = pt_a.into();
+        let b = pt_b.into();
+        if a == b || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) {
+            return Option::None;
+        }
+        let eff_wp = if self.support.frame().is_some() {
+            WorkplaneKind::from_support(&self.support)
+        } else {
+            workplane
+        };
+        if let Some(eid) = self.constraints.iter().find_map(|c| {
+            (c.kind == SketchConstraintKind::Horizontal
+                && ((c.pt_a == a && c.pt_b == b) || (c.pt_a == b && c.pt_b == a))
+                && c.workplane == eff_wp)
+            .then_some(c.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Horizontal,
+            pt_a: a,
+            pt_b: b,
+            workplane: eff_wp,
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a local Vertical alignment constraint (`(P_b - P_a) · U_local == 0`).
+    pub fn get_or_create_vertical_constraint(
+        &mut self,
+        pt_a: impl Into<ConstraintAnchor>,
+        pt_b: impl Into<ConstraintAnchor>,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, bool)> {
+        let a = pt_a.into();
+        let b = pt_b.into();
+        if a == b || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) {
+            return Option::None;
+        }
+        let eff_wp = if self.support.frame().is_some() {
+            WorkplaneKind::from_support(&self.support)
+        } else {
+            workplane
+        };
+        if let Some(eid) = self.constraints.iter().find_map(|c| {
+            (c.kind == SketchConstraintKind::Vertical
+                && ((c.pt_a == a && c.pt_b == b) || (c.pt_a == b && c.pt_b == a))
+                && c.workplane == eff_wp)
+            .then_some(c.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Vertical,
+            pt_a: a,
+            pt_b: b,
+            workplane: eff_wp,
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a Parallel constraint between segment `(a -> b)` and segment `(c -> d)`.
+    pub fn get_or_create_parallel_constraint(
+        &mut self,
+        a: ConstraintAnchor,
+        b: ConstraintAnchor,
+        c: ConstraintAnchor,
+        d: ConstraintAnchor,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, bool)> {
+        if a == b || c == d || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) || !self.is_valid_anchor(c) || !self.is_valid_anchor(d) {
+            return Option::None;
+        }
+        let same_seg = |p1, p2, q1, q2| (p1 == q1 && p2 == q2) || (p1 == q2 && p2 == q1);
+        if same_seg(a, b, c, d) {
+            return Option::None;
+        }
+        if let Some(eid) = self.constraints.iter().find_map(|cn| {
+            let (Some(cc), Some(cd)) = (cn.pt_c, cn.pt_d) else {
+                return Option::None;
+            };
+            (cn.kind == SketchConstraintKind::Parallel
+                && ((same_seg(cn.pt_a, cn.pt_b, a, b) && same_seg(cc, cd, c, d))
+                    || (same_seg(cn.pt_a, cn.pt_b, c, d) && same_seg(cc, cd, a, b))))
+            .then_some(cn.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Parallel,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Some(c),
+            pt_d: Some(d),
+            workplane: if self.support.frame().is_some() {
+                WorkplaneKind::from_support(&self.support)
+            } else {
+                workplane
+            },
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a Perpendicular (`⊥`) constraint between segment `(a -> b)` and segment `(c -> d)`.
+    pub fn get_or_create_perpendicular_constraint(
+        &mut self,
+        a: ConstraintAnchor,
+        b: ConstraintAnchor,
+        c: ConstraintAnchor,
+        d: ConstraintAnchor,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, bool)> {
+        if a == b || c == d || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) || !self.is_valid_anchor(c) || !self.is_valid_anchor(d) {
+            return Option::None;
+        }
+        let same_seg = |p1, p2, q1, q2| (p1 == q1 && p2 == q2) || (p1 == q2 && p2 == q1);
+        if same_seg(a, b, c, d) {
+            return Option::None;
+        }
+        if let Some(eid) = self.constraints.iter().find_map(|cn| {
+            let (Some(cc), Some(cd)) = (cn.pt_c, cn.pt_d) else {
+                return Option::None;
+            };
+            (cn.kind == SketchConstraintKind::Perpendicular
+                && ((same_seg(cn.pt_a, cn.pt_b, a, b) && same_seg(cc, cd, c, d))
+                    || (same_seg(cn.pt_a, cn.pt_b, c, d) && same_seg(cc, cd, a, b))))
+            .then_some(cn.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Perpendicular,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Some(c),
+            pt_d: Some(d),
+            workplane: if self.support.frame().is_some() {
+                WorkplaneKind::from_support(&self.support)
+            } else {
+                workplane
+            },
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a Parallel (`//`) constraint aligning segment `(a -> b)` parallel to a linear `EdgeFixTarget`
+    /// (Local Datum Axis, Global World Axis, Gridline, or straight edge).
+    pub fn get_or_create_parallel_to_target_constraint(
+        &mut self,
+        a: ConstraintAnchor,
+        b: ConstraintAnchor,
+        target: EdgeFixTarget,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, bool)> {
+        if a == b || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) || !self.is_valid_edge_fix_target(target) {
+            return Option::None;
+        }
+        let same_seg = |p1, p2, q1, q2| (p1 == q1 && p2 == q2) || (p1 == q2 && p2 == q1);
+        if let Some(eid) = self.constraints.iter().find_map(|cn| {
+            (cn.kind == SketchConstraintKind::Parallel
+                && same_seg(cn.pt_a, cn.pt_b, a, b)
+                && cn.edge_target.is_some_and(|t| t.approx_eq(target)))
+            .then_some(cn.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Parallel,
+            pt_a: a,
+            pt_b: b,
+            edge_target: Some(target),
+            workplane: if self.support.frame().is_some() {
+                WorkplaneKind::from_support(&self.support)
+            } else {
+                workplane
+            },
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a Perpendicular (`⊥`) constraint aligning segment `(a -> b)` at 90° to a linear `EdgeFixTarget`
+    /// (Local Datum Axis, Global World Axis, Gridline, or straight edge).
+    pub fn get_or_create_perpendicular_to_target_constraint(
+        &mut self,
+        a: ConstraintAnchor,
+        b: ConstraintAnchor,
+        target: EdgeFixTarget,
+        workplane: WorkplaneKind,
+    ) -> Option<(u64, bool)> {
+        if a == b || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) || !self.is_valid_edge_fix_target(target) {
+            return Option::None;
+        }
+        let same_seg = |p1, p2, q1, q2| (p1 == q1 && p2 == q2) || (p1 == q2 && p2 == q1);
+        if let Some(eid) = self.constraints.iter().find_map(|cn| {
+            (cn.kind == SketchConstraintKind::Perpendicular
+                && same_seg(cn.pt_a, cn.pt_b, a, b)
+                && cn.edge_target.is_some_and(|t| t.approx_eq(target)))
+            .then_some(cn.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Perpendicular,
+            pt_a: a,
+            pt_b: b,
+            edge_target: Some(target),
+            workplane: if self.support.frame().is_some() {
+                WorkplaneKind::from_support(&self.support)
+            } else {
+                workplane
+            },
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a Tangent (`T`) constraint between two curve/edge targets (Line + Circle/Ellipse/Arc, Circle + Circle/Arc, or two curves).
+    pub fn get_or_create_tangent_constraint(
+        &mut self,
+        target_a: EdgeFixTarget,
+        target_b: EdgeFixTarget,
+        shared_pt: Option<usize>,
+    ) -> Option<(u64, bool)> {
+        if target_a.approx_eq(target_b)
+            || !self.is_valid_edge_fix_target(target_a)
+            || !self.is_valid_edge_fix_target(target_b)
+        {
+            return Option::None;
+        }
+        if let Some(eid) = self.constraints.iter().find_map(|cn| {
+            let (Some(ta), Some(tb)) = (cn.edge_target, cn.edge_target_b) else {
+                return Option::None;
+            };
+            (cn.kind == SketchConstraintKind::Tangent
+                && ((ta.approx_eq(target_a) && tb.approx_eq(target_b))
+                    || (ta.approx_eq(target_b) && tb.approx_eq(target_a))))
+            .then_some(cn.id)
+        }) {
+            return Some((eid, false));
+        }
+        let anchor = shared_pt
+            .filter(|&i| i < self.points.len())
+            .map(ConstraintAnchor::Point)
+            .unwrap_or(ConstraintAnchor::WorldOrigin);
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Tangent,
+            pt_a: anchor,
+            pt_b: anchor,
+            edge_target: Some(target_a),
+            edge_target_b: Some(target_b),
+            workplane: WorkplaneKind::from_support(&self.support),
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a Midpoint Symmetry constraint (`center == (a + b) / 2`).
+    pub fn get_or_create_symmetry_point_constraint(
+        &mut self,
+        a: ConstraintAnchor,
+        b: ConstraintAnchor,
+        center: ConstraintAnchor,
+    ) -> Option<(u64, bool)> {
+        if a == b || a == center || b == center
+            || !self.is_valid_anchor(a)
+            || !self.is_valid_anchor(b)
+            || !self.is_valid_anchor(center)
+        {
+            return Option::None;
+        }
+        if let Some(eid) = self.constraints.iter().find_map(|cn| {
+            (cn.kind == SketchConstraintKind::Symmetry
+                && cn.edge_target.is_none()
+                && cn.pt_d.is_none()
+                && cn.pt_c == Some(center)
+                && ((cn.pt_a == a && cn.pt_b == b) || (cn.pt_a == b && cn.pt_b == a)))
+            .then_some(cn.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Symmetry,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Some(center),
+            pt_d: Option::None,
+            edge_target: Option::None,
+            workplane: WorkplaneKind::from_support(&self.support),
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates a Line / Axis Mirror Symmetry constraint (`a` and `b` symmetric across `axis_target`).
+    pub fn get_or_create_symmetry_line_constraint(
+        &mut self,
+        a: ConstraintAnchor,
+        b: ConstraintAnchor,
+        axis_target: EdgeFixTarget,
+    ) -> Option<(u64, bool)> {
+        if a == b || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) || !self.is_valid_edge_fix_target(axis_target) {
+            return Option::None;
+        }
+        if let Some(eid) = self.constraints.iter().find_map(|cn| {
+            (cn.kind == SketchConstraintKind::Symmetry
+                && cn.edge_target.is_some_and(|t| t.approx_eq(axis_target))
+                && ((cn.pt_a == a && cn.pt_b == b) || (cn.pt_a == b && cn.pt_b == a)))
+            .then_some(cn.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Symmetry,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Option::None,
+            pt_d: Option::None,
+            edge_target: Some(axis_target),
+            workplane: WorkplaneKind::from_support(&self.support),
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates an Equal Length constraint (`|b - a| == |d - c|`).
+    pub fn get_or_create_equal_segments_constraint(
+        &mut self,
+        a: ConstraintAnchor,
+        b: ConstraintAnchor,
+        c: ConstraintAnchor,
+        d: ConstraintAnchor,
+    ) -> Option<(u64, bool)> {
+        if a == b || c == d || !self.is_valid_anchor(a) || !self.is_valid_anchor(b) || !self.is_valid_anchor(c) || !self.is_valid_anchor(d) {
+            return Option::None;
+        }
+        let same_seg = |p1, p2, q1, q2| (p1 == q1 && p2 == q2) || (p1 == q2 && p2 == q1);
+        if same_seg(a, b, c, d) {
+            return Option::None;
+        }
+        if let Some(eid) = self.constraints.iter().find_map(|cn| {
+            let (Some(cc), Some(cd)) = (cn.pt_c, cn.pt_d) else {
+                return Option::None;
+            };
+            (cn.kind == SketchConstraintKind::Equal
+                && cn.edge_target.is_none()
+                && ((same_seg(cn.pt_a, cn.pt_b, a, b) && same_seg(cc, cd, c, d))
+                    || (same_seg(cn.pt_a, cn.pt_b, c, d) && same_seg(cc, cd, a, b))))
+            .then_some(cn.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Equal,
+            pt_a: a,
+            pt_b: b,
+            pt_c: Some(c),
+            pt_d: Some(d),
+            workplane: WorkplaneKind::from_support(&self.support),
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
+    /// Creates an Equal Radius constraint between two Circle / Arc curves (`target_a` & `target_b`).
+    pub fn get_or_create_equal_curves_constraint(
+        &mut self,
+        target_a: EdgeFixTarget,
+        target_b: EdgeFixTarget,
+    ) -> Option<(u64, bool)> {
+        if target_a.approx_eq(target_b)
+            || !self.is_valid_edge_fix_target(target_a)
+            || !self.is_valid_edge_fix_target(target_b)
+        {
+            return Option::None;
+        }
+        if let Some(eid) = self.constraints.iter().find_map(|cn| {
+            let (Some(ta), Some(tb)) = (cn.edge_target, cn.edge_target_b) else {
+                return Option::None;
+            };
+            (cn.kind == SketchConstraintKind::Equal
+                && ((ta.approx_eq(target_a) && tb.approx_eq(target_b))
+                    || (ta.approx_eq(target_b) && tb.approx_eq(target_a))))
+            .then_some(cn.id)
+        }) {
+            return Some((eid, false));
+        }
+        let id = self.alloc_id();
+        self.constraints.push(SketchConstraint {
+            id,
+            kind: SketchConstraintKind::Equal,
+            pt_a: ConstraintAnchor::WorldOrigin,
+            pt_b: ConstraintAnchor::WorldOrigin,
+            edge_target: Some(target_a),
+            edge_target_b: Some(target_b),
+            workplane: WorkplaneKind::from_support(&self.support),
+            ..Default::default()
+        });
+        Some((id, true))
+    }
+
     /// Creates a new Distance constraint (using local X/Y on planes and direct distance in 3D).
     /// Returns `None` if invalid or a Distance constraint already exists for these exact anchors.
     pub fn create_distance_constraint(
@@ -5090,8 +6792,17 @@ impl SketchData {
         let src_channel = match (dst_channel, src.kind) {
             (ConstraintChannel::Angle, SketchConstraintKind::Angle) => ConstraintChannel::Angle,
             (_, SketchConstraintKind::Angle) => ConstraintChannel::Angle,
-            (_, SketchConstraintKind::Fixed) => {
-                return Err("Position Lock cannot be used as a scalar value driver");
+            (_, SketchConstraintKind::Fixed)
+            | (_, SketchConstraintKind::Coincident)
+            | (_, SketchConstraintKind::PointOnObject)
+            | (_, SketchConstraintKind::Horizontal)
+            | (_, SketchConstraintKind::Vertical)
+            | (_, SketchConstraintKind::Parallel)
+            | (_, SketchConstraintKind::Perpendicular)
+            | (_, SketchConstraintKind::Tangent)
+            | (_, SketchConstraintKind::Symmetry)
+            | (_, SketchConstraintKind::Equal) => {
+                return Err("Geometric constraints cannot be used as a scalar value driver");
             }
             (ConstraintChannel::Angle, SketchConstraintKind::Distance) => {
                 if src.direct {
@@ -5183,7 +6894,7 @@ impl SketchData {
                     SketchConstraintKind::Angle => {
                         v.4 = self.measured_angle_deg_for_pts(cn, pts, ax_z);
                     }
-                    SketchConstraintKind::Fixed => {}
+                    _ => {}
                 }
             }
             vals.push(v);
@@ -5723,6 +7434,76 @@ impl SketchData {
                 },
                 Option::None => Option::None,
             };
+            let remap_edge_fix = |t: EdgeFixTarget| -> Option<EdgeFixTarget> {
+                match t {
+                    EdgeFixTarget::SegmentEdge { seg_id, edge_idx } => {
+                        match map_edge_any(EdgeTargetRef::Segment(seg_id))? {
+                            EdgeTargetRef::Segment(nsid) => Some(EdgeFixTarget::SegmentEdge {
+                                seg_id: nsid,
+                                edge_idx,
+                            }),
+                            _ => Option::None,
+                        }
+                    }
+                    EdgeFixTarget::CurveSegment(seg_id) => {
+                        match map_edge_any(EdgeTargetRef::Segment(seg_id))? {
+                            EdgeTargetRef::Segment(nsid) => Some(EdgeFixTarget::CurveSegment(nsid)),
+                            _ => Option::None,
+                        }
+                    }
+                    EdgeFixTarget::SplitPiece {
+                        split_id,
+                        piece_idx,
+                    } => match map_edge_any(EdgeTargetRef::SplitPiece {
+                        split_id,
+                        piece_idx,
+                    })? {
+                        EdgeTargetRef::SplitPiece {
+                            split_id: nsp,
+                            piece_idx: np,
+                        } => Some(EdgeFixTarget::SplitPiece {
+                            split_id: nsp,
+                            piece_idx: np,
+                        }),
+                        _ => Option::None,
+                    },
+                    EdgeFixTarget::GlobalAxis(ax) => Some(EdgeFixTarget::GlobalAxis(ax)),
+                    EdgeFixTarget::LocalDatumAxis(ax) => {
+                        dst_frame.is_some().then_some(EdgeFixTarget::LocalDatumAxis(ax))
+                    }
+                    EdgeFixTarget::GridLine {
+                        is_local,
+                        slide_axis,
+                        offset_a,
+                        offset_b,
+                    } => {
+                        if !is_local || dst_frame.is_some() {
+                            Some(EdgeFixTarget::GridLine {
+                                is_local,
+                                slide_axis,
+                                offset_a,
+                                offset_b,
+                            })
+                        } else {
+                            Option::None
+                        }
+                    }
+                }
+            };
+            let new_et = match cn.edge_target {
+                Some(t) => match remap_edge_fix(t) {
+                    Some(nt) => Some(nt),
+                    Option::None => continue,
+                },
+                Option::None => Option::None,
+            };
+            let new_et_b = match cn.edge_target_b {
+                Some(t) => match remap_edge_fix(t) {
+                    Some(nt) => Some(nt),
+                    Option::None => continue,
+                },
+                Option::None => Option::None,
+            };
             let new_cid = self.alloc_id();
             cn_map.insert(cn.id, new_cid);
             let mut copy = cn.clone();
@@ -5731,12 +7512,14 @@ impl SketchData {
             copy.pt_b = b;
             copy.pt_c = c_opt;
             copy.pt_d = d_opt;
+            copy.edge_target = new_et;
+            copy.edge_target_b = new_et_b;
             if copy.kind == SketchConstraintKind::Fixed {
                 copy.fixed_pos = self
                     .support
                     .project_point(Vec3::from_array(copy.fixed_pos))
                     .to_array();
-            } else if dst_frame.is_none() && src_frame.is_some() && !copy.direct {
+            } else if copy.kind == SketchConstraintKind::Distance && dst_frame.is_none() && src_frame.is_some() && !copy.direct {
                 // Convert plane-local delta cleanly into 3D world space (removing plane dependency).
                 let world_d = src_u * copy.target_x + src_v * copy.target_y + src_n * copy.target_z;
                 copy.target_x = world_d.x;
@@ -5746,7 +7529,7 @@ impl SketchData {
                     copy.direct = true;
                     copy.target_direct = world_d.length().max(0.0);
                 }
-            } else if dst_frame.is_some() && !copy.direct {
+            } else if copy.kind == SketchConstraintKind::Distance && dst_frame.is_some() && !copy.direct {
                 let world_d = src_u * copy.target_x + src_v * copy.target_y + src_n * copy.target_z;
                 copy.target_x = world_d.dot(dst_u);
                 copy.target_y = world_d.dot(dst_v);
@@ -6619,10 +8402,10 @@ pub fn evaluate_curve_segment_adaptive(
         }
         CurvePrimitiveKind::Parabola => evaluate_parabola(&ctrl, seg_normal, world_per_px),
         CurvePrimitiveKind::Circle => {
-            evaluate_conic_double_diameter(&ctrl, true, seg_normal, seg_normal_locked.is_some(), world_per_px)
+            evaluate_conic_3pt_radii(&ctrl, true, seg_normal, seg_normal_locked.is_some(), world_per_px)
         }
         CurvePrimitiveKind::Ellipse => {
-            evaluate_conic_double_diameter(&ctrl, false, seg_normal, seg_normal_locked.is_some(), world_per_px)
+            evaluate_conic_3pt_radii(&ctrl, false, seg_normal, seg_normal_locked.is_some(), world_per_px)
         }
     };
 
@@ -7602,13 +9385,53 @@ fn append_cap_arc(
     }
 }
 
-fn evaluate_conic_double_diameter(
+/// Evaluates the 3-point perpendicular-radii Circle/Ellipse `[center, p1, p2]` passing directly
+/// through both `p1` (at `θ = 0`) and `p2` (at `θ = π/2`) centered at `center`.
+/// Also preserves graceful fallback rendering for legacy 2-point or 4/5-point saved `.shred` conics.
+fn evaluate_conic_3pt_radii(
     ctrl: &[Vec3],
     is_circle: bool,
     normal_hint: Vec3,
     lock_normal: bool,
     world_per_px: f32,
 ) -> Vec<Vec3> {
+    if ctrl.len() == 3 {
+        let center = ctrl[0];
+        let p1 = ctrl[1];
+        let p2 = ctrl[2];
+        let u_vec = p1 - center;
+        let r1 = u_vec.length();
+        if r1 < 1e-6 {
+            return ctrl.to_vec();
+        }
+        let u = u_vec / r1;
+        let v_raw = p2 - center;
+        let v_perp = v_raw - u * v_raw.dot(u);
+        let v = v_perp.try_normalize().unwrap_or_else(|| {
+            let n = if normal_hint.length_squared() > 1e-6 {
+                normal_hint.normalize()
+            } else {
+                Vec3::Z
+            };
+            n.cross(u).try_normalize().unwrap_or_else(|| {
+                let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                alt.cross(u).normalize()
+            })
+        });
+        let r2 = v_raw.length().max(1e-4);
+        let steps = adaptive_steps_for_length(
+            std::f32::consts::TAU * (r1 + r2) * 0.5,
+            world_per_px,
+            32,
+            256,
+        );
+        return (0..=steps)
+            .map(|k| {
+                let th = std::f32::consts::TAU * (k as f32 / steps as f32);
+                center + u * (r1 * th.cos()) + v * (r2 * th.sin())
+            })
+            .collect();
+    }
     if ctrl.len() >= 4 {
         let (center, a1, a2, b1, b2) = if ctrl.len() >= 5 {
             (ctrl[0], ctrl[1], ctrl[2], ctrl[3], ctrl[4])
@@ -7619,20 +9442,19 @@ fn evaluate_conic_double_diameter(
         let d2_half = (b2 - b1) * 0.5;
         let a = d1_half.length().max(1e-4);
         let u = d1_half / a;
-        let n = d1_half
-            .cross(d2_half)
-            .try_normalize()
-            .unwrap_or_else(|| {
-                normal_hint
-                    .try_normalize()
-                    .unwrap_or(Vec3::Z)
-            });
+        let n = if lock_normal && normal_hint.length_squared() > 1e-6 {
+            normal_hint.normalize()
+        } else {
+            d1_half
+                .cross(d2_half)
+                .try_normalize()
+                .unwrap_or_else(|| normal_hint.try_normalize().unwrap_or(Vec3::Z))
+        };
         let v = n.cross(u).try_normalize().unwrap_or_else(|| {
             let alt = if u.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
             alt.cross(u).normalize()
         });
-        let b_proj = d2_half.dot(v).abs().max(1e-4);
-        let b = if is_circle { a } else { b_proj };
+        let b = if is_circle { a } else { d2_half.length().max(1e-4) };
         let steps =
             adaptive_steps_for_length(std::f32::consts::TAU * (a + b) * 0.5, world_per_px, 32, 256);
         return (0..=steps)
@@ -7716,7 +9538,7 @@ fn evaluate_ellipse(
         .collect()
 }
 
-fn sample_three_point_arc(p0: Vec3, p1: Vec3, p2: Vec3, steps: usize) -> Vec<Vec3> {
+pub fn sample_three_point_arc(p0: Vec3, p1: Vec3, p2: Vec3, steps: usize) -> Vec<Vec3> {
     let a = p1 - p0;
     let b = p2 - p0;
     let n = a.cross(b);
@@ -8436,29 +10258,26 @@ mod tests {
     }
 
     #[test]
-    fn double_diameter_merge_theta_phi_closed_split_mirror_and_offset() {
-        // 1. Double-diameter Circle & Ellipse + M (Merge) preserves conic kind!
+    fn radius_pair_circle_ellipse_merge_theta_phi_closed_split_mirror_and_offset() {
+        // 1. 3-point perpendicular-radii Circle & Ellipse + M (Merge) preserves conic kind!
         let mut s = SketchData::default();
-        let (cid, [cc, a1, a2, b1, b2]) = s
-            .create_double_diameter_circle_ellipse(
-                Vec3::new(-3.0, 0.0, 0.0),
+        let (cid, [cc, p1, p2]) = s
+            .create_radius_pair_circle_ellipse(
+                Vec3::ZERO,
                 Vec3::new(3.0, 0.0, 0.0),
-                Vec3::new(0.0, 5.0, 0.0),
-                true,
+                Vec3::new(0.0, 3.0, 0.0),
                 Vec3::Z,
-                WorkplaneKind::XY,
             )
-            .expect("double diameter circle");
-        assert_eq!(s.is_diameter_pair(ConstraintAnchor::Point(a1), ConstraintAnchor::Point(a2)), Some(true));
-        assert_eq!(s.is_diameter_pair(ConstraintAnchor::Point(cc), ConstraintAnchor::Point(a2)), Some(false));
-        assert_eq!(s.is_diameter_pair(ConstraintAnchor::Point(b1), ConstraintAnchor::Point(b2)), Some(true));
-        assert!(Vec3::from_array(s.points[b2]).distance(Vec3::new(0.0, 3.0, 0.0)) < 1e-4);
+            .expect("3-point circle");
+        assert_eq!(s.is_diameter_pair(ConstraintAnchor::Point(cc), ConstraintAnchor::Point(p1)), Some(false));
+        assert_eq!(s.is_diameter_pair(ConstraintAnchor::Point(cc), ConstraintAnchor::Point(p2)), Some(false));
+        assert!(Vec3::from_array(s.points[p2]).distance(Vec3::new(0.0, 3.0, 0.0)) < 1e-4);
 
         let p_ext = s.add_point(Vec3::new(6.0, 0.0, 0.0));
-        assert!(s.merge_vertices(p_ext, a2));
+        assert!(s.merge_vertices(p_ext, p1));
         let seg_after = s.segments.iter().find(|sg| sg.id == cid).unwrap();
         assert_eq!(seg_after.kind, CurvePrimitiveKind::Circle, "Merge must preserve Circle kind");
-        assert_eq!(seg_after.point_indices.len(), 5);
+        assert_eq!(seg_after.point_indices.len(), 3);
 
         // 2. Theta + Phi separate 3-point Angles on same corner & distinct projection planes
         let mut sa = SketchData::default();
@@ -8473,22 +10292,20 @@ mod tests {
 
         // 3. Closed Circle split at 2 perimeter points -> 2 continuous pieces + Blend off split piece
         let mut sc = SketchData::default();
-        let (circ_id, [_, ca1, ca2, _, _]) = sc
-            .create_double_diameter_circle_ellipse(
-                Vec3::new(-2.0, 0.0, 0.0),
+        let (circ_id, [_, cp1, cp2]) = sc
+            .create_radius_pair_circle_ellipse(
+                Vec3::ZERO,
                 Vec3::new(2.0, 0.0, 0.0),
                 Vec3::new(0.0, 2.0, 0.0),
-                true,
                 Vec3::Z,
-                WorkplaneKind::XY,
             )
             .unwrap();
-        let sp_id = sc.create_split(EdgeTargetRef::Segment(circ_id), &[ca1, ca2], Vec3::Z).unwrap();
+        let sp_id = sc.create_split(EdgeTargetRef::Segment(circ_id), &[cp1, cp2], Vec3::Z).unwrap();
         let sp = sc.splits.iter().find(|x| x.id == sp_id).unwrap();
         assert_eq!(sc.split_piece_count(sp), 2);
         let evals = sc.evaluated_segments_with_options(Vec3::Z, 0.02, false);
         assert_eq!(evals.len(), 2, "2 perimeter marks on closed circle -> exactly 2 arc pieces");
-        assert!(sc.find_two_edges_for_points(ca1, ca2, Vec3::Z, 0.25).is_some());
+        assert!(sc.find_two_edges_for_points(cp1, cp2, Vec3::Z, 0.25).is_some());
 
         // 4. Regular square constraints + Offset Arc/Sharp + Thickness + Mirror Sketch
         let mut reg = SketchData { support: SketchPlaneSupport::XY, ..Default::default() };

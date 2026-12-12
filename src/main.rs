@@ -1,10 +1,14 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(target_arch = "wasm32")]
+use bevy::asset::AssetMetaCheck;
 use bevy::{
     prelude::*,
     window::{PresentMode, WindowResolution},
-    winit::{UpdateMode, WinitSettings},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::winit::{UpdateMode, WinitSettings};
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 
 use shredder::app_ui::{ShredderAppUiPlugin, viewport_ui_system};
@@ -21,8 +25,11 @@ fn main() {
         init_pal.canvas_bg.b() as f32 / 255.0,
     );
 
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
+    let mut app = App::new();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "SHREDDER".to_owned(),
                 decorations: false,
@@ -35,8 +42,34 @@ fn main() {
         .insert_resource(WinitSettings {
             focused_mode: UpdateMode::reactive_low_power(Duration::from_secs(10)),
             unfocused_mode: UpdateMode::reactive_low_power(Duration::from_secs(60)),
-        })
-        .insert_resource(saved_theme)
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        app.add_plugins(
+            DefaultPlugins
+                .set(AssetPlugin {
+                    meta_check: AssetMetaCheck::Never,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "SHREDDER".to_owned(),
+                        canvas: Some("#shredder-canvas".to_owned()),
+                        fit_canvas_to_parent: true,
+                        prevent_default_event_handling: true,
+                        decorations: true,
+                        present_mode: PresentMode::AutoVsync,
+                        resolution: WindowResolution::new(1440, 900),
+                        ..default()
+                    }),
+                    ..default()
+                }),
+        );
+    }
+
+    app.insert_resource(saved_theme)
         .add_plugins(EguiPlugin::default())
         .add_plugins(BackdropBlurPlugin)
         .add_plugins(ShredderViewportPlugin)

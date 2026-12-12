@@ -1,7 +1,10 @@
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bevy::prelude::*;
+use bevy::{
+    mesh::{Indices, PrimitiveTopology},
+    prelude::*,
+};
 use egui_phosphor::fill as icons;
 
 use crate::materials::CadMaterialKind;
@@ -211,11 +214,297 @@ pub struct CadObjectOverlays {
     pub vertex_balls: Vec<Entity>,
 }
 
+/// Built-in procedural CAD surface/solid presets spawnable from the Top-Bar Add menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CadPrimitivePreset {
+    Cube,
+    ChamferedCylinder,
+    CurvedPatch,
+    TorusKnot,
+    StudioSphere,
+}
+
+impl CadPrimitivePreset {
+    pub fn default_name(self) -> &'static str {
+        match self {
+            Self::Cube => "Cube",
+            Self::ChamferedCylinder => "Chamfered Cylinder",
+            Self::CurvedPatch => "Class-A Patch",
+            Self::TorusKnot => "Torus Knot",
+            Self::StudioSphere => "Studio Sphere",
+        }
+    }
+
+    pub fn kind(self) -> CadObjectKind {
+        match self {
+            Self::CurvedPatch => CadObjectKind::Surface,
+            Self::Cube | Self::ChamferedCylinder | Self::TorusKnot | Self::StudioSphere => {
+                CadObjectKind::PackedSolid
+            }
+        }
+    }
+
+    pub fn default_z_offset(self) -> f32 {
+        match self {
+            Self::Cube => 0.9,
+            Self::ChamferedCylinder => 1.0,
+            Self::CurvedPatch => 0.65,
+            Self::TorusKnot => 1.35,
+            Self::StudioSphere => 1.05,
+        }
+    }
+
+    /// Builds a clean Z-up triangle-list `Mesh` with positions, smooth normals, and UVs.
+    pub fn build_mesh(self) -> Mesh {
+        match self {
+            Self::Cube => Mesh::from(Cuboid::new(1.8, 1.8, 1.8)),
+            Self::ChamferedCylinder => build_chamfered_cylinder_mesh(0.95, 2.0, 0.14, 48),
+            Self::CurvedPatch => build_class_a_patch_mesh(3.2, 2.4, 36, 28),
+            Self::TorusKnot => build_torus_knot_mesh(0.88, 0.27, 2, 3, 120, 20),
+            Self::StudioSphere => build_z_up_uv_sphere_mesh(1.05, 48, 28),
+        }
+    }
+}
+
+fn build_chamfered_cylinder_mesh(
+    radius: f32,
+    height: f32,
+    chamfer: f32,
+    segments: usize,
+) -> Mesh {
+    let segs = segments.max(12);
+    let half_h = height * 0.5;
+    let c = chamfer.clamp(0.02, (radius * 0.4).min(half_h * 0.4));
+    let inner_r = radius - c;
+    let profile: [(f32, f32); 6] = [
+        (0.0, -half_h),
+        (inner_r, -half_h),
+        (radius, -half_h + c),
+        (radius, half_h - c),
+        (inner_r, half_h),
+        (0.0, half_h),
+    ];
+
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    for ring in 0..(profile.len() - 1) {
+        let (r0, z0) = profile[ring];
+        let (r1, z1) = profile[ring + 1];
+        let dr = r1 - r0;
+        let dz = z1 - z0;
+        let (nr, nz) = {
+            let len = (dr * dr + dz * dz).sqrt().max(1e-6);
+            (dz / len, -dr / len)
+        };
+        let base = positions.len() as u32;
+        for i in 0..=segs {
+            let u = i as f32 / segs as f32;
+            let theta = u * std::f32::consts::TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let n = Vec3::new(nr * cos_t, nr * sin_t, nz).normalize_or_zero();
+            positions.push([r0 * cos_t, r0 * sin_t, z0]);
+            normals.push(n.to_array());
+            uvs.push([u, ring as f32 / (profile.len() - 1) as f32]);
+
+            positions.push([r1 * cos_t, r1 * sin_t, z1]);
+            normals.push(n.to_array());
+            uvs.push([u, (ring + 1) as f32 / (profile.len() - 1) as f32]);
+        }
+        for i in 0..segs {
+            let a = base + (i * 2) as u32;
+            let b = a + 1;
+            let c_idx = a + 2;
+            let d = a + 3;
+            indices.extend_from_slice(&[a, c_idx, b, b, c_idx, d]);
+        }
+    }
+
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+fn build_class_a_patch_mesh(width: f32, depth: f32, u_steps: usize, v_steps: usize) -> Mesh {
+    let eval = |u: f32, v: f32| -> Vec3 {
+        let x = (u - 0.5) * width;
+        let y = (v - 0.5) * depth;
+        let s = (u - 0.5) * 2.0;
+        let t = (v - 0.5) * 2.0;
+        let z = 0.42 * (1.0 - s * s * 0.72) * (1.0 - t * t * 0.55)
+            + 0.16 * (s * std::f32::consts::FRAC_PI_2).sin() * (1.0 - t * t * 0.4)
+            - 0.12 * (s * s - t * t) * 0.55;
+        Vec3::new(x, y, z)
+    };
+
+    let nu = u_steps.max(4);
+    let nv = v_steps.max(4);
+    let mut positions = Vec::with_capacity((nu + 1) * (nv + 1));
+    let mut normals = Vec::with_capacity((nu + 1) * (nv + 1));
+    let mut uvs = Vec::with_capacity((nu + 1) * (nv + 1));
+    let mut indices = Vec::with_capacity(nu * nv * 6);
+    let eps = 0.002_f32;
+
+    for iv in 0..=nv {
+        let v = iv as f32 / nv as f32;
+        for iu in 0..=nu {
+            let u = iu as f32 / nu as f32;
+            let p = eval(u, v);
+            let du = eval((u + eps).min(1.0), v) - eval((u - eps).max(0.0), v);
+            let dv = eval(u, (v + eps).min(1.0)) - eval(u, (v - eps).max(0.0));
+            let n = du.cross(dv).normalize_or(Vec3::Z);
+            positions.push(p.to_array());
+            normals.push(n.to_array());
+            uvs.push([u, v]);
+        }
+    }
+
+    let stride = (nu + 1) as u32;
+    for iv in 0..nv as u32 {
+        for iu in 0..nu as u32 {
+            let a = iv * stride + iu;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+    }
+
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+fn build_torus_knot_mesh(
+    major_r: f32,
+    tube_r: f32,
+    p_loops: u32,
+    q_loops: u32,
+    tubular_segments: usize,
+    radial_segments: usize,
+) -> Mesh {
+    let pf = p_loops as f32;
+    let qf = q_loops as f32;
+    let eval_center = |t: f32| -> Vec3 {
+        let qt = qf * t;
+        let pt = pf * t;
+        let r = major_r * (0.68 + 0.32 * qt.cos());
+        Vec3::new(r * pt.cos(), r * pt.sin(), major_r * 0.42 * qt.sin())
+    };
+
+    let t_segs = tubular_segments.max(24);
+    let r_segs = radial_segments.max(8);
+    let mut positions = Vec::with_capacity((t_segs + 1) * (r_segs + 1));
+    let mut normals = Vec::with_capacity((t_segs + 1) * (r_segs + 1));
+    let mut uvs = Vec::with_capacity((t_segs + 1) * (r_segs + 1));
+    let mut indices = Vec::with_capacity(t_segs * r_segs * 6);
+    let eps = 0.0015_f32;
+
+    for i in 0..=t_segs {
+        let u = i as f32 / t_segs as f32;
+        let t = u * std::f32::consts::TAU;
+        let c = eval_center(t);
+        let tangent = (eval_center(t + eps) - eval_center(t - eps)).normalize_or(Vec3::X);
+        let up_ref = if tangent.z.abs() < 0.92 {
+            Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        let side = tangent.cross(up_ref).normalize_or(Vec3::Y);
+        let binormal = side.cross(tangent).normalize_or(Vec3::Z);
+
+        for j in 0..=r_segs {
+            let v = j as f32 / r_segs as f32;
+            let phi = v * std::f32::consts::TAU;
+            let (sin_p, cos_p) = phi.sin_cos();
+            let n = (side * cos_p + binormal * sin_p).normalize_or(Vec3::Z);
+            let pos = c + n * tube_r;
+            positions.push(pos.to_array());
+            normals.push(n.to_array());
+            uvs.push([u * 6.0, v]);
+        }
+    }
+
+    let stride = (r_segs + 1) as u32;
+    for i in 0..t_segs as u32 {
+        for j in 0..r_segs as u32 {
+            let a = i * stride + j;
+            let b = (i + 1) * stride + j;
+            let c = b + 1;
+            let d = a + 1;
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+fn build_z_up_uv_sphere_mesh(radius: f32, sectors: usize, stacks: usize) -> Mesh {
+    let sec = sectors.max(12);
+    let stk = stacks.max(8);
+    let mut positions = Vec::with_capacity((stk + 1) * (sec + 1));
+    let mut normals = Vec::with_capacity((stk + 1) * (sec + 1));
+    let mut uvs = Vec::with_capacity((stk + 1) * (sec + 1));
+    let mut indices = Vec::with_capacity(stk * sec * 6);
+
+    for i in 0..=stk {
+        let v = i as f32 / stk as f32;
+        let phi = v * std::f32::consts::PI;
+        let (sin_p, cos_p) = phi.sin_cos();
+        for j in 0..=sec {
+            let u = j as f32 / sec as f32;
+            let theta = u * std::f32::consts::TAU;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let n = Vec3::new(sin_p * cos_t, sin_p * sin_t, cos_p).normalize_or(Vec3::Z);
+            positions.push((n * radius).to_array());
+            normals.push(n.to_array());
+            uvs.push([u, v]);
+        }
+    }
+
+    let stride = (sec + 1) as u32;
+    for i in 0..stk as u32 {
+        for j in 0..sec as u32 {
+            let a = i * stride + j;
+            let b = a + stride;
+            let c = b + 1;
+            let d = a + 1;
+            if i > 0 {
+                indices.extend_from_slice(&[a, b, d]);
+            }
+            if i + 1 < stk as u32 {
+                indices.extend_from_slice(&[d, b, c]);
+            }
+        }
+    }
+
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
 /// CAD scene actions queued from the object directory, right-click menu, toolbar, or keyboard.
 #[derive(Clone, Debug)]
 pub enum CadObjectAction {
     Frame(Entity),
     Duplicate(Entity),
+    SpawnPrimitive(CadPrimitivePreset),
     CreateMirrorSketch {
         source: Option<Entity>,
         plane: crate::cad_sketch::MirrorPlaneSpec,
@@ -298,7 +587,11 @@ unsafe extern "system" {
 
 /// Captures exact local wall-clock creation time (24h) and date.
 pub fn current_local_timestamp_24h() -> (String, String, String) {
-    #[cfg(target_os = "windows")]
+    #[cfg(target_arch = "wasm32")]
+    {
+        format_timestamp_24h(2026, 1, 1, 12, 0, 0)
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         let mut st = WinSystemTime::default();
         // SAFETY: `GetLocalTime` writes a initialized `SYSTEMTIME` struct in kernel32.
@@ -314,7 +607,7 @@ pub fn current_local_timestamp_24h() -> (String, String, String) {
             st.w_second,
         )
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
     {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -330,7 +623,7 @@ pub fn current_local_timestamp_24h() -> (String, String, String) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
 fn civil_from_days(z: i64) -> (i64, u16, u16) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -415,5 +708,20 @@ mod tests {
         obj.reset_overrides();
         assert!(!obj.has_any_override());
         assert_eq!(obj.effective_edge_width(), DEFAULT_EDGE_WIDTH_PX);
+    }
+
+    #[test]
+    fn primitive_presets_generate_non_empty_indexed_meshes() {
+        for preset in [
+            CadPrimitivePreset::Cube,
+            CadPrimitivePreset::ChamferedCylinder,
+            CadPrimitivePreset::CurvedPatch,
+            CadPrimitivePreset::TorusKnot,
+            CadPrimitivePreset::StudioSphere,
+        ] {
+            let mesh = preset.build_mesh();
+            assert!(mesh.count_vertices() >= 24, "{preset:?} too few vertices");
+            assert!(mesh.indices().is_some(), "{preset:?} missing indices");
+        }
     }
 }

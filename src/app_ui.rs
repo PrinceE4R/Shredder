@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use bevy::{app::AppExit, math::CompassOctant, prelude::*};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::math::CompassOctant;
+use bevy::{app::AppExit, prelude::*};
 use bevy_egui::{
     EguiContexts, EguiTextureHandle, EguiUserTextures,
     egui::{
@@ -14,7 +16,9 @@ use egui_phosphor::fill as icons;
 use crate::backdrop_blur::BlurBackdropTarget;
 use crate::cad_plane::DatumPlaneData;
 use crate::cad_sketch::SketchData;
-use crate::cad_tools::{ActiveToolState, PendingProjectLoad};
+use crate::cad_tools::{
+    ActiveToolState, HistoryNodeCategory, PendingProjectLoad, SceneHistory, format_bytes_compact,
+};
 use crate::cad_tools_ui::{
     render_bottom_tool_bar, render_inline_constraint_editor, render_right_tool_card,
     render_viewport_tool_overlays,
@@ -60,8 +64,8 @@ use crate::materials::{
     render_material_picker_list,
 };
 use crate::scene_objects::{
-    CadObjectAction, CadObjectActionQueue, CadObjectKind, CadSceneObject, GlobalMaterialState,
-    LocalViewModes,
+    CadObjectAction, CadObjectActionQueue, CadObjectKind, CadPrimitivePreset, CadSceneObject,
+    GlobalMaterialState, LocalViewModes,
 };
 use crate::ui::{
     ShredderPillButton, ShredderSlider, ShredderSwitch, ShredderTextField, icon_font, lerp_color,
@@ -80,6 +84,11 @@ pub enum ColorPickerTarget {
 #[derive(Resource)]
 pub struct WindowChromeState {
     pub maximized: bool,
+    pub zen_mode: bool,
+    pub left_panel_open: bool,
+    pub right_panel_open: bool,
+    pub left_panel_width: f32,
+    pub right_panel_width: f32,
     pub show_controls_help: bool,
     pub color_picker: GlobalColorPickerState,
     pub color_picker_target: ColorPickerTarget,
@@ -90,6 +99,12 @@ pub struct WindowChromeState {
     pub global_mat_search: String,
     pub global_hdri_search: String,
     pub directory_search: String,
+    pub top_search_focus_req: bool,
+    pub dir_group_sketches_open: bool,
+    pub dir_group_planes_open: bool,
+    pub dir_group_solids_open: bool,
+    pub inspector_mat_expanded: bool,
+    pub inspector_mat_search: String,
     pub renaming_entity: Option<Entity>,
     pub rename_buf: String,
     pub rename_focus_requested: bool,
@@ -101,6 +116,11 @@ pub struct WindowChromeState {
     pub context_menu_mirror_expanded: bool,
     pub context_menu_mirror_plane_idx: usize,
     pub context_menu_mirror_dependent: bool,
+    pub history_tree_open: bool,
+    pub history_pan: egui::Vec2,
+    pub history_zoom: f32,
+    pub history_selected_node: Option<u64>,
+    pub history_search: String,
     pub toasts: ShredderToastQueue,
 }
 
@@ -108,6 +128,11 @@ impl Default for WindowChromeState {
     fn default() -> Self {
         Self {
             maximized: false,
+            zen_mode: false,
+            left_panel_open: true,
+            right_panel_open: true,
+            left_panel_width: 264.0,
+            right_panel_width: 284.0,
             show_controls_help: false,
             color_picker: GlobalColorPickerState::default(),
             color_picker_target: ColorPickerTarget::None,
@@ -118,6 +143,12 @@ impl Default for WindowChromeState {
             global_mat_search: String::new(),
             global_hdri_search: String::new(),
             directory_search: String::new(),
+            top_search_focus_req: false,
+            dir_group_sketches_open: true,
+            dir_group_planes_open: true,
+            dir_group_solids_open: true,
+            inspector_mat_expanded: false,
+            inspector_mat_search: String::new(),
             renaming_entity: None,
             rename_buf: String::new(),
             rename_focus_requested: false,
@@ -129,6 +160,11 @@ impl Default for WindowChromeState {
             context_menu_mirror_expanded: false,
             context_menu_mirror_plane_idx: 0,
             context_menu_mirror_dependent: true,
+            history_tree_open: false,
+            history_pan: egui::Vec2::ZERO,
+            history_zoom: 1.0,
+            history_selected_node: None,
+            history_search: String::new(),
             toasts: ShredderToastQueue::default(),
         }
     }
@@ -168,6 +204,7 @@ fn setup_brand_textures(
 }
 
 /// Enables native edge/corner drag-resizing on the borderless window.
+#[cfg(not(target_arch = "wasm32"))]
 fn handle_borderless_window_resize(
     mut window: Single<&mut Window>,
     chrome: Res<WindowChromeState>,
@@ -207,6 +244,9 @@ fn handle_borderless_window_resize(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn handle_borderless_window_resize() {}
+
 /// Renders the opaque top bar, viewport toolbar strip, and frosted 75% / 50-blur side & bottom docks.
 #[derive(Default)]
 pub struct UiFrameCache {
@@ -239,6 +279,7 @@ pub struct AppUiMiscParams<'w> {
 #[derive(bevy::ecs::system::SystemParam)]
 pub struct CadToolsUiParams<'w, 's> {
     tool: Option<ResMut<'w, ActiveToolState>>,
+    history: Option<ResMut<'w, SceneHistory>>,
     load_queue: Option<ResMut<'w, PendingProjectLoad>>,
     main_cam: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<MainViewportCamera>>,
     cad_objects: Query<
@@ -308,6 +349,49 @@ pub fn viewport_ui_system(
 
     let mut ui_rects: Vec<Rect> = Vec::with_capacity(6);
 
+    // Global viewport chrome hotkeys: `H` toggles Zen Focus Mode; `Ctrl+H` toggles History Tree; `?` toggles Shortcuts Help.
+    if !ctx.egui_wants_keyboard_input() && !Popup::is_any_open(ctx) {
+        let (toggle_zen, toggle_history, toggle_help) = ctx.input(|i| {
+            let no_ctrl_alt = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
+            let ctrl_only = (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt && !i.modifiers.shift;
+            let zen = no_ctrl_alt && !i.modifiers.shift && i.key_pressed(egui::Key::H);
+            let hist = ctrl_only && i.key_pressed(egui::Key::H);
+            let help = no_ctrl_alt
+                && (i.key_pressed(egui::Key::Questionmark)
+                    || (i.modifiers.shift && i.key_pressed(egui::Key::Slash)));
+            (zen, hist, help)
+        });
+        if toggle_zen {
+            chrome.zen_mode = !chrome.zen_mode;
+            let zen_on = chrome.zen_mode;
+            chrome.toasts.push(
+                ctx,
+                if zen_on { icons::EYE_SLASH } else { icons::EYE },
+                if zen_on {
+                    "Zen Focus Mode on (H to restore)"
+                } else {
+                    "Zen Focus Mode off"
+                },
+                ShredderAccent::Blue,
+            );
+            if let Some(ref mut redraw) = misc_params.redraw {
+                redraw.write(bevy::window::RequestRedraw);
+            }
+        }
+        if toggle_history {
+            chrome.history_tree_open = !chrome.history_tree_open;
+            if let Some(ref mut redraw) = misc_params.redraw {
+                redraw.write(bevy::window::RequestRedraw);
+            }
+        }
+        if toggle_help {
+            chrome.show_controls_help = !chrome.show_controls_help;
+            if let Some(ref mut redraw) = misc_params.redraw {
+                redraw.write(bevy::window::RequestRedraw);
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // 1. TOP BAR (100% opaque, borderless, sharp corners)
     // -------------------------------------------------------------------------
@@ -330,10 +414,23 @@ pub fn viewport_ui_system(
             ));
 
             let expand_half = btn_h * 0.625;
-            let controls_reserve =
-                btn_h * 4.0 + btn_spacing * 3.0 + right_pad + expand_half + 14.0;
+            #[cfg(not(target_arch = "wasm32"))]
+            let right_btn_count = 6.0_f32;
+            #[cfg(target_arch = "wasm32")]
+            let right_btn_count = 3.0_f32;
+            let controls_reserve = btn_h * right_btn_count
+                + btn_spacing * (right_btn_count - 1.0)
+                + right_pad
+                + expand_half
+                + 14.0;
             let mut left_cluster_end_x = top_rect.left() + left_pad;
             let mut theme_btn_resp: Option<egui::Response> = None;
+
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+                chrome.zen_mode = false;
+                chrome.left_panel_open = true;
+                chrome.top_search_focus_req = true;
+            }
 
             ui.allocate_ui_with_layout(
                 top_rect.size(),
@@ -365,8 +462,8 @@ pub fn viewport_ui_system(
 
                     let menu_gap_from_logo = (btn_h * 0.80).max(24.0);
                     let menus_w = menu_gap_from_logo
-                        + btn_h * 4.0
-                        + btn_spacing * 3.0
+                        + btn_h * 5.0
+                        + btn_spacing * 4.0
                         + expand_half
                         + 14.0;
                     let avail_before_right = vp.right() - controls_reserve - logo_end_x;
@@ -383,6 +480,7 @@ pub fn viewport_ui_system(
                             &mut misc_params.app_exit,
                             &mut pending_file_action,
                             &mut cad_actions,
+                            tool_params.tool.as_deref_mut(),
                         );
                     } else {
                         left_cluster_end_x = logo_end_x + 14.0;
@@ -392,37 +490,41 @@ pub fn viewport_ui_system(
                         ui.add_space(right_pad);
                         ui.spacing_mut().item_spacing.x = btn_spacing;
 
-                        if ShredderButton::new(icons::X_CIRCLE, "Close")
-                            .accent(ShredderAccent::Red)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .clamp_right(true)
-                            .show(ui)
-                            .clicked()
+                        #[cfg(not(target_arch = "wasm32"))]
                         {
-                            misc_params.app_exit.write(AppExit::Success);
-                        }
+                            if ShredderButton::new(icons::X_CIRCLE, "Close")
+                                .accent(ShredderAccent::Red)
+                                .height(btn_h)
+                                .expand_mode(ExpandMode::FromCenter)
+                                .clamp_right(true)
+                                .show(ui)
+                                .clicked()
+                            {
+                                misc_params.app_exit.write(AppExit::Success);
+                            }
 
-                        let max_label = if chrome.maximized { "Restore" } else { "Maximize" };
-                        if ShredderButton::new(icons::SQUARE, max_label)
-                            .accent(ShredderAccent::Blue)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .show(ui)
-                            .clicked()
-                        {
-                            chrome.maximized = !chrome.maximized;
-                            window.set_maximized(chrome.maximized);
-                        }
+                            let max_label =
+                                if chrome.maximized { "Restore" } else { "Maximize" };
+                            if ShredderButton::new(icons::SQUARE, max_label)
+                                .accent(ShredderAccent::Blue)
+                                .height(btn_h)
+                                .expand_mode(ExpandMode::FromCenter)
+                                .show(ui)
+                                .clicked()
+                            {
+                                chrome.maximized = !chrome.maximized;
+                                window.set_maximized(chrome.maximized);
+                            }
 
-                        if ShredderButton::new("—", "Minimize")
-                            .accent(ShredderAccent::Blue)
-                            .height(btn_h)
-                            .expand_mode(ExpandMode::FromCenter)
-                            .show(ui)
-                            .clicked()
-                        {
-                            window.set_minimized(true);
+                            if ShredderButton::new("—", "Minimize")
+                                .accent(ShredderAccent::Blue)
+                                .height(btn_h)
+                                .expand_mode(ExpandMode::FromCenter)
+                                .show(ui)
+                                .clicked()
+                            {
+                                window.set_minimized(true);
+                            }
                         }
 
                         let theme_popup_id = Id::new(("shredder_top_bar", "theme_popup"));
@@ -432,9 +534,40 @@ pub fn viewport_ui_system(
                             .height(btn_h)
                             .expand_mode(ExpandMode::FromCenter)
                             .selected(theme_open)
+                            .clamp_right(cfg!(target_arch = "wasm32"))
                             .tooltip("Theme, Accent & Primary Color")
                             .show(ui);
                         theme_btn_resp = Some(resp);
+
+                        let zen_icon = if chrome.zen_mode {
+                            icons::EYE_SLASH
+                        } else {
+                            icons::EYE
+                        };
+                        if ShredderButton::new(zen_icon, "Zen")
+                            .accent(ShredderAccent::Blue)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .selected(chrome.zen_mode)
+                            .tooltip("Zen Focus Mode (H)")
+                            .show(ui)
+                            .clicked()
+                        {
+                            chrome.zen_mode = !chrome.zen_mode;
+                        }
+
+                        if ShredderButton::new(icons::GIT_BRANCH, "History")
+                            .accent(ShredderAccent::Blue)
+                            .height(btn_h)
+                            .expand_mode(ExpandMode::FromCenter)
+                            .selected(chrome.history_tree_open)
+                            .tooltip("Branching History Tree Mind-Map (Ctrl+H)")
+                            .show(ui)
+                            .clicked()
+                        {
+                            chrome.history_tree_open = !chrome.history_tree_open;
+                        }
+
                     });
                 },
             );
@@ -443,29 +576,34 @@ pub fn viewport_ui_system(
                 render_top_bar_theme_popup(ctx, theme_resp, top_rect.bottom(), &mut theme_copy);
             }
 
-            let drag_end_x = vp.right() - controls_reserve;
-            if drag_end_x > left_cluster_end_x + 24.0 {
-                let drag_rect = Rect::from_min_max(
-                    Pos2::new(left_cluster_end_x, top_rect.top() + 6.0),
-                    Pos2::new(drag_end_x, top_rect.bottom()),
-                );
-                let drag_resp = ui.interact(
-                    drag_rect,
-                    egui::Id::new("top_bar_window_drag"),
-                    Sense::click_and_drag(),
-                );
-                if drag_resp.drag_started() {
-                    window.start_drag_move();
-                }
-                if drag_resp.double_clicked() {
-                    chrome.maximized = !chrome.maximized;
-                    window.set_maximized(chrome.maximized);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let drag_end_x = vp.right() - controls_reserve;
+                if drag_end_x > left_cluster_end_x + 24.0 {
+                    let drag_rect = Rect::from_min_max(
+                        Pos2::new(left_cluster_end_x, top_rect.top() + 6.0),
+                        Pos2::new(drag_end_x, top_rect.bottom()),
+                    );
+                    let drag_resp = ui.interact(
+                        drag_rect,
+                        egui::Id::new("top_bar_window_drag"),
+                        Sense::click_and_drag(),
+                    );
+                    if drag_resp.drag_started() {
+                        window.start_drag_move();
+                    }
+                    if drag_resp.double_clicked() {
+                        chrome.maximized = !chrome.maximized;
+                        window.set_maximized(chrome.maximized);
+                    }
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            let _ = left_cluster_end_x;
         });
 
     // -------------------------------------------------------------------------
-    // 2. VIEWPORT TOOLBAR STRIP & DOCKED SIDE/BOTTOM BARS (75% / 50 blur)
+    // 2. FULL-HEIGHT COLLAPSIBLE & RESIZABLE SIDE PANELS + OPEN-CORRIDOR TOOLBAR
     // -------------------------------------------------------------------------
     if let Some(ref tool) = tool_params.tool
         && ui_cache
@@ -477,151 +615,247 @@ pub fn viewport_ui_system(
         chrome.workspace_mode = normalize_workspace_mode(chrome.workspace_mode);
     }
 
-    let cube_d = (vp_h * 0.098).clamp(72.0, 90.0);
-    let strip_top = top_h + (margin * 0.85).max(8.0);
-    let chrome_ref = &mut *chrome;
-    let mut pending_hdri_actions: Vec<HdriAction> = Vec::new();
-    let [mode_rect, right_controls_rect] = render_viewport_toolbar(
-        ctx,
-        pos2(vp.left(), strip_top),
-        vp_w,
-        left_pad,
-        right_pad,
-        cube_d,
-        btn_h,
-        btn_spacing,
-        &mut chrome_ref.workspace_mode,
-        &mut mat_copy,
-        mat_previews.as_deref(),
-        &mut chrome_ref.global_mat_search,
-        HdriToolbarContext {
-            state: hdri_params.state.as_deref(),
-            previews: hdri_params.previews.as_deref(),
-            actions: Some(&mut pending_hdri_actions),
-            search: &mut chrome_ref.global_hdri_search,
-        },
-        &mut cam_copy,
-        &mut disp_copy,
-        &mut gate,
-    );
-    chrome_ref.workspace_mode = normalize_workspace_mode(chrome_ref.workspace_mode);
-    if let Some(ref mut tool) = tool_params.tool {
-        tool.workspace_mode = chrome_ref.workspace_mode;
-        ui_cache.last_synced_tool_ws = Some(chrome_ref.workspace_mode);
-    }
-    if !pending_hdri_actions.is_empty()
-        && let Some(ref mut q) = hdri_params.actions
-    {
-        q.pending.extend(pending_hdri_actions);
-    }
-    ui_rects.push(mode_rect);
-    ui_rects.push(right_controls_rect);
-
-    let strip_bottom = right_controls_rect.bottom().max(mode_rect.bottom());
-    let dock_top = strip_bottom + margin;
-    let dock_bottom = vp.bottom() - margin;
-    let show_side_bars = vp_w >= 540.0 && dock_bottom - dock_top >= 110.0;
-    let side_w = if show_side_bars {
-        (vp_w * 0.21).clamp(232.0, 304.0)
-    } else {
-        0.0
-    };
-
     if let Some((picked_e, picked_pos)) = pick_state.right_clicked_entity.take() {
         chrome.context_menu_entity = Some(picked_e);
         chrome.context_menu_pos = picked_pos;
         chrome.context_menu_mat_expanded = false;
         chrome.context_menu_mat_search.clear();
+        chrome.context_menu_mirror_expanded = false;
     }
 
-    // Floating Left ("Scene Objects") & context Right card matching UI_DESIGN_SPEC.txt:
-    // 22px rounded corners, borderless frosted gradient, uniform viewport margin inset.
+    let panel_top = top_h + margin;
+    let panel_bottom = vp.bottom() - margin;
+    let can_show_side_bars = !chrome.zen_mode && vp_w >= 540.0 && panel_bottom - panel_top >= 140.0;
+    let in_edit_ws = tool_params
+        .tool
+        .as_ref()
+        .is_some_and(|t| t.in_edit_workspace());
+
+    let show_left_card = can_show_side_bars && chrome.left_panel_open;
+    let show_right_card = can_show_side_bars && chrome.right_panel_open;
+
+    // Clamp user-resized widths and preserve an open central 3D viewport corridor
+    let min_panel_w = 210.0_f32;
+    let max_panel_w = 420.0_f32;
+    let mut left_w = chrome.left_panel_width.clamp(min_panel_w, max_panel_w);
+    let mut right_w = chrome.right_panel_width.clamp(min_panel_w, max_panel_w);
+    if show_left_card && show_right_card {
+        let min_center_corridor = 300.0_f32;
+        let max_combined = (vp_w - margin * 4.0 - min_center_corridor).max(min_panel_w * 2.0);
+        if left_w + right_w > max_combined {
+            let scale = max_combined / (left_w + right_w).max(1.0);
+            left_w = (left_w * scale).max(min_panel_w);
+            right_w = (right_w * scale).max(min_panel_w);
+        }
+    }
+
     let mut left_edge = vp.left() + margin;
     let mut right_edge = vp.right() - margin;
-    if show_side_bars {
-        let card_rounding = CornerRadius::from(metrics::CARD_RADIUS);
+    let mut open_left = vp.left() + margin;
+    let mut open_right = vp.right() - margin;
+    let card_rounding = CornerRadius::from(metrics::CARD_RADIUS);
 
+    // Floating Left ("Scene Objects") card — full height below top bar, collapsible & drag-resizable
+    if show_left_card {
         let left_rect = Rect::from_min_max(
-            pos2(vp.left() + margin, dock_top),
-            pos2(vp.left() + margin + side_w, dock_bottom),
+            pos2(vp.left() + margin, panel_top),
+            pos2(vp.left() + margin + left_w, panel_bottom),
         );
         left_edge = left_rect.right();
+        open_left = left_rect.right() + margin;
         ui_rects.push(left_rect);
         draw_frosted_bar(ctx, "shredder_left_bar", left_rect, card_rounding, blur_tex);
 
-        let right_rect = Rect::from_min_max(
-            pos2(vp.right() - margin - side_w, dock_top),
-            pos2(vp.right() - margin, dock_bottom),
-        );
-        let in_edit_ws = tool_params
-            .tool
-            .as_ref()
-            .is_some_and(|t| t.in_edit_workspace());
-        if in_edit_ws {
-            right_edge = right_rect.left();
-            ui_rects.push(right_rect);
-            draw_frosted_bar(ctx, "shredder_right_bar", right_rect, card_rounding, blur_tex);
-        }
+        let mut pairs: Vec<(
+            Entity,
+            Mut<'_, CadSceneObject>,
+            Option<&SketchData>,
+            Option<&DatumPlaneData>,
+        )> = tool_params.cad_objects.iter_mut().collect();
+        let mut obj_slices: Vec<(Entity, &mut CadSceneObject)> =
+            pairs.iter_mut().map(|(e, o, _, _)| (*e, &mut **o)).collect();
 
-        let need_planes = in_edit_ws
-            && tool_params
+        render_scene_objects_directory_items(
+            ctx,
+            left_rect,
+            &mut chrome,
+            mat_copy,
+            &mut obj_slices,
+            &mut cad_actions,
+            tool_params.tool.as_deref_mut(),
+        );
+
+        // Inner-edge horizontal drag-resize handle for Left Panel
+        if let Some(delta_x) = render_panel_resize_handle(
+            ctx,
+            "shredder_left_panel_resize",
+            left_rect.right(),
+            panel_top + 20.0,
+            panel_bottom - 20.0,
+            &mut gate,
+        ) {
+            chrome.left_panel_width = (chrome.left_panel_width + delta_x).clamp(min_panel_w, max_panel_w);
+        }
+    } else if can_show_side_bars {
+        let (tab_rect, clicked) = render_collapsed_panel_tab(
+            ctx,
+            "shredder_left_reopen_tab",
+            pos2(vp.left() + margin, panel_top + 4.0),
+            false,
+            "Scene",
+            icons::CARET_RIGHT,
+            blur_tex,
+            &mut gate,
+        );
+        ui_rects.push(tab_rect);
+        open_left = tab_rect.right() + 8.0;
+        if clicked {
+            chrome.left_panel_open = true;
+        }
+    }
+
+    // Floating Right card — Tool/Sketch panel in Edit Workspace, live Object/Scene Inspector in Observe Mode
+    if show_right_card {
+        let right_rect = Rect::from_min_max(
+            pos2(vp.right() - margin - right_w, panel_top),
+            pos2(vp.right() - margin, panel_bottom),
+        );
+        right_edge = right_rect.left();
+        open_right = right_rect.left() - margin;
+        ui_rects.push(right_rect);
+        draw_frosted_bar(ctx, "shredder_right_bar", right_rect, card_rounding, blur_tex);
+
+        if in_edit_ws {
+            let need_planes = tool_params
                 .tool
                 .as_ref()
                 .is_some_and(|t| t.mode == crate::cad_tools::BottomToolMode::Sketch);
-        let scene_planes: Vec<(String, DatumPlaneData, bool)> = if need_planes {
-            tool_params
-                .cad_objects
-                .iter()
-                .filter_map(|(_, o, _, pl)| {
-                    pl.map(|p| {
-                        let mut d = p.clone();
-                        if d.uid == 0 {
-                            d.uid = o.created_order.max(1);
-                        }
-                        (o.name.clone(), d, o.selected)
+            let scene_planes: Vec<(String, DatumPlaneData, bool)> = if need_planes {
+                tool_params
+                    .cad_objects
+                    .iter()
+                    .filter_map(|(_, o, _, pl)| {
+                        pl.map(|p| {
+                            let mut d = p.clone();
+                            if d.uid == 0 {
+                                d.uid = o.created_order.max(1);
+                            }
+                            (o.name.clone(), d, o.selected)
+                        })
                     })
-                })
-                .collect()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            if let Some(ref mut tool) = tool_params.tool {
+                render_right_tool_card(ctx, right_rect, tool, &scene_planes);
+                if tool.collapse_panel_requested {
+                    tool.collapse_panel_requested = false;
+                    chrome.right_panel_open = false;
+                }
+                for act in tool.pending_cad_actions.drain(..) {
+                    cad_actions.push(act);
+                }
+            }
         } else {
-            Vec::new()
-        };
-
-        {
-            let mut pairs: Vec<(
-                Entity,
-                Mut<'_, CadSceneObject>,
-                Option<&SketchData>,
-                Option<&DatumPlaneData>,
-            )> = tool_params.cad_objects.iter_mut().collect();
-            let mut obj_slices: Vec<(Entity, &mut CadSceneObject)> =
-                pairs.iter_mut().map(|(e, o, _, _)| (*e, &mut **o)).collect();
-
-            render_scene_objects_directory_items(
+            render_observe_inspector_card(
                 ctx,
-                left_rect,
+                right_rect,
                 &mut chrome,
+                &disp_copy,
                 mat_copy,
-                &mut obj_slices,
+                mat_previews.as_deref(),
+                hdri_params.state.as_deref(),
+                &mut cam_copy,
+                &mut tool_params.cad_objects,
                 &mut cad_actions,
                 tool_params.tool.as_deref_mut(),
             );
         }
 
-        if in_edit_ws
-            && let Some(ref mut tool) = tool_params.tool
-        {
-            render_right_tool_card(ctx, right_rect, tool, &scene_planes);
-            for act in tool.pending_cad_actions.drain(..) {
-                cad_actions.push(act);
-            }
+        // Inner-edge horizontal drag-resize handle for Right Panel
+        if let Some(delta_x) = render_panel_resize_handle(
+            ctx,
+            "shredder_right_panel_resize",
+            right_rect.left(),
+            panel_top + 20.0,
+            panel_bottom - 20.0,
+            &mut gate,
+        ) {
+            chrome.right_panel_width = (chrome.right_panel_width - delta_x).clamp(min_panel_w, max_panel_w);
+        }
+    } else if can_show_side_bars {
+        let right_tab_label = if in_edit_ws { "Tools" } else { "Inspector" };
+        let (tab_rect, clicked) = render_collapsed_panel_tab(
+            ctx,
+            "shredder_right_reopen_tab",
+            pos2(vp.right() - margin, panel_top + 4.0),
+            true,
+            right_tab_label,
+            icons::CARET_LEFT,
+            blur_tex,
+            &mut gate,
+        );
+        ui_rects.push(tab_rect);
+        open_right = tab_rect.left() - 8.0;
+        if clicked {
+            chrome.right_panel_open = true;
         }
     }
 
-    // Bottom capsule bar appears ONLY while actively editing / drawing a Sketch
-    let show_bottom_bar = tool_params
-        .tool
-        .as_ref()
-        .is_some_and(|t| t.in_edit_workspace() && t.sketch_draft.is_some());
+    // Viewport toolbar strip anchored strictly inside the open central viewport corridor
+    let cube_d = (vp_h * 0.105).clamp(80.0, 92.0);
+    if !chrome.zen_mode {
+        let chrome_ref = &mut *chrome;
+        let mut pending_hdri_actions: Vec<HdriAction> = Vec::new();
+        let corridor_w = (open_right - open_left).max(260.0);
+        let [mode_rect, right_controls_rect] = render_viewport_toolbar(
+            ctx,
+            pos2(open_left, panel_top),
+            corridor_w,
+            4.0,
+            4.0,
+            cube_d,
+            btn_h,
+            btn_spacing,
+            &mut chrome_ref.workspace_mode,
+            &mut mat_copy,
+            mat_previews.as_deref(),
+            &mut chrome_ref.global_mat_search,
+            HdriToolbarContext {
+                state: hdri_params.state.as_deref(),
+                previews: hdri_params.previews.as_deref(),
+                actions: Some(&mut pending_hdri_actions),
+                search: &mut chrome_ref.global_hdri_search,
+            },
+            &mut cam_copy,
+            &mut disp_copy,
+            &mut gate,
+        );
+        chrome_ref.workspace_mode = normalize_workspace_mode(chrome_ref.workspace_mode);
+        if let Some(ref mut tool) = tool_params.tool {
+            tool.workspace_mode = chrome_ref.workspace_mode;
+            ui_cache.last_synced_tool_ws = Some(chrome_ref.workspace_mode);
+        }
+        if !pending_hdri_actions.is_empty()
+            && let Some(ref mut q) = hdri_params.actions
+        {
+            q.pending.extend(pending_hdri_actions);
+        }
+        ui_rects.push(mode_rect);
+        ui_rects.push(right_controls_rect);
+    } else if let Some(ref mut tool) = tool_params.tool {
+        tool.workspace_mode = chrome.workspace_mode;
+        ui_cache.last_synced_tool_ws = Some(chrome.workspace_mode);
+    }
+
+    // Bottom capsule bar appears ONLY while actively editing / drawing a Sketch (hidden in Zen Mode)
+    let show_bottom_bar = !chrome.zen_mode
+        && tool_params
+            .tool
+            .as_ref()
+            .is_some_and(|t| t.in_edit_workspace() && t.sketch_draft.is_some());
     let open_span = (right_edge - left_edge - margin * 2.0).max(120.0);
     let bottom_w = open_span.min((vp_w * 0.44).clamp(240.0, 560.0));
     let bottom_h = (vp_h * 0.068).clamp(40.0, 56.0);
@@ -661,9 +895,6 @@ pub fn viewport_ui_system(
     if let Some(menu_rect) = render_object_context_menu(
         ctx,
         &mut chrome,
-        &disp_copy,
-        mat_copy,
-        mat_previews.as_deref(),
         &mut tool_params.cad_objects,
         &mut cad_actions,
         tool_params.tool.as_deref_mut(),
@@ -684,6 +915,7 @@ pub fn viewport_ui_system(
         || Popup::is_any_open(ctx)
         || chrome.color_picker.open
         || chrome.show_controls_help
+        || chrome.history_tree_open
         || ptr.is_some_and(|p| ui_rects.iter().any(|r| r.contains(p)));
 
     if !chrome.maximized
@@ -715,6 +947,9 @@ pub fn viewport_ui_system(
     }
 
     render_navigation_help_dialog(ctx, &mut chrome);
+    if let Some(history) = tool_params.history.as_deref_mut() {
+        render_history_tree_modal(ctx, &mut chrome, history);
+    }
 
     match chrome.color_picker_target {
         ColorPickerTarget::None => {}
@@ -1136,6 +1371,7 @@ fn render_top_bar_menus(
     app_exit: &mut MessageWriter<AppExit>,
     pending_file_action: &mut Option<ProjectFileAction>,
     cad_actions: &mut CadObjectActionQueue,
+    tool_state: Option<&mut ActiveToolState>,
 ) -> f32 {
     let ctx = ui.ctx().clone();
     let prev_spacing = ui.spacing().item_spacing.x;
@@ -1232,6 +1468,78 @@ fn render_top_bar_menus(
         }
     }
 
+    let add_open = Popup::is_id_open(&ctx, Id::new(("shredder_top_menu", "add")));
+    let add_resp = ShredderButton::new(icons::PLUS, "Add")
+        .accent(ShredderAccent::Blue)
+        .height(btn_h)
+        .expand_mode(ExpandMode::FromCenter)
+        .selected(add_open)
+        .show(ui);
+    let add_entries = [
+        ShredderMenuEntry::action("add_sketch", icons::PENCIL_SIMPLE, "New Sketch"),
+        ShredderMenuEntry::action("add_plane", icons::SQUARE, "New Datum Plane"),
+        ShredderMenuEntry::Divider,
+        ShredderMenuEntry::action("add_cube", icons::CUBE, "Cube"),
+        ShredderMenuEntry::action("add_cylinder", icons::CUBE, "Chamfered Cylinder"),
+        ShredderMenuEntry::action("add_patch", icons::SQUARES_FOUR, "Class-A Curved Patch"),
+        ShredderMenuEntry::action("add_torus", icons::SPIRAL, "Torus Knot"),
+        ShredderMenuEntry::action("add_sphere", icons::CIRCLE, "Studio Sphere"),
+    ];
+    if let Some(action) = show_menu_popup(
+        &ctx,
+        &add_resp,
+        "add",
+        &add_entries,
+        220.0,
+        popup_gap(&add_resp),
+    ) {
+        match action {
+            "add_sketch" => {
+                chrome.zen_mode = false;
+                chrome.right_panel_open = true;
+                chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+                if let Some(tool) = tool_state {
+                    tool.workspace_mode = WORKSPACE_MODE_SKETCH;
+                    tool.requested_sketch_subtool = Some(crate::cad_tools::SketchSubtool::Draw);
+                    tool.switch_mode_requested = Some(crate::cad_tools::BottomToolMode::Sketch);
+                }
+            }
+            "add_plane" => {
+                chrome.zen_mode = false;
+                chrome.right_panel_open = true;
+                chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+                if let Some(tool) = tool_state {
+                    tool.workspace_mode = WORKSPACE_MODE_SKETCH;
+                    tool.switch_mode_requested = Some(crate::cad_tools::BottomToolMode::Plane);
+                }
+            }
+            "add_cube" => {
+                cad_actions.push(CadObjectAction::SpawnPrimitive(CadPrimitivePreset::Cube));
+            }
+            "add_cylinder" => {
+                cad_actions.push(CadObjectAction::SpawnPrimitive(
+                    CadPrimitivePreset::ChamferedCylinder,
+                ));
+            }
+            "add_patch" => {
+                cad_actions.push(CadObjectAction::SpawnPrimitive(
+                    CadPrimitivePreset::CurvedPatch,
+                ));
+            }
+            "add_torus" => {
+                cad_actions.push(CadObjectAction::SpawnPrimitive(
+                    CadPrimitivePreset::TorusKnot,
+                ));
+            }
+            "add_sphere" => {
+                cad_actions.push(CadObjectAction::SpawnPrimitive(
+                    CadPrimitivePreset::StudioSphere,
+                ));
+            }
+            _ => {}
+        }
+    }
+
     let view_open = Popup::is_id_open(&ctx, Id::new(("shredder_top_menu", "view")));
     let view_resp = ShredderButton::new(icons::EYE, "View")
         .accent(ShredderAccent::Blue)
@@ -1240,6 +1548,18 @@ fn render_top_bar_menus(
         .selected(view_open)
         .show(ui);
     let view_entries = [
+        ShredderMenuEntry::action(
+            "toggle_zen",
+            if chrome.zen_mode { icons::EYE_SLASH } else { icons::EYE },
+            "Zen Focus Mode",
+        )
+        .with_shortcut("H")
+        .active(chrome.zen_mode),
+        ShredderMenuEntry::action("toggle_left_panel", icons::SQUARES_FOUR, "Scene Objects Panel")
+            .active(chrome.left_panel_open && !chrome.zen_mode),
+        ShredderMenuEntry::action("toggle_right_panel", icons::INFO, "Inspector / Tool Panel")
+            .active(chrome.right_panel_open && !chrome.zen_mode),
+        ShredderMenuEntry::Divider,
         ShredderMenuEntry::action("toggle_proj", icons::CUBE, "Orthographic Mode")
             .with_shortcut("5")
             .active(cam_state.orthographic),
@@ -1270,10 +1590,19 @@ fn render_top_bar_menus(
         &view_resp,
         "view",
         &view_entries,
-        208.0,
+        228.0,
         popup_gap(&view_resp),
     ) {
         match action {
+            "toggle_zen" => chrome.zen_mode = !chrome.zen_mode,
+            "toggle_left_panel" => {
+                chrome.zen_mode = false;
+                chrome.left_panel_open = !chrome.left_panel_open;
+            }
+            "toggle_right_panel" => {
+                chrome.zen_mode = false;
+                chrome.right_panel_open = !chrome.right_panel_open;
+            }
             "toggle_proj" => cam_state.orthographic = !cam_state.orthographic,
             "frame_cube" => cam_state.frame_cube(),
             "view_front" => cam_state.snap_to(ViewPreset::Front),
@@ -1302,7 +1631,8 @@ fn render_top_bar_menus(
         .selected(help_open)
         .show(ui);
     let help_entries = [
-        ShredderMenuEntry::action("nav_controls", icons::KEYBOARD, "Navigation Controls"),
+        ShredderMenuEntry::action("nav_controls", icons::KEYBOARD, "Controls & Shortcuts")
+            .with_shortcut("?"),
         ShredderMenuEntry::Divider,
         ShredderMenuEntry::action("about", icons::INFO, "About SHREDDER"),
     ];
@@ -1311,7 +1641,7 @@ fn render_top_bar_menus(
         &help_resp,
         "help",
         &help_entries,
-        208.0,
+        220.0,
         popup_gap(&help_resp),
     ) {
         match action {
@@ -1341,42 +1671,88 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
     let mut should_close = false;
 
     ShredderDialog::new("shredder_nav_help")
-        .width(380.0)
-        .title("Viewport Navigation")
+        .width(468.0)
+        .title("Controls & Shortcuts")
         .show(ctx, &mut open, |ui| {
-            let rows = [
-                ("Orbit", "Middle Mouse / Alt + Left Drag"),
-                ("Pan", "Shift + Middle Drag"),
-                ("Zoom", "Mouse Wheel / Ctrl + Middle Drag"),
-                ("Snap Views", "Numpad 1, 3, 7  (+Ctrl Opposite)"),
-                ("Ortho / Persp", "Numpad 5"),
-                ("Frame Cube", "Home"),
-                ("Box Select", "Left Drag in Select Mode (+Shift)"),
-                ("Transform Modal", "G (Grab) · S (Scale) · R (Rotate)"),
-                ("Axis / Plane Lock", "X / Y / Z  (+Shift Plane Lock)"),
-                ("Draw / Select Toggle", "Tab (in Sketch mode)"),
-                ("Open Point / End Draw", "Shift+LMB / Enter or Esc"),
-                ("Group / Chain", "J or Ctrl+G (+Shift Ungroup)"),
-                ("Merge Vertices", "M (2 vertices selected)"),
-                ("Free Bezier Handle", "Alt + Drag Handle"),
-                ("Edit / Clipboard", "Del · Ctrl+X / C / V / Z / Y / A"),
+            let sections: [(&str, &[(&str, &str)]); 3] = [
+                (
+                    "VIEWPORT NAVIGATION",
+                    &[
+                        ("Orbit Camera", "Middle Mouse / Alt + Left Drag"),
+                        ("Pan View", "Shift + Middle Drag"),
+                        ("Zoom", "Mouse Wheel / Ctrl + Middle Drag"),
+                        ("Snap Views", "Numpad 1, 3, 7  (+Ctrl Opposite)"),
+                        ("Ortho / Perspective", "Numpad 5"),
+                        ("Frame Scene", "Home"),
+                        ("Zen Focus Mode", "H"),
+                        ("History Tree Mind-Map", "Ctrl+H"),
+                        ("Controls & Shortcuts", "?"),
+                    ],
+                ),
+                (
+                    "SELECTION & TRANSFORMS",
+                    &[
+                        ("Box Select", "Left Drag in Select Mode (+Shift)"),
+                        ("Transform Modal", "G (Grab) · S (Scale) · R (Rotate)"),
+                        ("Axis / Plane Lock", "X / Y / Z  (+Shift Plane Lock)"),
+                        ("Undo / Redo", "Ctrl+Z · Ctrl+Y"),
+                        ("Edit / Clipboard", "Del · Ctrl+X / C / V / A"),
+                    ],
+                ),
+                (
+                    "PARAMETRIC SKETCHING",
+                    &[
+                        ("Draw / Select Toggle", "Tab (in Sketch mode)"),
+                        ("Open Point / End Draw", "Shift+LMB / Enter or Esc"),
+                        ("Group / Chain", "J or Ctrl+G (+Shift Ungroup)"),
+                        ("Merge Vertices", "M (2 vertices selected)"),
+                        ("Free Bezier Handle", "Alt + Drag Handle"),
+                    ],
+                ),
             ];
-            for (action, keys) in rows {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(action)
-                            .font(text_font(13.5))
-                            .color(pal.text_primary),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+
+            let max_scroll_h = (ctx.viewport_rect().height() * 0.56).clamp(240.0, 440.0);
+            egui::ScrollArea::vertical()
+                .id_salt("shredder_help_shortcuts_scroll")
+                .max_height(max_scroll_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for (sec_idx, (heading, rows)) in sections.iter().enumerate() {
+                        if sec_idx > 0 {
+                            ui.add_space(4.0);
+                            shredder_divider(ui);
+                            ui.add_space(4.0);
+                        }
                         ui.label(
-                            egui::RichText::new(keys)
-                                .font(text_font(12.5))
+                            egui::RichText::new(*heading)
+                                .font(text_font(11.5))
+                                .strong()
                                 .color(pal.text_muted),
                         );
-                    });
+                        ui.add_space(2.0);
+                        for (action, keys) in *rows {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(*action)
+                                        .font(text_font(13.0))
+                                        .color(pal.text_primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(*keys)
+                                                .font(text_font(12.0))
+                                                .color(pal.text_muted),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                    }
                 });
-            }
+
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 let pad = ((ui.available_width() - 42.0) * 0.5).max(0.0);
@@ -1393,6 +1769,1030 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
         });
 
     chrome.show_controls_help = open && !should_close;
+}
+
+/// Recursive tidy-tree layout placing every node cleanly top-to-bottom at `(col_x, depth_y)` without overlap.
+fn layout_history_subtree(
+    history: &SceneHistory,
+    node_id: u64,
+    depth: usize,
+    next_col: &mut f32,
+    positions: &mut HashMap<u64, (f32, f32)>,
+) -> f32 {
+    let children: Vec<u64> = history
+        .node(node_id)
+        .map(|n| n.children.clone())
+        .unwrap_or_default();
+    if children.is_empty() {
+        let col = *next_col;
+        *next_col += 1.0;
+        positions.insert(node_id, (col, depth as f32));
+        return col;
+    }
+    let mut first_x = f32::INFINITY;
+    let mut last_x = f32::NEG_INFINITY;
+    for cid in children {
+        let cx = layout_history_subtree(history, cid, depth + 1, next_col, positions);
+        first_x = first_x.min(cx);
+        last_x = last_x.max(cx);
+    }
+    let mid_x = if first_x.is_finite() && last_x.is_finite() {
+        0.5 * (first_x + last_x)
+    } else {
+        let c = *next_col;
+        *next_col += 1.0;
+        c
+    };
+    positions.insert(node_id, (mid_x, depth as f32));
+    mid_x
+}
+
+fn sample_cubic_bezier_2d(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, steps: usize) -> Vec<Pos2> {
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let u = 1.0 - t;
+        let x = u * u * u * p0.x
+            + 3.0 * u * u * t * p1.x
+            + 3.0 * u * t * t * p2.x
+            + t * t * t * p3.x;
+        let y = u * u * u * p0.y
+            + 3.0 * u * u * t * p1.y
+            + 3.0 * u * t * t * p2.y
+            + t * t * t * p3.y;
+        pts.push(pos2(x, y));
+    }
+    pts
+}
+
+fn history_category_style(
+    cat: HistoryNodeCategory,
+    pal: &crate::ui::ShredderPalette,
+) -> (&'static str, Color32, &'static str) {
+    match cat {
+        HistoryNodeCategory::Root => (icons::GIT_BRANCH, pal.accent_white, "Root"),
+        HistoryNodeCategory::Scene => (icons::CUBE, pal.accent_primary, "Scene"),
+        HistoryNodeCategory::Sketch => (icons::BEZIER_CURVE, pal.accent_green, "Sketch"),
+        HistoryNodeCategory::DatumPlane => (icons::PARALLELOGRAM, Color32::from_rgb(245, 178, 66), "Plane"),
+        HistoryNodeCategory::Purged => (icons::ERASER, pal.accent_red, "Purged"),
+    }
+}
+
+fn render_history_tree_modal(
+    ctx: &egui::Context,
+    chrome: &mut WindowChromeState,
+    history: &mut SceneHistory,
+) {
+    if !chrome.history_tree_open {
+        return;
+    }
+
+    if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        chrome.history_tree_open = false;
+        return;
+    }
+
+    let pal = active_palette(ctx);
+    let vp = ctx.viewport_rect();
+    let modal_w = (vp.width() * 0.88).clamp(700.0, 1340.0).min(vp.width() - 24.0);
+    let modal_h = (vp.height() * 0.84).clamp(460.0, 860.0).min(vp.height() - 24.0);
+    let modal_rect = Rect::from_center_size(vp.center(), vec2(modal_w, modal_h));
+
+    // Backdrop scrim
+    egui::Area::new(Id::new("shredder_history_tree_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(vp.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(vp.size(), Sense::click());
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, pal.modal_backdrop);
+            if resp.clicked() {
+                chrome.history_tree_open = false;
+            }
+        });
+
+    let mut toast_msg: Option<(&'static str, String, ShredderAccent)> = None;
+    let mut should_close = false;
+
+    egui::Area::new(Id::new("shredder_history_tree_dialog"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(modal_rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(modal_rect);
+            let card_rounding = CornerRadius::same(metrics::CARD_RADIUS as u8);
+            ui.painter().add(vertical_gradient_shape(
+                ui.ctx(),
+                modal_rect,
+                card_rounding,
+                pal.card_top,
+                pal.card_bottom,
+            ));
+            ui.painter().rect_stroke(
+                modal_rect,
+                card_rounding,
+                egui::Stroke::new(1.0, pal.divider),
+                egui::StrokeKind::Inside,
+            );
+
+            let inner = modal_rect.shrink2(vec2(16.0, 14.0));
+            let header_h = 44.0;
+            let header_rect = Rect::from_min_size(inner.min, vec2(inner.width(), header_h));
+
+            // ---- HEADER BAR ----
+            ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        egui::RichText::new(icons::GIT_BRANCH)
+                            .font(icon_font(18.0))
+                            .color(pal.accent_primary),
+                    );
+                    ui.label(
+                        egui::RichText::new("HISTORY TREE")
+                            .font(text_font(14.5))
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+
+                    let total_nodes = history.nodes.len();
+                    let branches = history.branch_count();
+                    let total_bytes = history.total_bytes();
+                    let mem_col = if total_bytes >= 512 * 1024 {
+                        pal.accent_red
+                    } else if total_bytes >= 64 * 1024 {
+                        Color32::from_rgb(245, 178, 66)
+                    } else {
+                        pal.accent_green
+                    };
+
+                    ui.label(
+                        egui::RichText::new(format!("{total_nodes} nodes · {branches} branches"))
+                            .font(text_font(11.5))
+                            .color(pal.text_muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("RAM {}", format_bytes_compact(total_bytes)))
+                            .font(text_font(11.5))
+                            .strong()
+                            .color(mem_col),
+                    );
+                    if history.total_bytes_reclaimed > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Freed {}",
+                                format_bytes_compact(history.total_bytes_reclaimed)
+                            ))
+                            .font(text_font(11.0))
+                            .color(pal.accent_green),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ShredderPillButton::new("×")
+                            .accent(ShredderAccent::Red)
+                            .height(28.0)
+                            .show(ui)
+                            .on_hover_text("Close History Tree (Esc)")
+                            .clicked()
+                        {
+                            should_close = true;
+                        }
+                        if ShredderPillButton::new("Purge Heavy")
+                            .accent(ShredderAccent::Red)
+                            .height(28.0)
+                            .show(ui)
+                            .on_hover_text("Delete stored data from all non-current snapshots >= 8 KB to reclaim memory")
+                            .clicked()
+                        {
+                            let (cnt, freed) =
+                                history.purge_all_heavy(SceneHistory::BIG_DATA_THRESHOLD_BYTES);
+                            if cnt > 0 {
+                                toast_msg = Some((
+                                    icons::TRASH,
+                                    format!(
+                                        "Purged {cnt} heavy node(s) · freed {}",
+                                        format_bytes_compact(freed)
+                                    ),
+                                    ShredderAccent::Green,
+                                ));
+                            } else {
+                                toast_msg = Some((
+                                    icons::INFO,
+                                    "No non-current heavy snapshots to purge".to_string(),
+                                    ShredderAccent::Blue,
+                                ));
+                            }
+                        }
+                        if ShredderPillButton::new("Center")
+                            .accent(ShredderAccent::Blue)
+                            .height(28.0)
+                            .show(ui)
+                            .on_hover_text("Reset pan & zoom to center tree")
+                            .clicked()
+                        {
+                            chrome.history_pan = egui::Vec2::ZERO;
+                            chrome.history_zoom = 1.0;
+                        }
+                        if ShredderPillButton::new("+ Checkpoint")
+                            .accent(ShredderAccent::Green)
+                            .height(28.0)
+                            .show(ui)
+                            .on_hover_text("Save a full scene snapshot checkpoint right now")
+                            .clicked()
+                        {
+                            history.pending_checkpoint = true;
+                        }
+                        ShredderTextField::new(&mut chrome.history_search)
+                            .icon(icons::MAGNIFYING_GLASS)
+                            .placeholder("Filter nodes...")
+                            .width(164.0)
+                            .height(28.0)
+                            .show(ui);
+                    });
+                });
+            });
+
+            // Divider below header
+            let div_y = header_rect.bottom() + 6.0;
+            ui.painter().line_segment(
+                [pos2(inner.left(), div_y), pos2(inner.right(), div_y)],
+                egui::Stroke::new(1.0, pal.divider),
+            );
+
+            // ---- BODY SPLIT: MIND-MAP CANVAS (LEFT) + INSPECTOR (RIGHT) ----
+            let body_top = div_y + 10.0;
+            let body_rect = Rect::from_min_max(pos2(inner.left(), body_top), inner.max);
+            let inspector_w = (body_rect.width() * 0.29).clamp(248.0, 326.0);
+            let gap = 12.0;
+            let canvas_rect = Rect::from_min_max(
+                body_rect.min,
+                pos2((body_rect.right() - inspector_w - gap).max(body_rect.left() + 260.0), body_rect.bottom()),
+            );
+            let inspector_rect = Rect::from_min_max(
+                pos2(canvas_rect.right() + gap, body_rect.top()),
+                body_rect.max,
+            );
+
+            // ---- COMPUTE TOP-TO-BOTTOM TREE LAYOUT ----
+            let mut layout_coords: HashMap<u64, (f32, f32)> = HashMap::new();
+            let mut next_col = 0.0f32;
+            let roots: Vec<u64> = history
+                .nodes
+                .iter()
+                .filter(|n| n.parent_id.is_none())
+                .map(|n| n.id)
+                .collect();
+            for rid in roots {
+                layout_history_subtree(history, rid, 0, &mut next_col, &mut layout_coords);
+            }
+            // Fallback for any disconnected node
+            for n in &history.nodes {
+                if !layout_coords.contains_key(&n.id) {
+                    layout_coords.insert(n.id, (next_col, 0.0));
+                    next_col += 1.0;
+                }
+            }
+            let active_lineage = history.active_lineage();
+            let search_lc = chrome.history_search.trim().to_lowercase();
+
+            // ---- INTERACTIVE PAN & ZOOM MIND-MAP CANVAS ----
+            let canvas_rounding = CornerRadius::same(14);
+            ui.painter().rect_filled(canvas_rect, canvas_rounding, pal.canvas_bg);
+            ui.painter().rect_stroke(
+                canvas_rect,
+                canvas_rounding,
+                egui::Stroke::new(1.0, pal.divider),
+                egui::StrokeKind::Inside,
+            );
+
+            let canvas_resp = ui.interact(
+                canvas_rect,
+                Id::new("shredder_history_mindmap_canvas"),
+                Sense::click_and_drag(),
+            );
+            if canvas_resp.dragged() {
+                chrome.history_pan += canvas_resp.drag_delta();
+            }
+            let zoom_anchor = pos2(canvas_rect.center().x, canvas_rect.top() + 28.0);
+            if canvas_resp.hovered() {
+                let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                if scroll_y.abs() > 0.1 {
+                    let old_zoom = chrome.history_zoom.clamp(0.45, 1.85);
+                    let factor = (1.0 + scroll_y * 0.0018).clamp(0.82, 1.22);
+                    let new_zoom = (old_zoom * factor).clamp(0.45, 1.85);
+                    if let Some(ptr) = ctx.pointer_hover_pos() {
+                        let local = ptr - zoom_anchor;
+                        let world = (local - chrome.history_pan) / old_zoom;
+                        chrome.history_pan = local - world * new_zoom;
+                    }
+                    chrome.history_zoom = new_zoom;
+                }
+            }
+            let zoom = chrome.history_zoom.clamp(0.45, 1.85);
+            let pan = chrome.history_pan;
+
+            let painter = ui.painter().with_clip_rect(canvas_rect.shrink(1.0));
+
+            // Tactile dot grid background
+            let grid_step = (28.0 * zoom).clamp(12.0, 64.0);
+            let off_x = pan.x.rem_euclid(grid_step);
+            let off_y = pan.y.rem_euclid(grid_step);
+            let dot_col = pal.text_muted.gamma_multiply(0.18);
+            let mut gx = canvas_rect.left() + off_x;
+            while gx < canvas_rect.right() {
+                let mut gy = canvas_rect.top() + off_y;
+                while gy < canvas_rect.bottom() {
+                    painter.circle_filled(pos2(gx, gy), 1.2, dot_col);
+                    gy += grid_step;
+                }
+                gx += grid_step;
+            }
+
+            let col_step = 236.0 * zoom;
+            let row_step = 114.0 * zoom;
+            let card_w = 208.0 * zoom;
+            let card_h = 70.0 * zoom;
+            let center_col = if layout_coords.is_empty() {
+                0.0
+            } else {
+                let mut min_c = f32::INFINITY;
+                let mut max_c = f32::NEG_INFINITY;
+                for &(c, _) in layout_coords.values() {
+                    min_c = min_c.min(c);
+                    max_c = max_c.max(c);
+                }
+                0.5 * (min_c + max_c)
+            };
+            let graph_origin = pos2(
+                zoom_anchor.x - card_w * 0.5 - center_col * col_step + pan.x,
+                zoom_anchor.y + pan.y,
+            );
+
+            let node_rect_of = |id: u64| -> Option<Rect> {
+                let &(col, row) = layout_coords.get(&id)?;
+                let min = pos2(graph_origin.x + col * col_step, graph_origin.y + row * row_step);
+                Some(Rect::from_min_size(min, vec2(card_w, card_h)))
+            };
+
+            if history.nodes.is_empty() {
+                painter.text(
+                    canvas_rect.center() - vec2(0.0, 14.0),
+                    egui::Align2::CENTER_CENTER,
+                    "History tree is empty — every edit and branch will appear here",
+                    text_font(13.5),
+                    pal.text_muted,
+                );
+                let btn_rect = Rect::from_center_size(
+                    canvas_rect.center() + vec2(0.0, 22.0),
+                    vec2(180.0, 32.0),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        if ShredderPillButton::new("Capture Current Scene")
+                            .accent(ShredderAccent::Blue)
+                            .height(30.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            history.pending_checkpoint = true;
+                        }
+                    });
+                });
+            } else {
+                // 1. Draw smooth vertical cubic Bezier parent (bottom) -> child (top) connectors
+                for n in &history.nodes {
+                    let Some(parent_rect) = node_rect_of(n.id) else {
+                        continue;
+                    };
+                    let p0 = pos2(parent_rect.center().x, parent_rect.bottom());
+                    for &cid in &n.children {
+                        let Some(child_rect) = node_rect_of(cid) else {
+                            continue;
+                        };
+                        let p3 = pos2(child_rect.center().x, child_rect.top());
+                        let dy = (p3.y - p0.y).abs().max(24.0) * 0.52;
+                        let p1 = pos2(p0.x, p0.y + dy);
+                        let p2 = pos2(p3.x, p3.y - dy);
+                        let on_active = active_lineage.contains(&n.id) && active_lineage.contains(&cid);
+                        let child_purged = history.node(cid).is_some_and(|c| c.purged);
+                        let stroke = if on_active {
+                            egui::Stroke::new((2.5 * zoom).max(1.4), pal.accent_primary)
+                        } else if child_purged {
+                            egui::Stroke::new((1.3 * zoom).max(1.0), pal.accent_red.gamma_multiply(0.45))
+                        } else {
+                            egui::Stroke::new((1.6 * zoom).max(1.0), pal.text_muted.gamma_multiply(0.55))
+                        };
+                        let curve = sample_cubic_bezier_2d(p0, p1, p2, p3, 16);
+                        painter.add(Shape::line(curve, stroke));
+                        painter.circle_filled(p0, (3.0 * zoom).clamp(2.0, 4.5), stroke.color);
+                        painter.circle_filled(p3, (3.0 * zoom).clamp(2.0, 4.5), stroke.color);
+                    }
+                }
+
+                // Optional dashed "Live Working State" pill directly below current_id
+                if !history.live_matches_current
+                    && let Some(cur_id) = history.current_id
+                    && let Some(cur_rect) = node_rect_of(cur_id)
+                {
+                    let live_rect = Rect::from_min_size(
+                        pos2(cur_rect.center().x - 62.0 * zoom, cur_rect.bottom() + 26.0 * zoom),
+                        vec2(124.0 * zoom, 32.0 * zoom),
+                    );
+                    painter.line_segment(
+                        [
+                            pos2(cur_rect.center().x, cur_rect.bottom()),
+                            pos2(live_rect.center().x, live_rect.top()),
+                        ],
+                        egui::Stroke::new((1.8 * zoom).max(1.0), pal.accent_green),
+                    );
+                    painter.rect_filled(
+                        live_rect,
+                        CornerRadius::same((8.0 * zoom).clamp(4.0, 12.0) as u8),
+                        pal.accent_green.gamma_multiply(0.18),
+                    );
+                    painter.rect_stroke(
+                        live_rect,
+                        CornerRadius::same((8.0 * zoom).clamp(4.0, 12.0) as u8),
+                        egui::Stroke::new(1.2, pal.accent_green),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        live_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "● Live Edits",
+                        text_font((11.0 * zoom).clamp(8.5, 13.5)),
+                        pal.accent_green,
+                    );
+                }
+
+                // 2. Draw interactive node cards
+                let mut req_restore: Option<u64> = None;
+                let mut req_purge_node: Option<u64> = None;
+                let node_snapshots: Vec<(u64, String, HistoryNodeCategory, bool, usize, usize, bool)> = history
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.id,
+                            n.label.clone(),
+                            n.category,
+                            n.purged,
+                            n.estimated_bytes,
+                            n.object_entries.iter().filter(|e| !e.purged).count(),
+                            n.payload.is_some(),
+                        )
+                    })
+                    .collect();
+
+                for (nid, label, cat, purged, est_bytes, active_objs, has_payload) in node_snapshots {
+                    let Some(rect) = node_rect_of(nid) else {
+                        continue;
+                    };
+                    if !rect.intersects(canvas_rect) {
+                        continue;
+                    }
+                    let is_current = history.current_id == Some(nid);
+                    let is_selected = chrome.history_selected_node == Some(nid);
+                    let matches_search = search_lc.is_empty()
+                        || label.to_lowercase().contains(&search_lc)
+                        || format!("#{nid}").contains(&search_lc);
+                    let alpha_mul = if matches_search { 1.0 } else { 0.32 };
+                    let (cat_icon, cat_col, _) = history_category_style(cat, &pal);
+                    let is_big = !purged && est_bytes >= SceneHistory::BIG_DATA_THRESHOLD_BYTES;
+
+                    let card_resp = ui.interact(
+                        rect.intersect(canvas_rect),
+                        Id::new(("shredder_hist_node", nid)),
+                        Sense::click(),
+                    );
+                    if card_resp.clicked() {
+                        chrome.history_selected_node = Some(nid);
+                    }
+                    if card_resp.double_clicked() && !purged && has_payload {
+                        req_restore = Some(nid);
+                    }
+
+                    let bg = if is_selected {
+                        lerp_color(pal.surface_hover, pal.accent_primary, 0.14)
+                    } else if card_resp.hovered() {
+                        pal.surface_hover
+                    } else if purged {
+                        pal.surface_disabled
+                    } else {
+                        pal.surface
+                    }
+                    .gamma_multiply(alpha_mul);
+
+                    let border_col = if is_current {
+                        pal.accent_primary
+                    } else if is_selected {
+                        pal.accent_white
+                    } else if is_big {
+                        Color32::from_rgb(245, 178, 66).gamma_multiply(0.85)
+                    } else {
+                        pal.divider
+                    }
+                    .gamma_multiply(alpha_mul);
+
+                    let r_u8 = (10.0 * zoom).clamp(5.0, 14.0) as u8;
+                    painter.rect_filled(rect, CornerRadius::same(r_u8), bg);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(r_u8),
+                        egui::Stroke::new(if is_current || is_selected { 2.0 } else { 1.0 }, border_col),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    // Left accent stripe
+                    let stripe = Rect::from_min_max(
+                        pos2(rect.left() + 2.0, rect.top() + 6.0 * zoom),
+                        pos2(rect.left() + 5.5 * zoom, rect.bottom() - 6.0 * zoom),
+                    );
+                    painter.rect_filled(stripe, CornerRadius::same(2), cat_col.gamma_multiply(alpha_mul));
+
+                    // Top row text: icon + #id + memory badge
+                    let pad_x = 12.0 * zoom;
+                    let top_y = rect.top() + 14.0 * zoom;
+                    painter.text(
+                        pos2(rect.left() + pad_x, top_y),
+                        egui::Align2::LEFT_CENTER,
+                        cat_icon,
+                        icon_font((12.5 * zoom).clamp(9.0, 15.0)),
+                        cat_col.gamma_multiply(alpha_mul),
+                    );
+                    painter.text(
+                        pos2(rect.left() + pad_x + 17.0 * zoom, top_y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("#{nid}"),
+                        text_font((11.0 * zoom).clamp(8.0, 13.0)),
+                        pal.text_muted.gamma_multiply(alpha_mul),
+                    );
+
+                    let badge_txt = if purged {
+                        "FORGOTTEN".to_string()
+                    } else if is_current && history.live_matches_current {
+                        "CURRENT".to_string()
+                    } else {
+                        format_bytes_compact(est_bytes)
+                    };
+                    let badge_col = if purged {
+                        pal.accent_red
+                    } else if is_current && history.live_matches_current {
+                        pal.accent_green
+                    } else if is_big {
+                        Color32::from_rgb(245, 178, 66)
+                    } else {
+                        pal.text_muted
+                    }
+                    .gamma_multiply(alpha_mul);
+                    painter.text(
+                        pos2(rect.right() - 10.0 * zoom, top_y),
+                        egui::Align2::RIGHT_CENTER,
+                        badge_txt,
+                        text_font((10.5 * zoom).clamp(8.0, 12.5)),
+                        badge_col,
+                    );
+
+                    // Label line
+                    let max_chars = (24.0 * zoom.clamp(0.75, 1.35)) as usize;
+                    let short_lbl: String = if label.chars().count() > max_chars {
+                        let mut s: String = label.chars().take(max_chars.saturating_sub(1)).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        label.clone()
+                    };
+                    painter.text(
+                        pos2(rect.left() + pad_x, rect.top() + 34.0 * zoom),
+                        egui::Align2::LEFT_CENTER,
+                        short_lbl,
+                        text_font((11.8 * zoom).clamp(8.5, 14.0)),
+                        if purged { pal.text_muted } else { pal.text_primary }.gamma_multiply(alpha_mul),
+                    );
+
+                    // Footer row: object count + quick Restore & Purge Trash action pills
+                    let foot_y = rect.bottom() - 14.0 * zoom;
+                    let foot_txt = if purged {
+                        "Data purged to save space".to_string()
+                    } else {
+                        format!("{active_objs} obj · {}", format_bytes_compact(est_bytes))
+                    };
+                    painter.text(
+                        pos2(rect.left() + pad_x, foot_y),
+                        egui::Align2::LEFT_CENTER,
+                        foot_txt,
+                        text_font((9.8 * zoom).clamp(7.5, 11.5)),
+                        pal.text_muted.gamma_multiply(alpha_mul),
+                    );
+
+                    if zoom >= 0.65 && !purged && has_payload {
+                        let btn_sz = 18.0 * zoom.min(1.15);
+                        let trash_rect = Rect::from_center_size(
+                            pos2(rect.right() - 14.0 * zoom, foot_y),
+                            vec2(btn_sz, btn_sz),
+                        );
+                        let restore_rect = Rect::from_center_size(
+                            pos2(trash_rect.left() - 12.0 * zoom, foot_y),
+                            vec2(btn_sz, btn_sz),
+                        );
+                        if canvas_rect.contains_rect(trash_rect) {
+                            let tr = ui.interact(
+                                trash_rect,
+                                Id::new(("shredder_hist_purge_btn", nid)),
+                                Sense::click(),
+                            );
+                            let tcol = if tr.hovered() || is_big {
+                                pal.accent_red
+                            } else {
+                                pal.text_muted
+                            };
+                            if tr.hovered() {
+                                painter.rect_filled(
+                                    trash_rect,
+                                    CornerRadius::same(4),
+                                    pal.accent_red.gamma_multiply(0.18),
+                                );
+                            }
+                            painter.text(
+                                trash_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icons::TRASH,
+                                icon_font((11.5 * zoom).clamp(9.0, 14.0)),
+                                tcol,
+                            );
+                            if tr.on_hover_text("Delete snapshot data from tree to free memory").clicked() {
+                                req_purge_node = Some(nid);
+                            }
+                        }
+                        if canvas_rect.contains_rect(restore_rect) {
+                            let rr = ui.interact(
+                                restore_rect,
+                                Id::new(("shredder_hist_restore_btn", nid)),
+                                Sense::click(),
+                            );
+                            let rcol = if rr.hovered() {
+                                pal.accent_primary
+                            } else {
+                                pal.text_primary
+                            };
+                            if rr.hovered() {
+                                painter.rect_filled(
+                                    restore_rect,
+                                    CornerRadius::same(4),
+                                    pal.accent_primary.gamma_multiply(0.18),
+                                );
+                            }
+                            painter.text(
+                                restore_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icons::ARROW_COUNTER_CLOCKWISE,
+                                icon_font((11.5 * zoom).clamp(9.0, 14.0)),
+                                rcol,
+                            );
+                            if rr.on_hover_text("Restore this history state").clicked() {
+                                req_restore = Some(nid);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(nid) = req_restore {
+                    history.pending_restore_node = Some(nid);
+                    chrome.history_selected_node = Some(nid);
+                }
+                if let Some(nid) = req_purge_node {
+                    let freed = history.purge_node_data(nid);
+                    toast_msg = Some((
+                        icons::TRASH,
+                        format!(
+                            "Purged #{nid} data · freed {} (project forgot this snapshot)",
+                            format_bytes_compact(freed)
+                        ),
+                        ShredderAccent::Green,
+                    ));
+                }
+            }
+
+            // Bottom-left canvas zoom controls overlay
+            let zoom_bar = Rect::from_min_size(
+                pos2(canvas_rect.left() + 10.0, canvas_rect.bottom() - 34.0),
+                vec2(178.0, 26.0),
+            );
+            ui.painter().rect_filled(
+                zoom_bar,
+                CornerRadius::same(8),
+                pal.surface.gamma_multiply(0.92),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(zoom_bar.shrink2(vec2(6.0, 2.0))), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ShredderPillButton::new("-")
+                        .accent(ShredderAccent::Blue)
+                        .height(20.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        chrome.history_zoom = (chrome.history_zoom - 0.15).clamp(0.45, 1.85);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{:.0}%", chrome.history_zoom * 100.0))
+                            .font(text_font(11.0))
+                            .color(pal.text_primary),
+                    );
+                    if ShredderPillButton::new("+")
+                        .accent(ShredderAccent::Blue)
+                        .height(20.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        chrome.history_zoom = (chrome.history_zoom + 0.15).clamp(0.45, 1.85);
+                    }
+                    ui.label(
+                        egui::RichText::new("Drag pan · Scroll zoom")
+                            .font(text_font(9.5))
+                            .color(pal.text_muted),
+                    );
+                });
+            });
+
+            // ---- RIGHT INSPECTOR PANEL (PER-OBJECT DATA & BIG-DATA PURGE) ----
+            ui.painter().rect_filled(inspector_rect, canvas_rounding, pal.surface);
+            ui.painter().rect_stroke(
+                inspector_rect,
+                canvas_rounding,
+                egui::Stroke::new(1.0, pal.divider),
+                egui::StrokeKind::Inside,
+            );
+
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(inspector_rect.shrink2(vec2(12.0, 12.0))),
+                |ui| {
+                    let sel_id = chrome.history_selected_node.or(history.current_id);
+                    let Some(nid) = sel_id else {
+                        ui.label(
+                            egui::RichText::new("NODE INSPECTOR")
+                                .font(text_font(11.0))
+                                .strong()
+                                .color(pal.text_muted),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("Select any node in the mind-map to inspect its stored objects, jump across branches, or purge big data objects to free space.")
+                                .font(text_font(12.0))
+                                .color(pal.text_muted),
+                        );
+                        return;
+                    };
+
+                    let Some(node_clone) = history.node(nid).cloned() else {
+                        return;
+                    };
+                    let (c_icon, c_col, c_name) = history_category_style(node_clone.category, &pal);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(c_icon)
+                                .font(icon_font(15.0))
+                                .color(c_col),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("NODE #{} · {}", node_clone.id, c_name.to_uppercase()))
+                                .font(text_font(11.5))
+                                .strong()
+                                .color(pal.text_muted),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(&node_clone.label)
+                            .font(text_font(13.5))
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Step {} · Size {} · {} branch(es)",
+                            node_clone.seq_index,
+                            format_bytes_compact(node_clone.estimated_bytes),
+                            node_clone.children.len()
+                        ))
+                        .font(text_font(11.0))
+                        .color(pal.text_muted),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let can_restore = !node_clone.purged && node_clone.payload.is_some();
+                        ui.add_enabled_ui(can_restore, |ui| {
+                            if ShredderPillButton::new("Restore State")
+                                .accent(ShredderAccent::Blue)
+                                .height(28.0)
+                                .show(ui)
+                                .clicked()
+                            {
+                                history.pending_restore_node = Some(node_clone.id);
+                            }
+                            if ShredderPillButton::new("Purge Node")
+                                .accent(ShredderAccent::Red)
+                                .height(28.0)
+                                .show(ui)
+                                .on_hover_text("Drop this node's entire snapshot to free memory")
+                                .clicked()
+                            {
+                                let freed = history.purge_node_data(node_clone.id);
+                                toast_msg = Some((
+                                    icons::TRASH,
+                                    format!(
+                                        "Purged #{} · freed {}",
+                                        node_clone.id,
+                                        format_bytes_compact(freed)
+                                    ),
+                                    ShredderAccent::Green,
+                                ));
+                            }
+                        });
+                    });
+
+                    // Branch navigation links
+                    if node_clone.parent_id.is_some() || !node_clone.children.is_empty() {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            if let Some(pid) = node_clone.parent_id {
+                                let lbl = format!("<- #{pid}");
+                                if ShredderPillButton::new(&lbl)
+                                    .accent(ShredderAccent::Blue)
+                                    .height(22.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    chrome.history_selected_node = Some(pid);
+                                }
+                            }
+                            for &cid in &node_clone.children {
+                                let lbl = format!("#{cid} ->");
+                                if ShredderPillButton::new(&lbl)
+                                    .accent(ShredderAccent::Green)
+                                    .height(22.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    chrome.history_selected_node = Some(cid);
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    shredder_divider(ui);
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("DATA OBJECTS IN SNAPSHOT")
+                            .font(text_font(10.5))
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    ui.label(
+                        egui::RichText::new("Delete big data objects to free memory (the project forgets them).")
+                            .font(text_font(10.0))
+                            .color(pal.text_subtle),
+                    );
+                    ui.add_space(6.0);
+
+                    let mut purge_single: Option<(u64, usize, String)> = None;
+                    let mut purge_global: Option<(u64, String)> = None;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt(("shredder_history_inspector_objs", node_clone.id))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            if node_clone.object_entries.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No scene objects in this snapshot.")
+                                        .font(text_font(11.5))
+                                        .color(pal.text_muted),
+                                );
+                            }
+                            for (idx, entry) in node_clone.object_entries.iter().enumerate() {
+                                let is_heavy = !entry.purged
+                                    && entry.estimated_bytes >= SceneHistory::BIG_DATA_THRESHOLD_BYTES;
+                                let row_bg = if entry.purged {
+                                    pal.surface_disabled
+                                } else if is_heavy {
+                                    lerp_color(pal.canvas_bg, pal.accent_red, 0.08)
+                                } else {
+                                    pal.canvas_bg
+                                };
+                                egui::Frame::new()
+                                    .fill(row_bg)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                let mut name_rt = egui::RichText::new(&entry.name)
+                                                    .font(text_font(12.0))
+                                                    .color(if entry.purged {
+                                                        pal.text_muted
+                                                    } else {
+                                                        pal.text_primary
+                                                    });
+                                                if entry.purged {
+                                                    name_rt = name_rt.strikethrough();
+                                                }
+                                                ui.label(name_rt);
+                                                let sz_txt = if entry.purged {
+                                                    format!("{} · Forgotten", entry.kind_label)
+                                                } else {
+                                                    format!(
+                                                        "{} · {}",
+                                                        entry.kind_label,
+                                                        format_bytes_compact(entry.estimated_bytes)
+                                                    )
+                                                };
+                                                let sz_col = if entry.purged {
+                                                    pal.accent_red
+                                                } else if is_heavy {
+                                                    Color32::from_rgb(245, 178, 66)
+                                                } else {
+                                                    pal.text_muted
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(sz_txt)
+                                                        .font(text_font(10.0))
+                                                        .color(sz_col),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if !entry.purged {
+                                                        if ShredderPillButton::new(icons::TRASH)
+                                                            .accent(ShredderAccent::Red)
+                                                            .height(22.0)
+                                                            .show(ui)
+                                                            .on_hover_text("Delete this object's data from this node to free space")
+                                                            .clicked()
+                                                        {
+                                                            purge_single = Some((
+                                                                node_clone.id,
+                                                                idx,
+                                                                entry.name.clone(),
+                                                            ));
+                                                        }
+                                                        if let Some(order) = entry.obj_created_order
+                                                            && (is_heavy || entry.kind_label == "3D Mesh")
+                                                            && ShredderPillButton::new("Forget All")
+                                                                .accent(ShredderAccent::Red)
+                                                                .height(22.0)
+                                                                .show(ui)
+                                                                .on_hover_text("Erase this heavy object from EVERY node in the History Tree to reclaim all RAM")
+                                                                .clicked()
+                                                        {
+                                                            purge_global = Some((order, entry.name.clone()));
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+
+                    if let Some((nid_p, eidx, ename)) = purge_single {
+                        let freed = history.purge_object_from_node(nid_p, eidx);
+                        toast_msg = Some((
+                            icons::TRASH,
+                            format!(
+                                "Forgot '{ename}' in #{nid_p} · freed {}",
+                                format_bytes_compact(freed)
+                            ),
+                            ShredderAccent::Green,
+                        ));
+                    }
+                    if let Some((order, ename)) = purge_global {
+                        let (cnt, freed) = history.purge_object_across_tree(order);
+                        toast_msg = Some((
+                            icons::ERASER,
+                            format!(
+                                "Forgot '{ename}' across {cnt} node(s) · freed {}",
+                                format_bytes_compact(freed)
+                            ),
+                            ShredderAccent::Green,
+                        ));
+                    }
+                },
+            );
+        });
+
+    if let Some((ic, msg, accent)) = toast_msg {
+        chrome.toasts.push(ctx, ic, msg, accent);
+    }
+    if should_close {
+        chrome.history_tree_open = false;
+    }
 }
 
 fn render_top_bar_theme_popup(
@@ -1572,12 +2972,7 @@ fn render_scene_objects_directory_items(
         .collect();
     let matched_count = matched_indices.len();
 
-    let search_h = metrics::FIELD_HEIGHT;
-    let search_rect = Rect::from_min_max(
-        pos2(inner.left(), (inner.bottom() - search_h).max(inner.top() + 56.0)),
-        inner.max,
-    );
-    let mut actual_search_rect = Rect::NOTHING;
+    let mut list_bounds_rect = Rect::NOTHING;
 
     let area_resp = egui::Area::new(egui::Id::new("shredder_scene_objects_dir"))
         .order(egui::Order::Middle)
@@ -1590,16 +2985,46 @@ fn render_scene_objects_directory_items(
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                 ui.set_min_size(inner.size());
                 ui.set_max_size(inner.size());
-                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().item_spacing.y = 5.0;
 
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Scene Objects")
-                            .font(text_font(14.5))
+                            .font(text_font(14.0))
                             .strong()
                             .color(pal.text_primary),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (col_rect, col_resp) =
+                            ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        if col_resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                col_rect,
+                                CornerRadius::from(6.0),
+                                pal.surface_hover,
+                            );
+                        }
+                        let col_tint = if col_resp.hovered() {
+                            pal.accent_primary
+                        } else {
+                            pal.text_muted
+                        };
+                        let col_g = ui.painter().layout_no_wrap(
+                            icons::CARET_LEFT.to_owned(),
+                            icon_font(13.0),
+                            col_tint,
+                        );
+                        ui.painter().galley(
+                            col_rect.center() - col_g.size() * 0.5,
+                            col_g,
+                            col_tint,
+                        );
+                        if col_resp.on_hover_text("Collapse Scene Objects").clicked() {
+                            chrome.left_panel_open = false;
+                        }
+
+                        ui.add_space(4.0);
                         let count_str = if chrome.directory_search.trim().is_empty() {
                             format!("{total_count}")
                         } else {
@@ -1611,16 +3036,74 @@ fn render_scene_objects_directory_items(
                     });
                 });
 
-                ui.add_space(2.0);
-                shredder_divider(ui);
-                ui.add_space(2.0);
+                // Search bar tucked directly below the "Scene Objects" header
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let has_query = !chrome.directory_search.is_empty();
+                    let clear_btn_w = if has_query { 26.0 } else { 0.0 };
+                    let field_w = (inner.width() - clear_btn_w).max(96.0);
+                    let sr = ShredderTextField::new(&mut chrome.directory_search)
+                        .icon(icons::MAGNIFYING_GLASS)
+                        .placeholder("Search scene objects (Ctrl+F)...")
+                        .width(field_w)
+                        .height(27.0)
+                        .show(ui);
+                    if chrome.top_search_focus_req {
+                        sr.request_focus();
+                        chrome.top_search_focus_req = false;
+                    }
+                    if has_query {
+                        let (cr, cresp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        if cresp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                cr,
+                                CornerRadius::from(11.0),
+                                pal.accent_red.gamma_multiply(0.22),
+                            );
+                        }
+                        let fg = if cresp.hovered() {
+                            pal.accent_red
+                        } else {
+                            pal.text_muted
+                        };
+                        let g = ui.painter().layout_no_wrap(icons::X.to_owned(), icon_font(12.0), fg);
+                        ui.painter().galley(cr.center() - g.size() * 0.5, g, fg);
+                        if cresp.on_hover_text("Clear search").clicked() {
+                            chrome.directory_search.clear();
+                        }
+                    }
+                });
 
-                let list_top = ui.cursor().top();
-                let list_bottom = (search_rect.top() - 12.0).max(list_top + 20.0);
+                shredder_divider(ui);
+
+                let list_top = ui.cursor().top() + 2.0;
                 let list_rect = Rect::from_min_max(
                     pos2(inner.left(), list_top),
-                    pos2(inner.right(), list_bottom),
+                    pos2(inner.right(), inner.bottom().max(list_top + 24.0)),
                 );
+                list_bounds_rect = list_rect;
+
+                // Partition matched indices cleanly into Sketches, Datum Planes, and 3D Objects
+                let mut sketch_idxs: Vec<usize> = Vec::new();
+                let mut plane_idxs: Vec<usize> = Vec::new();
+                let mut solid_idxs: Vec<usize> = Vec::new();
+                for &idx in &matched_indices {
+                    match items[idx].1.kind {
+                        CadObjectKind::Sketch => sketch_idxs.push(idx),
+                        CadObjectKind::Plane => plane_idxs.push(idx),
+                        _ => solid_idxs.push(idx),
+                    }
+                }
+                let active_group_count = [
+                    !sketch_idxs.is_empty(),
+                    !plane_idxs.is_empty(),
+                    !solid_idxs.is_empty(),
+                ]
+                .into_iter()
+                .filter(|&v| v)
+                .count();
+                let use_groups = active_group_count > 1;
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
                     ui.set_clip_rect(list_rect);
@@ -1629,7 +3112,7 @@ fn render_scene_objects_directory_items(
                         .max_height(list_rect.height())
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             if matched_indices.is_empty() {
                                 ui.add_space(10.0);
                                 ui.label(
@@ -1638,404 +3121,434 @@ fn render_scene_objects_directory_items(
                                     } else {
                                         "No matching objects"
                                     })
-                                    .font(text_font(12.5))
+                                    .font(text_font(12.0))
                                     .color(pal.text_muted),
                                 );
                             }
 
-                            for idx in matched_indices {
-                                let (entity, ref mut obj) = items[idx];
-                                let row_w = ui.available_width();
-                                let row_h = 48.0;
-                            let (row_rect, _) =
-                                ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+                            let group_specs: [(&str, u8, &Vec<usize>); 3] = [
+                                ("SKETCHES", 0, &sketch_idxs),
+                                ("DATUM PLANES", 1, &plane_idxs),
+                                ("3D OBJECTS", 2, &solid_idxs),
+                            ];
 
-                            let icon_col_w = 24.0;
-                            let btn_sz = 22.0;
-                            let btn_gap = 4.0;
-                            let show_edit_btn =
-                                matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane);
-                            let right_btns_w = if show_edit_btn {
-                                btn_sz * 3.0 + btn_gap * 2.0 + 6.0
-                            } else {
-                                btn_sz * 2.0 + btn_gap + 6.0
-                            };
+                            for (grp_label, grp_id, grp_indices) in group_specs {
+                                if grp_indices.is_empty() {
+                                    continue;
+                                }
+                                let is_open = if !use_groups {
+                                    true
+                                } else {
+                                    let open_flag = match grp_id {
+                                        0 => &mut chrome.dir_group_sketches_open,
+                                        1 => &mut chrome.dir_group_planes_open,
+                                        _ => &mut chrome.dir_group_solids_open,
+                                    };
+                                    let hdr_resp = ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let caret = if *open_flag {
+                                            icons::CARET_DOWN
+                                        } else {
+                                            icons::CARET_RIGHT
+                                        };
+                                        let btn = ui.add(
+                                            egui::Button::new(
+                                                egui::RichText::new(format!(
+                                                    "{caret}  {grp_label}  ({})",
+                                                    grp_indices.len()
+                                                ))
+                                                .font(text_font(10.0))
+                                                .strong()
+                                                .color(pal.text_subtle),
+                                            )
+                                            .frame(false),
+                                        );
+                                        if btn.hovered() {
+                                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        if btn.clicked() {
+                                            *open_flag = !*open_flag;
+                                        }
+                                    });
+                                    let _ = hdr_resp;
+                                    *open_flag
+                                };
+                                if !is_open {
+                                    continue;
+                                }
 
-                            let edit_rect = show_edit_btn.then(|| {
-                                Rect::from_center_size(
-                                    pos2(
-                                        row_rect.right()
-                                            - 8.0
-                                            - (btn_sz + btn_gap) * 2.0
-                                            - btn_sz * 0.5,
-                                        row_rect.center().y,
-                                    ),
-                                    vec2(btn_sz, btn_sz),
-                                )
-                            });
-                            let sel_rect = Rect::from_center_size(
-                                pos2(
-                                    row_rect.right() - 8.0 - btn_sz - btn_gap - btn_sz * 0.5,
-                                    row_rect.center().y,
-                                ),
-                                vec2(btn_sz, btn_sz),
-                            );
-                            let eye_rect = Rect::from_center_size(
-                                pos2(row_rect.right() - 8.0 - btn_sz * 0.5, row_rect.center().y),
-                                vec2(btn_sz, btn_sz),
-                            );
+                                for &idx in grp_indices {
+                                    let (entity, ref mut obj) = items[idx];
+                                    let row_w = ui.available_width();
+                                    let row_h = 34.0;
+                                    let (row_rect, _) =
+                                        ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
 
-                            let edit_resp = edit_rect.map(|er| {
-                                ui.interact(er, egui::Id::new(("dir_edit", entity)), Sense::click())
-                            });
-                            let sel_resp = ui.interact(
-                                sel_rect,
-                                egui::Id::new(("dir_sel", entity)),
-                                Sense::click(),
-                            );
-                            let eye_resp = ui.interact(
-                                eye_rect,
-                                egui::Id::new(("dir_eye", entity)),
-                                Sense::click(),
-                            );
+                                    let icon_col_w = 22.0;
+                                    let btn_sz = 20.0;
+                                    let btn_gap = 3.0;
+                                    let show_edit_btn =
+                                        matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane);
+                                    let right_btns_w = if show_edit_btn {
+                                        btn_sz * 3.0 + btn_gap * 2.0 + 4.0
+                                    } else {
+                                        btn_sz * 2.0 + btn_gap + 4.0
+                                    };
 
-                            let body_rect = Rect::from_min_max(
-                                row_rect.min,
-                                pos2(row_rect.right() - right_btns_w - 4.0, row_rect.bottom()),
-                            );
-                            let body_resp = ui.interact(
-                                body_rect,
-                                egui::Id::new(("dir_body", entity)),
-                                Sense::click(),
-                            );
+                                    let edit_rect = show_edit_btn.then(|| {
+                                        Rect::from_center_size(
+                                            pos2(
+                                                row_rect.right()
+                                                    - 6.0
+                                                    - (btn_sz + btn_gap) * 2.0
+                                                    - btn_sz * 0.5,
+                                                row_rect.center().y,
+                                            ),
+                                            vec2(btn_sz, btn_sz),
+                                        )
+                                    });
+                                    let sel_rect = Rect::from_center_size(
+                                        pos2(
+                                            row_rect.right() - 6.0 - btn_sz - btn_gap - btn_sz * 0.5,
+                                            row_rect.center().y,
+                                        ),
+                                        vec2(btn_sz, btn_sz),
+                                    );
+                                    let eye_rect = Rect::from_center_size(
+                                        pos2(row_rect.right() - 6.0 - btn_sz * 0.5, row_rect.center().y),
+                                        vec2(btn_sz, btn_sz),
+                                    );
 
-                            let row_hovered = body_resp.hovered()
-                                || sel_resp.hovered()
-                                || eye_resp.hovered()
-                                || edit_resp.as_ref().is_some_and(|r| r.hovered());
-                            if row_hovered {
-                                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                            }
+                                    let edit_resp = edit_rect.map(|er| {
+                                        ui.interact(er, egui::Id::new(("dir_edit", entity)), Sense::click())
+                                    });
+                                    let sel_resp = ui.interact(
+                                        sel_rect,
+                                        egui::Id::new(("dir_sel", entity)),
+                                        Sense::click(),
+                                    );
+                                    let eye_resp = ui.interact(
+                                        eye_rect,
+                                        egui::Id::new(("dir_eye", entity)),
+                                        Sense::click(),
+                                    );
 
-                            let row_t = ui.ctx().animate_bool_with_time(
-                                egui::Id::new(("dir_row_bg", entity)),
-                                obj.selected || row_hovered,
-                                0.14,
-                            );
-                            let base_bg = pal.surface.gamma_multiply(0.58);
-                            let active_bg = if obj.selected {
-                                lerp_color(pal.surface_hover, pal.accent_primary, 0.28)
-                            } else {
-                                pal.surface_hover
-                            };
-                            let bg = lerp_color(base_bg, active_bg, row_t);
-                            ui.painter()
-                                .rect_filled(row_rect, CornerRadius::from(metrics::ITEM_RADIUS), bg);
+                                    let body_rect = Rect::from_min_max(
+                                        row_rect.min,
+                                        pos2(row_rect.right() - right_btns_w - 4.0, row_rect.bottom()),
+                                    );
+                                    let body_resp = ui.interact(
+                                        body_rect,
+                                        egui::Id::new(("dir_body", entity)),
+                                        Sense::click(),
+                                    );
 
-                            if obj.selected {
-                                ui.painter().rect_filled(
-                                    Rect::from_min_size(
-                                        pos2(row_rect.left() + 2.0, row_rect.top() + 8.0),
-                                        vec2(3.0, row_rect.height() - 16.0),
-                                    ),
-                                    CornerRadius::from(2.0),
-                                    pal.accent_primary,
-                                );
-                            }
+                                    let row_hovered = body_resp.hovered()
+                                        || sel_resp.hovered()
+                                        || eye_resp.hovered()
+                                        || edit_resp.as_ref().is_some_and(|r| r.hovered());
+                                    if row_hovered {
+                                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                    }
 
-                            let kind_col = if !obj.visible {
-                                pal.text_muted
-                            } else if obj.selected {
-                                pal.accent_primary
-                            } else {
-                                lerp_color(pal.text_muted, pal.text_primary, 0.65)
-                            };
-                            let kind_g = ui.painter().layout_no_wrap(
-                                obj.kind.icon().to_owned(),
-                                icon_font(15.5),
-                                kind_col,
-                            );
-                            ui.painter().galley(
-                                pos2(
-                                    row_rect.left() + 9.0,
-                                    row_rect.center().y - kind_g.size().y * 0.5,
-                                ),
-                                kind_g,
-                                kind_col,
-                            );
+                                    let row_t = ui.ctx().animate_bool_with_time(
+                                        egui::Id::new(("dir_row_bg", entity)),
+                                        obj.selected || row_hovered,
+                                        0.14,
+                                    );
+                                    let base_bg = pal.surface.gamma_multiply(0.42);
+                                    let active_bg = if obj.selected {
+                                        lerp_color(pal.surface_hover, pal.accent_primary, 0.28)
+                                    } else {
+                                        pal.surface_hover
+                                    };
+                                    let bg = lerp_color(base_bg, active_bg, row_t);
+                                    ui.painter()
+                                        .rect_filled(row_rect, CornerRadius::from(metrics::ITEM_RADIUS), bg);
 
-                            let text_left = row_rect.left() + icon_col_w + 8.0;
-                            let text_right = (body_rect.right() - 2.0).max(text_left + 24.0);
-                            let name_slot = Rect::from_min_max(
-                                pos2(text_left, row_rect.top() + 5.0),
-                                pos2(text_right, row_rect.top() + 25.0),
-                            );
-                            let meta_slot = Rect::from_min_max(
-                                pos2(text_left, row_rect.top() + 25.0),
-                                pos2(text_right, row_rect.bottom() - 4.0),
-                            );
-
-                            let is_renaming = chrome.renaming_entity == Some(entity);
-                            if is_renaming {
-                                let edit_id = egui::Id::new(("dir_rename_input", entity));
-                                ui.scope_builder(egui::UiBuilder::new().max_rect(name_slot), |ui| {
-                                    {
-                                        let v = ui.visuals_mut();
-                                        v.selection.bg_fill = pal.accent_primary;
-                                        v.selection.stroke = Stroke::new(1.5, pal.accent_primary);
-                                        v.text_cursor.stroke = Stroke::new(
-                                            metrics::BORDER_WIDTH,
-                                            pal.text_primary,
+                                    if obj.selected {
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_size(
+                                                pos2(row_rect.left() + 2.0, row_rect.top() + 7.0),
+                                                vec2(3.0, row_rect.height() - 14.0),
+                                            ),
+                                            CornerRadius::from(2.0),
+                                            pal.accent_primary,
                                         );
                                     }
-                                    let te = egui::TextEdit::singleline(&mut chrome.rename_buf)
-                                        .id(edit_id)
-                                        .font(text_font(13.0))
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(name_slot.width());
-                                    let r = ui.add(te);
-                                    if chrome.rename_focus_requested {
-                                        r.request_focus();
-                                        chrome.rename_focus_requested = false;
-                                    }
-                                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                    if esc {
-                                        chrome.renaming_entity = None;
-                                    } else if enter || r.lost_focus() {
-                                        let trimmed = chrome.rename_buf.trim();
-                                        if !trimmed.is_empty() {
-                                            obj.name = trimmed.to_owned();
-                                        }
-                                        chrome.renaming_entity = None;
-                                    }
-                                });
-                            } else {
-                                let name_col = if obj.visible {
-                                    pal.text_primary
-                                } else {
-                                    pal.text_muted
-                                };
-                                let name_g = ui.painter().layout_no_wrap(
-                                    obj.name.clone(),
-                                    text_font(13.0),
-                                    name_col,
-                                );
-                                let overflow = (name_g.size().x - name_slot.width()).max(0.0);
-                                let pan_x = chrome.name_scroll_x.entry(entity).or_insert(0.0);
-                                if overflow <= 0.0 {
-                                    *pan_x = 0.0;
-                                } else {
-                                    if row_hovered {
-                                        let scroll_delta = ctx.input(|i| {
-                                            let d = i.smooth_scroll_delta;
-                                            if i.modifiers.shift {
-                                                if d.x.abs() > 0.05 { -d.x } else { -d.y }
-                                            } else if d.x.abs() > 0.05 {
-                                                -d.x
-                                            } else {
-                                                0.0
+
+                                    let kind_col = if !obj.visible {
+                                        pal.text_muted
+                                    } else if obj.selected {
+                                        pal.accent_primary
+                                    } else {
+                                        lerp_color(pal.text_muted, pal.text_primary, 0.65)
+                                    };
+                                    let kind_g = ui.painter().layout_no_wrap(
+                                        obj.kind.icon().to_owned(),
+                                        icon_font(14.5),
+                                        kind_col,
+                                    );
+                                    ui.painter().galley(
+                                        pos2(
+                                            row_rect.left() + 8.0,
+                                            row_rect.center().y - kind_g.size().y * 0.5,
+                                        ),
+                                        kind_g,
+                                        kind_col,
+                                    );
+
+                                    let text_left = row_rect.left() + icon_col_w + 6.0;
+                                    let text_right = (body_rect.right() - 2.0).max(text_left + 24.0);
+                                    let name_slot = Rect::from_min_max(
+                                        pos2(text_left, row_rect.top() + 4.0),
+                                        pos2(text_right, row_rect.bottom() - 4.0),
+                                    );
+
+                                    let is_renaming = chrome.renaming_entity == Some(entity);
+                                    if is_renaming {
+                                        let edit_id = egui::Id::new(("dir_rename_input", entity));
+                                        ui.scope_builder(egui::UiBuilder::new().max_rect(name_slot), |ui| {
+                                            {
+                                                let v = ui.visuals_mut();
+                                                v.selection.bg_fill = pal.accent_primary;
+                                                v.selection.stroke = Stroke::new(1.5, pal.accent_primary);
+                                                v.text_cursor.stroke = Stroke::new(
+                                                    metrics::BORDER_WIDTH,
+                                                    pal.text_primary,
+                                                );
+                                            }
+                                            let te = egui::TextEdit::singleline(&mut chrome.rename_buf)
+                                                .id(edit_id)
+                                                .font(text_font(12.5))
+                                                .frame(egui::Frame::NONE)
+                                                .desired_width(name_slot.width());
+                                            let r = ui.add(te);
+                                            if chrome.rename_focus_requested {
+                                                r.request_focus();
+                                                chrome.rename_focus_requested = false;
+                                            }
+                                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                            if esc {
+                                                chrome.renaming_entity = None;
+                                            } else if enter || r.lost_focus() {
+                                                let trimmed = chrome.rename_buf.trim();
+                                                if !trimmed.is_empty() {
+                                                    obj.name = trimmed.to_owned();
+                                                }
+                                                chrome.renaming_entity = None;
                                             }
                                         });
-                                        if scroll_delta.abs() > 0.05 {
-                                            *pan_x += scroll_delta * 1.35;
+                                    } else {
+                                        let name_col = if obj.visible {
+                                            pal.text_primary
+                                        } else {
+                                            pal.text_muted
+                                        };
+                                        let name_g = ui.painter().layout_no_wrap(
+                                            obj.name.clone(),
+                                            text_font(12.5),
+                                            name_col,
+                                        );
+                                        let overflow = (name_g.size().x - name_slot.width()).max(0.0);
+                                        let pan_x = chrome.name_scroll_x.entry(entity).or_insert(0.0);
+                                        if overflow <= 0.0 {
+                                            *pan_x = 0.0;
+                                        } else {
+                                            if row_hovered {
+                                                let scroll_delta = ctx.input(|i| {
+                                                    let d = i.smooth_scroll_delta;
+                                                    if i.modifiers.shift {
+                                                        if d.x.abs() > 0.05 { -d.x } else { -d.y }
+                                                    } else if d.x.abs() > 0.05 {
+                                                        -d.x
+                                                    } else {
+                                                        0.0
+                                                    }
+                                                });
+                                                if scroll_delta.abs() > 0.05 {
+                                                    *pan_x += scroll_delta * 1.35;
+                                                }
+                                            }
+                                            *pan_x = pan_x.clamp(0.0, overflow);
+                                        }
+
+                                        let text_pos = pos2(
+                                            name_slot.left() - *pan_x,
+                                            name_slot.center().y - name_g.size().y * 0.5,
+                                        );
+                                        ui.painter().with_clip_rect(name_slot).galley(
+                                            text_pos,
+                                            name_g,
+                                            name_col,
+                                        );
+                                    }
+
+                                    // Hover-reveal action icons (stay visible when active/locked/hidden!)
+                                    let is_cur_edit = tool_opt
+                                        .as_ref()
+                                        .is_some_and(|t| t.is_editing_entity(entity));
+                                    if let (Some(er), Some(eref)) = (edit_rect, &edit_resp)
+                                        && (row_hovered || is_cur_edit || obj.selected)
+                                    {
+                                        let edit_tint = if is_cur_edit || eref.hovered() {
+                                            pal.accent_primary
+                                        } else {
+                                            lerp_color(pal.text_muted, pal.text_primary, 0.55)
+                                        };
+                                        if eref.hovered() || is_cur_edit {
+                                            ui.painter().rect_filled(
+                                                er,
+                                                CornerRadius::from(6.0),
+                                                pal.surface_hover,
+                                            );
+                                        }
+                                        let edit_g = ui.painter().layout_no_wrap(
+                                            icons::PENCIL_SIMPLE.to_owned(),
+                                            icon_font(12.5),
+                                            edit_tint,
+                                        );
+                                        ui.painter().galley(
+                                            er.center() - edit_g.size() * 0.5,
+                                            edit_g,
+                                            edit_tint,
+                                        );
+                                    }
+
+                                    if row_hovered || !obj.selectable {
+                                        let sel_icon = if obj.selectable {
+                                            icons::SELECTION
+                                        } else {
+                                            icons::LOCK
+                                        };
+                                        let lock_amber = if pal.text_primary.r() < 128 {
+                                            Color32::from_rgb(198, 115, 20)
+                                        } else {
+                                            Color32::from_rgb(235, 160, 72)
+                                        };
+                                        let sel_tint = if !obj.selectable {
+                                            lerp_color(pal.text_muted, lock_amber, 0.72)
+                                        } else if sel_resp.hovered() {
+                                            pal.accent_primary
+                                        } else {
+                                            lerp_color(pal.text_muted, pal.text_primary, 0.48)
+                                        };
+                                        if sel_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                sel_rect,
+                                                CornerRadius::from(6.0),
+                                                pal.surface_hover,
+                                            );
+                                        }
+                                        let sel_g = ui.painter().layout_no_wrap(
+                                            sel_icon.to_owned(),
+                                            icon_font(12.5),
+                                            sel_tint,
+                                        );
+                                        ui.painter().galley(
+                                            sel_rect.center() - sel_g.size() * 0.5,
+                                            sel_g,
+                                            sel_tint,
+                                        );
+                                    }
+
+                                    if row_hovered || !obj.visible {
+                                        let eye_icon = if obj.visible {
+                                            icons::EYE
+                                        } else {
+                                            icons::EYE_SLASH
+                                        };
+                                        let eye_tint = if !obj.visible {
+                                            pal.text_muted
+                                        } else if eye_resp.hovered() {
+                                            pal.accent_primary
+                                        } else {
+                                            lerp_color(pal.text_muted, pal.text_primary, 0.48)
+                                        };
+                                        if eye_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                eye_rect,
+                                                CornerRadius::from(6.0),
+                                                pal.surface_hover,
+                                            );
+                                        }
+                                        let eye_g = ui.painter().layout_no_wrap(
+                                            eye_icon.to_owned(),
+                                            icon_font(12.5),
+                                            eye_tint,
+                                        );
+                                        ui.painter().galley(
+                                            eye_rect.center() - eye_g.size() * 0.5,
+                                            eye_g,
+                                            eye_tint,
+                                        );
+                                    }
+
+                                    if let Some(ref eref) = edit_resp {
+                                        if eref.clicked() {
+                                            chrome.right_panel_open = true;
+                                            chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                            if let Some(ref mut t) = tool_opt {
+                                                t.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                                t.edit_entity_requested = Some(entity);
+                                            }
+                                        }
+                                        let _ = eref.clone().on_hover_text(
+                                            if obj.kind == CadObjectKind::Sketch {
+                                                "Edit Sketch"
+                                            } else {
+                                                "Edit Datum Plane"
+                                            },
+                                        );
+                                    }
+                                    if sel_resp.clicked() {
+                                        obj.selectable = !obj.selectable;
+                                    }
+                                    if eye_resp.clicked() {
+                                        obj.visible = !obj.visible;
+                                    }
+
+                                    let _ = sel_resp.on_hover_text(if obj.selectable {
+                                        "Selectable (Click to lock)"
+                                    } else {
+                                        "Locked (Click to unlock)"
+                                    });
+                                    let _ = eye_resp.on_hover_text(if obj.visible {
+                                        "Visible (Click to hide)"
+                                    } else {
+                                        "Hidden (Click to show)"
+                                    });
+
+                                    if body_resp.double_clicked() {
+                                        chrome.renaming_entity = Some(entity);
+                                        chrome.rename_buf = obj.name.clone();
+                                        chrome.rename_focus_requested = true;
+                                    } else if body_resp.clicked() {
+                                        let shift = ctx.input(|i| i.modifiers.shift);
+                                        if shift {
+                                            cad_actions.push(CadObjectAction::ToggleSelect(entity));
+                                        } else {
+                                            cad_actions.push(CadObjectAction::SelectOnly(Some(entity)));
                                         }
                                     }
-                                    *pan_x = pan_x.clamp(0.0, overflow);
-                                }
 
-                                let text_pos = pos2(
-                                    name_slot.left() - *pan_x,
-                                    name_slot.center().y - name_g.size().y * 0.5,
-                                );
-                                ui.painter().with_clip_rect(name_slot).galley(
-                                    text_pos,
-                                    name_g,
-                                    name_col,
-                                );
-                            }
-
-                            let meta_col = pal.text_muted;
-                            let meta_text = obj.created_label();
-                            let meta_g = ui.painter().layout_no_wrap(
-                                meta_text,
-                                text_font(10.5),
-                                meta_col,
-                            );
-                            ui.painter().with_clip_rect(meta_slot).galley(
-                                pos2(
-                                    meta_slot.left(),
-                                    meta_slot.center().y - meta_g.size().y * 0.5,
-                                ),
-                                meta_g,
-                                meta_col,
-                            );
-
-                            if let (Some(er), Some(eref)) = (edit_rect, &edit_resp) {
-                                let is_cur_edit = tool_opt
-                                    .as_ref()
-                                    .is_some_and(|t| t.is_editing_entity(entity));
-                                let edit_tint = if is_cur_edit || eref.hovered() {
-                                    pal.accent_primary
-                                } else {
-                                    lerp_color(pal.text_muted, pal.text_primary, 0.62)
-                                };
-                                if eref.hovered() || is_cur_edit {
-                                    ui.painter().rect_filled(
-                                        er,
-                                        CornerRadius::from(6.0),
-                                        pal.surface_hover,
-                                    );
-                                }
-                                let edit_g = ui.painter().layout_no_wrap(
-                                    icons::PENCIL_SIMPLE.to_owned(),
-                                    icon_font(13.5),
-                                    edit_tint,
-                                );
-                                ui.painter().galley(
-                                    er.center() - edit_g.size() * 0.5,
-                                    edit_g,
-                                    edit_tint,
-                                );
-                            }
-
-                            let sel_icon = if obj.selectable {
-                                icons::SELECTION
-                            } else {
-                                icons::LOCK
-                            };
-                            let lock_amber = if pal.text_primary.r() < 128 {
-                                Color32::from_rgb(198, 115, 20)
-                            } else {
-                                Color32::from_rgb(235, 160, 72)
-                            };
-                            let sel_tint = if !obj.selectable {
-                                lerp_color(pal.text_muted, lock_amber, 0.72)
-                            } else if sel_resp.hovered() {
-                                pal.accent_primary
-                            } else {
-                                lerp_color(pal.text_muted, pal.text_primary, 0.55)
-                            };
-                            if sel_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    sel_rect,
-                                    CornerRadius::from(6.0),
-                                    pal.surface_hover,
-                                );
-                            }
-                            let sel_g = ui.painter().layout_no_wrap(
-                                sel_icon.to_owned(),
-                                icon_font(13.5),
-                                sel_tint,
-                            );
-                            ui.painter().galley(
-                                sel_rect.center() - sel_g.size() * 0.5,
-                                sel_g,
-                                sel_tint,
-                            );
-
-                            let eye_icon = if obj.visible {
-                                icons::EYE
-                            } else {
-                                icons::EYE_SLASH
-                            };
-                            let eye_tint = if !obj.visible {
-                                pal.text_muted
-                            } else if eye_resp.hovered() {
-                                pal.accent_primary
-                            } else {
-                                lerp_color(pal.text_muted, pal.text_primary, 0.55)
-                            };
-                            if eye_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    eye_rect,
-                                    CornerRadius::from(6.0),
-                                    pal.surface_hover,
-                                );
-                            }
-                            let eye_g = ui.painter().layout_no_wrap(
-                                eye_icon.to_owned(),
-                                icon_font(13.5),
-                                eye_tint,
-                            );
-                            ui.painter().galley(
-                                eye_rect.center() - eye_g.size() * 0.5,
-                                eye_g,
-                                eye_tint,
-                            );
-
-                            if let Some(ref eref) = edit_resp {
-                                if eref.clicked() {
-                                    chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
-                                    if let Some(ref mut t) = tool_opt {
-                                        t.workspace_mode = WORKSPACE_MODE_SKETCH;
-                                        t.edit_entity_requested = Some(entity);
+                                    if body_resp.secondary_clicked() {
+                                        chrome.context_menu_entity = Some(entity);
+                                        chrome.context_menu_pos = body_resp
+                                            .interact_pointer_pos()
+                                            .unwrap_or(row_rect.center());
+                                        chrome.context_menu_mat_expanded = false;
+                                        chrome.context_menu_mat_search.clear();
                                     }
                                 }
-                                let _ = eref.clone().on_hover_text(if obj.kind == CadObjectKind::Sketch {
-                                    "Edit Sketch (switches to Sketch Mode)"
-                                } else {
-                                    "Edit Datum Plane (switches to Sketch Mode)"
-                                });
                             }
-                            if sel_resp.clicked() {
-                                obj.selectable = !obj.selectable;
-                            }
-                            if eye_resp.clicked() {
-                                obj.visible = !obj.visible;
-                            }
-
-                            let _ = sel_resp.on_hover_text(if obj.selectable {
-                                "Selectable (Click to lock selection)"
-                            } else {
-                                "Locked (Click to allow viewport selection)"
-                            });
-                            let _ = eye_resp.on_hover_text(if obj.visible {
-                                "Visible (Click to hide)"
-                            } else {
-                                "Hidden (Click to show)"
-                            });
-
-                            if body_resp.double_clicked() {
-                                chrome.renaming_entity = Some(entity);
-                                chrome.rename_buf = obj.name.clone();
-                                chrome.rename_focus_requested = true;
-                            } else if body_resp.clicked() {
-                                let shift = ctx.input(|i| i.modifiers.shift);
-                                if shift {
-                                    cad_actions.push(CadObjectAction::ToggleSelect(entity));
-                                } else {
-                                    cad_actions.push(CadObjectAction::SelectOnly(Some(entity)));
-                                }
-                            }
-
-                            if body_resp.secondary_clicked() {
-                                chrome.context_menu_entity = Some(entity);
-                                chrome.context_menu_pos = body_resp
-                                    .interact_pointer_pos()
-                                    .unwrap_or(row_rect.center());
-                                chrome.context_menu_mat_expanded = false;
-                                chrome.context_menu_mat_search.clear();
-                            }
-                        }
-                    });
+                        });
                 });
-
-                let search_resp = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(search_rect), |ui| {
-                        ShredderTextField::new(&mut chrome.directory_search)
-                            .icon(icons::MAGNIFYING_GLASS)
-                            .placeholder("Search objects...")
-                            .width(search_rect.width())
-                            .height(search_h)
-                            .show(ui)
-                    })
-                    .inner;
-                actual_search_rect = search_resp.rect;
             });
         });
 
-    Some((area_resp.response.rect, actual_search_rect))
+    Some((area_resp.response.rect, list_bounds_rect))
 }
 
 struct PropertyPickerHost<'a> {
@@ -2482,13 +3995,658 @@ fn render_color_swatch_button(
     resp
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_object_context_menu(
+/// Renders an invisible 6px inner-edge drag handle on a docked side panel with an accent hover hairline.
+fn render_panel_resize_handle(
     ctx: &egui::Context,
+    id_salt: &str,
+    edge_x: f32,
+    top_y: f32,
+    bottom_y: f32,
+    gate: &mut ViewportInputGate,
+) -> Option<f32> {
+    if bottom_y <= top_y + 20.0 {
+        return None;
+    }
+    let pal = active_palette(ctx);
+    let handle_w = 8.0_f32;
+    let rect = Rect::from_min_max(
+        pos2(edge_x - handle_w * 0.5, top_y),
+        pos2(edge_x + handle_w * 0.5, bottom_y),
+    );
+    let mut delta_x: Option<f32> = None;
+
+    egui::Area::new(Id::new(id_salt))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let (alloc, resp) = ui.allocate_exact_size(rect.size(), Sense::drag());
+            let active = resp.hovered() || resp.dragged();
+            if active {
+                ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+                gate.pointer_over_ui = true;
+            }
+            let t = ctx.animate_bool_with_time(Id::new((id_salt, "hl")), active, 0.12);
+            if t > 0.02 {
+                let line_rect = Rect::from_center_size(
+                    alloc.center(),
+                    vec2(2.0, (alloc.height() * 0.36).clamp(44.0, 140.0)),
+                );
+                ui.painter().rect_filled(
+                    line_rect,
+                    CornerRadius::from(1.0),
+                    pal.accent_primary.gamma_multiply(0.85 * t),
+                );
+            }
+            if resp.dragged() {
+                let dx = resp.drag_delta().x;
+                if dx.abs() > 0.01 {
+                    delta_x = Some(dx);
+                }
+            }
+        });
+
+    delta_x
+}
+
+/// Renders a slim frosted floating reopen pill at the left or right viewport edge when a panel is collapsed.
+#[allow(clippy::too_many_arguments)]
+fn render_collapsed_panel_tab(
+    ctx: &egui::Context,
+    id_salt: &str,
+    anchor: Pos2,
+    align_right: bool,
+    label: &str,
+    icon: &str,
+    blur_tex: Option<TextureId>,
+    gate: &mut ViewportInputGate,
+) -> (Rect, bool) {
+    let pal = active_palette(ctx);
+    let tab_h = metrics::DROPDOWN_HEIGHT;
+    let label_w = ctx.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_owned(), text_font(12.0), pal.text_primary)
+            .size()
+            .x
+    });
+    let tab_w = (label_w + 38.0).clamp(76.0, 124.0);
+    let min_x = if align_right { anchor.x - tab_w } else { anchor.x };
+    let rect = Rect::from_min_size(pos2(min_x, anchor.y), vec2(tab_w, tab_h));
+    let rounding = metrics::pill_radius(tab_h);
+
+    draw_frosted_bar(ctx, &format!("{id_salt}_bg"), rect, rounding, blur_tex);
+
+    let mut clicked = false;
+    let resp = egui::Area::new(Id::new(id_salt))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let (alloc, resp) = ui.allocate_exact_size(rect.size(), Sense::click());
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                gate.pointer_over_ui = true;
+            }
+            let t = ctx.animate_bool_with_time(Id::new((id_salt, "hov")), resp.hovered(), 0.12);
+            if t > 0.01 {
+                ui.painter()
+                    .rect_filled(alloc, rounding, pal.accent_primary.gamma_multiply(t));
+            }
+            let fg = lerp_color(pal.text_primary, pal.accent_fg, t);
+            let ic_g = ui
+                .painter()
+                .layout_no_wrap(icon.to_owned(), icon_font(13.0), fg);
+            let tx_g = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), text_font(12.0), fg);
+            let gap = 5.0;
+            let total = ic_g.size().x + gap + tx_g.size().x;
+            let start_x = alloc.center().x - total * 0.5;
+            if align_right {
+                ui.painter().galley(
+                    pos2(start_x, alloc.center().y - ic_g.size().y * 0.5),
+                    ic_g.clone(),
+                    fg,
+                );
+                ui.painter().galley(
+                    pos2(start_x + ic_g.size().x + gap, alloc.center().y - tx_g.size().y * 0.5),
+                    tx_g,
+                    fg,
+                );
+            } else {
+                ui.painter().galley(
+                    pos2(start_x, alloc.center().y - tx_g.size().y * 0.5),
+                    tx_g.clone(),
+                    fg,
+                );
+                ui.painter().galley(
+                    pos2(start_x + tx_g.size().x + gap, alloc.center().y - ic_g.size().y * 0.5),
+                    ic_g,
+                    fg,
+                );
+            }
+            if resp.on_hover_text(format!("Expand {label} Panel")).clicked() {
+                clicked = true;
+            }
+            alloc
+        });
+
+    (resp.inner, clicked)
+}
+
+/// Renders the live Right-Side Inspector card in Observe Mode:
+/// - Selected object: Identity, Visible/Selectable toggles, Quick Actions, and full Material/Display/Edge/Vertex overrides.
+/// - No selection: Clean Scene Overview (object counts, global Material & HDRI readout, quick actions).
+#[allow(clippy::too_many_arguments)]
+fn render_observe_inspector_card(
+    ctx: &egui::Context,
+    right_rect: Rect,
     chrome: &mut WindowChromeState,
     display: &ViewportDisplayState,
     global_material: CadMaterialKind,
     mat_previews: Option<&MaterialPreviewTextures>,
+    hdri_state: Option<&GlobalHdriState>,
+    cam_state: &mut ViewportCameraState,
+    cad_objects: &mut Query<(
+        Entity,
+        &mut CadSceneObject,
+        Option<&SketchData>,
+        Option<&DatumPlaneData>,
+    )>,
+    cad_actions: &mut CadObjectActionQueue,
+    mut tool_opt: Option<&mut ActiveToolState>,
+) {
+    let pal = active_palette(ctx);
+    let inner = floating_card_inner_rect(right_rect);
+    if inner.width() < 100.0 || inner.height() < 100.0 {
+        return;
+    }
+
+    let mut total_count = 0usize;
+    let mut solid_count = 0usize;
+    let mut sketch_count = 0usize;
+    let mut plane_count = 0usize;
+    let mut selected_count = 0usize;
+    let mut primary_selected: Option<Entity> = None;
+
+    for (e, obj, _, _) in cad_objects.iter() {
+        total_count += 1;
+        match obj.kind {
+            CadObjectKind::Sketch => sketch_count += 1,
+            CadObjectKind::Plane => plane_count += 1,
+            _ => solid_count += 1,
+        }
+        if obj.selected {
+            selected_count += 1;
+            if primary_selected.is_none() {
+                primary_selected = Some(e);
+            }
+        }
+    }
+
+    egui::Area::new(Id::new("shredder_observe_inspector_card"))
+        .order(egui::Order::Middle)
+        .fixed_pos(right_rect.min)
+        .constrain_to(right_rect)
+        .show(ctx, |ui| {
+            ui.set_min_size(right_rect.size());
+            ui.set_max_size(right_rect.size());
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.set_min_size(inner.size());
+                ui.set_max_size(inner.size());
+                ui.spacing_mut().item_spacing.y = 7.0;
+
+                if let Some(target_e) = primary_selected
+                    && let Ok((_, mut obj, _, _)) = cad_objects.get_mut(target_e)
+                {
+                    // Selected Object Header
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(obj.kind.icon())
+                                .font(icon_font(16.0))
+                                .color(pal.accent_primary),
+                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let header_name = if selected_count > 1 {
+                                format!("{} (+{})", obj.name, selected_count - 1)
+                            } else {
+                                obj.name.clone()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(header_name)
+                                        .font(text_font(13.5))
+                                        .strong()
+                                        .color(pal.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {}",
+                                    obj.kind.label(),
+                                    obj.created_label()
+                                ))
+                                .font(text_font(10.5))
+                                .color(pal.text_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (col_rect, col_resp) =
+                                ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                            if col_resp.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(
+                                    col_rect,
+                                    CornerRadius::from(6.0),
+                                    pal.surface_hover,
+                                );
+                            }
+                            let col_tint = if col_resp.hovered() {
+                                pal.accent_primary
+                            } else {
+                                pal.text_muted
+                            };
+                            let col_g = ui.painter().layout_no_wrap(
+                                icons::CARET_RIGHT.to_owned(),
+                                icon_font(13.0),
+                                col_tint,
+                            );
+                            ui.painter().galley(
+                                col_rect.center() - col_g.size() * 0.5,
+                                col_g,
+                                col_tint,
+                            );
+                            if col_resp.on_hover_text("Collapse Inspector").clicked() {
+                                chrome.right_panel_open = false;
+                            }
+
+                            if obj.has_any_override() {
+                                ui.add_space(4.0);
+                                if ShredderPillButton::new("Reset")
+                                    .icon(icons::ARROW_COUNTER_CLOCKWISE)
+                                    .accent(ShredderAccent::Blue)
+                                    .height(24.0)
+                                    .show(ui)
+                                    .on_hover_text("Reset all local appearance overrides")
+                                    .clicked()
+                                {
+                                    obj.reset_overrides();
+                                }
+                            }
+                        });
+                    });
+
+                    shredder_divider(ui);
+
+                    let scroll_h = (inner.bottom() - ui.cursor().top()).max(60.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("observe_inspector_scroll", target_e))
+                        .max_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let content_w = (ui.available_width() - 6.0).max(140.0);
+                            ui.set_max_width(content_w);
+                            ui.spacing_mut().item_spacing.y = 8.0;
+
+                            // Visibility & Selectable switches
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Visible")
+                                        .font(text_font(12.0))
+                                        .color(pal.text_primary),
+                                );
+                                ShredderSwitch::new(&mut obj.visible)
+                                    .size(22.0)
+                                    .show(ui);
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new("Selectable")
+                                        .font(text_font(12.0))
+                                        .color(pal.text_primary),
+                                );
+                                ShredderSwitch::new(&mut obj.selectable)
+                                    .size(22.0)
+                                    .show(ui);
+                            });
+
+                            // Quick Action Pills
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                if matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane)
+                                    && ShredderPillButton::new(if obj.kind == CadObjectKind::Sketch {
+                                        "Edit Sketch"
+                                    } else {
+                                        "Edit Plane"
+                                    })
+                                    .icon(if obj.kind == CadObjectKind::Sketch {
+                                        icons::BEZIER_CURVE
+                                    } else {
+                                        icons::PARALLELOGRAM
+                                    })
+                                    .accent(ShredderAccent::Green)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                    if let Some(ref mut t) = tool_opt {
+                                        t.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                        t.edit_entity_requested = Some(target_e);
+                                    }
+                                }
+                                if ShredderPillButton::new("Frame")
+                                    .icon(icons::MAGNIFYING_GLASS_PLUS)
+                                    .accent(ShredderAccent::Blue)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    cad_actions.push(CadObjectAction::Frame(target_e));
+                                }
+                                if ShredderPillButton::new("Duplicate")
+                                    .icon(icons::COPY)
+                                    .accent(ShredderAccent::Blue)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    cad_actions.push(CadObjectAction::Duplicate(target_e));
+                                }
+                                if ShredderPillButton::new("Rename")
+                                    .icon(icons::PENCIL_SIMPLE)
+                                    .accent(ShredderAccent::Blue)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    chrome.left_panel_open = true;
+                                    chrome.renaming_entity = Some(target_e);
+                                    chrome.rename_buf = obj.name.clone();
+                                    chrome.rename_focus_requested = true;
+                                }
+                                if ShredderPillButton::new("Isolate")
+                                    .icon(icons::FUNNEL)
+                                    .accent(ShredderAccent::Blue)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    cad_actions.push(CadObjectAction::Isolate(target_e));
+                                }
+                                if ShredderPillButton::new("Delete")
+                                    .icon(icons::TRASH)
+                                    .accent(ShredderAccent::Red)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    cad_actions.push(CadObjectAction::Delete(target_e));
+                                }
+                            });
+
+                            shredder_divider(ui);
+
+                            let mut host = PropertyPickerHost {
+                                color_picker: &mut chrome.color_picker,
+                                color_picker_target: &mut chrome.color_picker_target,
+                                color_picker_prev_override: &mut chrome.color_picker_prev_override,
+                                mat_expanded: &mut chrome.inspector_mat_expanded,
+                                mat_search: &mut chrome.inspector_mat_search,
+                            };
+                            render_object_property_sections(
+                                ui,
+                                "insp",
+                                target_e,
+                                &mut obj,
+                                display,
+                                global_material,
+                                mat_previews,
+                                &mut host,
+                            );
+                        });
+                } else {
+                    // Empty Selection: Scene Overview & Quick Creation
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Inspector")
+                                .font(text_font(14.5))
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (col_rect, col_resp) =
+                                ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                            if col_resp.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(
+                                    col_rect,
+                                    CornerRadius::from(6.0),
+                                    pal.surface_hover,
+                                );
+                            }
+                            let col_tint = if col_resp.hovered() {
+                                pal.accent_primary
+                            } else {
+                                pal.text_muted
+                            };
+                            let col_g = ui.painter().layout_no_wrap(
+                                icons::CARET_RIGHT.to_owned(),
+                                icon_font(13.0),
+                                col_tint,
+                            );
+                            ui.painter().galley(
+                                col_rect.center() - col_g.size() * 0.5,
+                                col_g,
+                                col_tint,
+                            );
+                            if col_resp.on_hover_text("Collapse Inspector").clicked() {
+                                chrome.right_panel_open = false;
+                            }
+                        });
+                    });
+
+                    shredder_divider(ui);
+
+                    ui.label(
+                        egui::RichText::new("SCENE OVERVIEW")
+                            .font(text_font(11.0))
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    for (label, count) in [
+                        ("Total Objects", total_count),
+                        ("Solids & Surfaces", solid_count),
+                        ("Parametric Sketches", sketch_count),
+                        ("Datum Planes", plane_count),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .font(text_font(12.5))
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{count}"))
+                                            .font(text_font(12.5))
+                                            .color(pal.text_muted),
+                                    );
+                                },
+                            );
+                        });
+                    }
+
+                    shredder_divider(ui);
+
+                    ui.label(
+                        egui::RichText::new("GLOBAL LOOKDEV")
+                            .font(text_font(11.0))
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    ui.horizontal(|ui| {
+                        let (sp_rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                        paint_material_sphere_preview(
+                            ui,
+                            sp_rect.center(),
+                            9.0,
+                            global_material,
+                            mat_previews,
+                        );
+                        ui.label(
+                            egui::RichText::new(global_material.name())
+                                .font(text_font(12.5))
+                                .color(pal.text_primary),
+                        );
+                    });
+                    if let Some(h) = hdri_state {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("HDRI")
+                                    .font(text_font(12.0))
+                                    .color(pal.text_muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(h.active_display_name())
+                                            .font(text_font(12.0))
+                                            .color(pal.text_primary),
+                                    );
+                                },
+                            );
+                        });
+                    }
+
+                    shredder_divider(ui);
+
+                    ui.label(
+                        egui::RichText::new("QUICK ACTIONS")
+                            .font(text_font(11.0))
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        if ShredderPillButton::new("New Sketch")
+                            .icon(icons::BEZIER_CURVE)
+                            .accent(ShredderAccent::Green)
+                            .height(28.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+                            if let Some(ref mut t) = tool_opt {
+                                t.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                t.requested_sketch_subtool =
+                                    Some(crate::cad_tools::SketchSubtool::Draw);
+                                t.switch_mode_requested =
+                                    Some(crate::cad_tools::BottomToolMode::Sketch);
+                            }
+                        }
+                        if ShredderPillButton::new("Datum Plane")
+                            .icon(icons::PARALLELOGRAM)
+                            .accent(ShredderAccent::Blue)
+                            .height(28.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+                            if let Some(ref mut t) = tool_opt {
+                                t.workspace_mode = WORKSPACE_MODE_SKETCH;
+                                t.switch_mode_requested =
+                                    Some(crate::cad_tools::BottomToolMode::Plane);
+                            }
+                        }
+                        if ShredderPillButton::new("Show All")
+                            .icon(icons::EYE)
+                            .accent(ShredderAccent::Blue)
+                            .height(28.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            cad_actions.push(CadObjectAction::ShowAll);
+                        }
+                        if ShredderPillButton::new("Frame Scene")
+                            .icon(icons::FRAME_CORNERS)
+                            .accent(ShredderAccent::Blue)
+                            .height(28.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            cam_state.frame_cube();
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Select an object in the viewport or Scene Objects list to inspect material, display, edge, and vertex overrides.",
+                        )
+                        .font(text_font(11.5))
+                        .color(pal.text_muted),
+                    );
+                }
+            });
+        });
+}
+
+fn ctx_menu_action_row(
+    ui: &mut egui::Ui,
+    pal: &crate::ui::ShredderPalette,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    icon: &str,
+    label: &str,
+    accent: ShredderAccent,
+) -> egui::Response {
+    let row_h = 30.0_f32;
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let t = ui.ctx().animate_bool_with_time(
+        Id::new(("ctx_act_row", id_salt)),
+        resp.hovered(),
+        0.10,
+    );
+    let hover_bg = accent.color_in(pal);
+    let bg = lerp_color(Color32::TRANSPARENT, hover_bg, t);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::from(metrics::ITEM_RADIUS), bg);
+
+    let idle_fg = match accent {
+        ShredderAccent::Red => pal.accent_red,
+        ShredderAccent::Green => pal.accent_green,
+        _ => pal.text_primary,
+    };
+    let fg = lerp_color(idle_fg, accent.foreground_in(pal), t);
+    let ic_g = ui
+        .painter()
+        .layout_no_wrap(icon.to_owned(), icon_font(14.5), fg);
+    ui.painter().galley(
+        pos2(rect.left() + 10.0, rect.center().y - ic_g.size().y * 0.5),
+        ic_g,
+        fg,
+    );
+    let tx_g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), text_font(12.5), fg);
+    ui.painter().galley(
+        pos2(rect.left() + 34.0, rect.center().y - tx_g.size().y * 0.5),
+        tx_g,
+        fg,
+    );
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_object_context_menu(
+    ctx: &egui::Context,
+    chrome: &mut WindowChromeState,
     cad_objects: &mut Query<(
         Entity,
         &mut CadSceneObject,
@@ -2517,8 +4675,8 @@ fn render_object_context_menu(
     };
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if chrome.context_menu_mat_expanded {
-            chrome.context_menu_mat_expanded = false;
+        if chrome.context_menu_mirror_expanded {
+            chrome.context_menu_mirror_expanded = false;
         } else {
             chrome.context_menu_entity = None;
             return None;
@@ -2527,12 +4685,12 @@ fn render_object_context_menu(
 
     let pal = active_palette(ctx);
     let vp = ctx.viewport_rect();
-    let menu_w = 348.0;
-    let max_h = (vp.height() - 48.0).clamp(240.0, 590.0);
-    let est_h = if chrome.context_menu_mat_expanded {
-        max_h
+    let menu_w = 264.0_f32;
+    let max_h = (vp.height() - 48.0).clamp(240.0, 520.0);
+    let est_h = if chrome.context_menu_mirror_expanded {
+        440.0_f32.min(max_h)
     } else {
-        480.0_f32.min(max_h)
+        360.0_f32.min(max_h)
     };
     let pos = pos2(
         chrome
@@ -2548,7 +4706,7 @@ fn render_object_context_menu(
     let frame = egui::Frame::NONE
         .fill(pal.surface)
         .corner_radius(CornerRadius::from(metrics::MENU_RADIUS))
-        .inner_margin(egui::Margin::same(12))
+        .inner_margin(egui::Margin::same(10))
         .stroke(Stroke::NONE);
 
     let mut close_menu = false;
@@ -2557,295 +4715,322 @@ fn render_object_context_menu(
         .fixed_pos(pos)
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
-                let inner_w = menu_w - 24.0;
+                let inner_w = menu_w - 20.0;
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 4.0;
 
-                egui::ScrollArea::vertical()
-                    .id_salt(("ctx_menu_scroll", target_entity))
-                    .max_height(max_h - 24.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let content_frame = egui::Frame::NONE.inner_margin(egui::Margin {
-                            left: 0,
-                            right: 12,
-                            top: 0,
-                            bottom: 2,
-                        });
-                        content_frame.show(ui, |ui| {
-                            let row_content_w = (inner_w - 12.0).max(240.0);
-                            ui.set_min_width(row_content_w);
-                            ui.set_max_width(row_content_w);
-                            ui.spacing_mut().item_spacing.y = 7.0;
+                // 1. Header: Object identity
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(obj.kind.icon())
+                            .font(icon_font(15.5))
+                            .color(pal.accent_primary),
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(obj.name.clone())
+                                    .font(text_font(13.0))
+                                    .strong()
+                                    .color(pal.text_primary),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {}",
+                                obj.kind.label(),
+                                obj.created_label()
+                            ))
+                            .font(text_font(10.0))
+                            .color(pal.text_muted),
+                        );
+                    });
+                });
 
-                        // Header: Object kind icon, name, meta, Reset Overrides
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(obj.kind.icon())
-                                    .font(icon_font(16.0))
-                                    .color(pal.accent_primary),
-                            );
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(
-                                    egui::RichText::new(obj.name.clone())
-                                        .font(text_font(14.0))
-                                        .strong()
-                                        .color(pal.text_primary),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} · {}",
-                                        obj.kind.label(),
-                                        obj.created_label()
-                                    ))
-                                    .font(text_font(10.5))
-                                    .color(pal.text_muted),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_space(6.0);
-                                    if obj.has_any_override()
-                                        && ShredderPillButton::new("Reset")
-                                            .icon(icons::ARROW_COUNTER_CLOCKWISE)
+                // Inline Visible / Selectable toggles
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Visible")
+                            .font(text_font(11.5))
+                            .color(pal.text_muted),
+                    );
+                    ShredderSwitch::new(&mut obj.visible).size(20.0).show(ui);
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Selectable")
+                            .font(text_font(11.5))
+                            .color(pal.text_muted),
+                    );
+                    ShredderSwitch::new(&mut obj.selectable)
+                        .size(20.0)
+                        .show(ui);
+                });
+
+                ui.add_space(2.0);
+                shredder_divider(ui);
+                ui.add_space(2.0);
+
+                // 2. Primary CAD Actions
+                if matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane) {
+                    let edit_lbl = if obj.kind == CadObjectKind::Sketch {
+                        "Edit Sketch"
+                    } else {
+                        "Edit Datum Plane"
+                    };
+                    let edit_ic = if obj.kind == CadObjectKind::Sketch {
+                        icons::BEZIER_CURVE
+                    } else {
+                        icons::PARALLELOGRAM
+                    };
+                    if ctx_menu_action_row(
+                        ui,
+                        &pal,
+                        "edit",
+                        edit_ic,
+                        edit_lbl,
+                        ShredderAccent::Green,
+                    )
+                    .clicked()
+                    {
+                        chrome.right_panel_open = true;
+                        chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+                        if let Some(ref mut t) = tool_opt {
+                            t.workspace_mode = WORKSPACE_MODE_SKETCH;
+                            t.edit_entity_requested = Some(target_entity);
+                        }
+                        close_menu = true;
+                    }
+                }
+
+                if ctx_menu_action_row(
+                    ui,
+                    &pal,
+                    "frame",
+                    icons::MAGNIFYING_GLASS_PLUS,
+                    "Frame Object",
+                    ShredderAccent::Blue,
+                )
+                .clicked()
+                {
+                    cad_actions.push(CadObjectAction::Frame(target_entity));
+                    close_menu = true;
+                }
+
+                if ctx_menu_action_row(
+                    ui,
+                    &pal,
+                    "duplicate",
+                    icons::COPY,
+                    "Duplicate",
+                    ShredderAccent::Blue,
+                )
+                .clicked()
+                {
+                    cad_actions.push(CadObjectAction::Duplicate(target_entity));
+                    close_menu = true;
+                }
+
+                if ctx_menu_action_row(
+                    ui,
+                    &pal,
+                    "rename",
+                    icons::PENCIL_SIMPLE,
+                    "Rename",
+                    ShredderAccent::Blue,
+                )
+                .clicked()
+                {
+                    chrome.left_panel_open = true;
+                    chrome.renaming_entity = Some(target_entity);
+                    chrome.rename_buf = obj.name.clone();
+                    chrome.rename_focus_requested = true;
+                    close_menu = true;
+                }
+
+                if obj.kind == CadObjectKind::Sketch {
+                    let mirror_lbl = if chrome.context_menu_mirror_expanded {
+                        "Mirror Sketch  ▲"
+                    } else {
+                        "Mirror Sketch..."
+                    };
+                    if ctx_menu_action_row(
+                        ui,
+                        &pal,
+                        "mirror",
+                        icons::PARALLELOGRAM,
+                        mirror_lbl,
+                        ShredderAccent::Blue,
+                    )
+                    .clicked()
+                    {
+                        chrome.context_menu_mirror_expanded = !chrome.context_menu_mirror_expanded;
+                    }
+                    if chrome.context_menu_mirror_expanded {
+                        egui::Frame::NONE
+                            .fill(pal.card_bottom)
+                            .corner_radius(CornerRadius::from(10.0))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_min_width((inner_w - 16.0).max(160.0));
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                let mut plane_specs: Vec<(String, crate::cad_sketch::MirrorPlaneSpec)> = vec![
+                                    ("XY".to_owned(), crate::cad_sketch::MirrorPlaneSpec::XY),
+                                    ("YZ".to_owned(), crate::cad_sketch::MirrorPlaneSpec::YZ),
+                                    ("XZ".to_owned(), crate::cad_sketch::MirrorPlaneSpec::XZ),
+                                ];
+                                for (pname, pdata) in &ctx_planes {
+                                    let (o, _, _, n) = pdata.world_axes();
+                                    plane_specs.push((
+                                        pname.clone(),
+                                        crate::cad_sketch::MirrorPlaneSpec::CustomPlane {
+                                            plane_name: pname.clone(),
+                                            origin: o.to_array(),
+                                            normal: n.to_array(),
+                                            plane_uid: (pdata.uid != 0).then_some(pdata.uid),
+                                        },
+                                    ));
+                                }
+                                let max_pi = plane_specs.len().saturating_sub(1);
+                                if chrome.context_menu_mirror_plane_idx > max_pi {
+                                    chrome.context_menu_mirror_plane_idx = 0;
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                    for (idx, (lbl, _)) in plane_specs.iter().enumerate() {
+                                        if ShredderPillButton::new(lbl)
                                             .accent(ShredderAccent::Blue)
-                                            .height(26.0)
+                                            .selected(chrome.context_menu_mirror_plane_idx == idx)
+                                            .height(24.0)
                                             .show(ui)
                                             .clicked()
-                                    {
-                                        obj.reset_overrides();
+                                        {
+                                            chrome.context_menu_mirror_plane_idx = idx;
+                                        }
                                     }
-                                },
-                            );
-                        });
-
-                        crate::ui::shredder_divider(ui);
-
-                        // Selectable & Visibility toggles
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Visible")
-                                    .font(text_font(12.5))
-                                    .color(pal.text_primary),
-                            );
-                            ShredderSwitch::new(&mut obj.visible)
-                                .size(22.0)
-                                .show(ui);
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new("Selectable")
-                                    .font(text_font(12.5))
-                                    .color(pal.text_primary),
-                            );
-                            ShredderSwitch::new(&mut obj.selectable)
-                                .size(22.0)
-                                .show(ui);
-                        });
-
-                        // CAD Quick Actions: two clean non-overlapping pill rows
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            if matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane)
-                                && ShredderPillButton::new(if obj.kind == CadObjectKind::Sketch {
-                                    "Edit Sketch"
-                                } else {
-                                    "Edit Plane"
-                                })
-                                .icon(if obj.kind == CadObjectKind::Sketch {
-                                    icons::BEZIER_CURVE
-                                } else {
-                                    icons::PARALLELOGRAM
-                                })
-                                .accent(ShredderAccent::Green)
-                                .height(28.0)
-                                .show(ui)
-                                .clicked()
-                            {
-                                chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
-                                if let Some(ref mut t) = tool_opt {
-                                    t.workspace_mode = WORKSPACE_MODE_SKETCH;
-                                    t.edit_entity_requested = Some(target_entity);
-                                }
-                                close_menu = true;
-                            }
-                            if ShredderPillButton::new("Frame")
-                                .icon(icons::MAGNIFYING_GLASS_PLUS)
-                                .accent(ShredderAccent::Blue)
-                                .height(28.0)
-                                .show(ui)
-                                .clicked()
-                            {
-                                cad_actions.push(CadObjectAction::Frame(target_entity));
-                            }
-                            if ShredderPillButton::new("Duplicate")
-                                .icon(icons::COPY)
-                                .accent(ShredderAccent::Blue)
-                                .height(28.0)
-                                .show(ui)
-                                .clicked()
-                            {
-                                cad_actions.push(CadObjectAction::Duplicate(target_entity));
-                                close_menu = true;
-                            }
-                            if ShredderPillButton::new("Rename")
-                                .icon(icons::PENCIL_SIMPLE)
-                                .accent(ShredderAccent::Blue)
-                                .height(28.0)
-                                .show(ui)
-                                .clicked()
-                            {
-                                chrome.renaming_entity = Some(target_entity);
-                                chrome.rename_buf = obj.name.clone();
-                                chrome.rename_focus_requested = true;
-                                close_menu = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if ShredderPillButton::new("Isolate")
-                                .icon(icons::FUNNEL)
-                                .accent(ShredderAccent::Blue)
-                                .height(28.0)
-                                .show(ui)
-                                .clicked()
-                            {
-                                cad_actions.push(CadObjectAction::Isolate(target_entity));
-                            }
-                            if ShredderPillButton::new("Show All")
-                                .icon(icons::EYE)
-                                .accent(ShredderAccent::Blue)
-                                .height(28.0)
-                                .show(ui)
-                                .clicked()
-                            {
-                                cad_actions.push(CadObjectAction::ShowAll);
-                            }
-                            if ShredderPillButton::new("Delete")
-                                .icon(icons::TRASH)
-                                .accent(ShredderAccent::Red)
-                                .height(28.0)
-                                .show(ui)
-                                .clicked()
-                            {
-                                cad_actions.push(CadObjectAction::Delete(target_entity));
-                                close_menu = true;
-                            }
-                        });
-
-                        if obj.kind == CadObjectKind::Sketch {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if ShredderPillButton::new("Mirror Sketch...")
-                                    .icon(icons::PARALLELOGRAM)
-                                    .accent(ShredderAccent::Blue)
-                                    .selected(chrome.context_menu_mirror_expanded)
-                                    .height(26.0)
-                                    .show(ui)
-                                    .clicked()
-                                {
-                                    chrome.context_menu_mirror_expanded =
-                                        !chrome.context_menu_mirror_expanded;
-                                }
+                                });
+                                ui.horizontal(|ui| {
+                                    ShredderCheckbox::new(
+                                        &mut chrome.context_menu_mirror_dependent,
+                                        "Dependent",
+                                    )
+                                    .box_size(16.0)
+                                    .show(ui);
+                                    if ShredderPillButton::new("Create")
+                                        .icon(icons::CHECK)
+                                        .accent(ShredderAccent::Green)
+                                        .height(24.0)
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        let (_, spec) = plane_specs
+                                            [chrome.context_menu_mirror_plane_idx]
+                                            .clone();
+                                        cad_actions.push(CadObjectAction::CreateMirrorSketch {
+                                            source: Some(target_entity),
+                                            plane: spec,
+                                            dependent: chrome.context_menu_mirror_dependent,
+                                        });
+                                        chrome.context_menu_mirror_expanded = false;
+                                        close_menu = true;
+                                    }
+                                });
                             });
-                            if chrome.context_menu_mirror_expanded {
-                                egui::Frame::NONE
-                                    .fill(pal.card_bottom)
-                                    .corner_radius(CornerRadius::from(10.0))
-                                    .inner_margin(egui::Margin::same(8))
-                                    .show(ui, |ui| {
-                                        let inner_w = (row_content_w - 16.0).max(160.0);
-                                        ui.set_min_width(inner_w);
-                                        ui.spacing_mut().item_spacing.y = 6.0;
-                                        let mut plane_specs: Vec<(String, crate::cad_sketch::MirrorPlaneSpec)> = vec![
-                                            ("XY Plane".to_owned(), crate::cad_sketch::MirrorPlaneSpec::XY),
-                                            ("YZ Plane".to_owned(), crate::cad_sketch::MirrorPlaneSpec::YZ),
-                                            ("XZ Plane".to_owned(), crate::cad_sketch::MirrorPlaneSpec::XZ),
-                                        ];
-                                        for (pname, pdata) in &ctx_planes {
-                                            let (o, _, _, n) = pdata.world_axes();
-                                            plane_specs.push((
-                                                format!("Plane · {pname}"),
-                                                crate::cad_sketch::MirrorPlaneSpec::CustomPlane {
-                                                    plane_name: pname.clone(),
-                                                    origin: o.to_array(),
-                                                    normal: n.to_array(),
-                                                    plane_uid: (pdata.uid != 0).then_some(pdata.uid),
-                                                },
-                                            ));
-                                        }
-                                        let max_pi = plane_specs.len().saturating_sub(1);
-                                        if chrome.context_menu_mirror_plane_idx > max_pi {
-                                            chrome.context_menu_mirror_plane_idx = 0;
-                                        }
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                                            for (idx, (lbl, _)) in plane_specs.iter().enumerate() {
-                                                if ShredderPillButton::new(lbl)
-                                                    .accent(ShredderAccent::Blue)
-                                                    .selected(chrome.context_menu_mirror_plane_idx == idx)
-                                                    .height(24.0)
-                                                    .show(ui)
-                                                    .clicked()
-                                                {
-                                                    chrome.context_menu_mirror_plane_idx = idx;
-                                                }
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ShredderCheckbox::new(
-                                                &mut chrome.context_menu_mirror_dependent,
-                                                "Dependent",
-                                            )
-                                            .box_size(16.0)
-                                            .show(ui);
-                                            if ShredderPillButton::new("Create Mirror")
-                                                .icon(icons::CHECK)
-                                                .accent(ShredderAccent::Green)
-                                                .height(24.0)
-                                                .show(ui)
-                                                .clicked()
-                                            {
-                                                let (_, spec) = plane_specs
-                                                    [chrome.context_menu_mirror_plane_idx]
-                                                    .clone();
-                                                cad_actions.push(
-                                                    CadObjectAction::CreateMirrorSketch {
-                                                        source: Some(target_entity),
-                                                        plane: spec,
-                                                        dependent: chrome.context_menu_mirror_dependent,
-                                                    },
-                                                );
-                                                chrome.context_menu_mirror_expanded = false;
-                                                close_menu = true;
-                                            }
-                                        });
-                                    });
-                            }
-                        }
+                    }
+                }
 
-                        crate::ui::shredder_divider(ui);
+                ui.add_space(2.0);
+                shredder_divider(ui);
+                ui.add_space(2.0);
 
-                        let mut host = PropertyPickerHost {
-                            color_picker: &mut chrome.color_picker,
-                            color_picker_target: &mut chrome.color_picker_target,
-                            color_picker_prev_override: &mut chrome.color_picker_prev_override,
-                            mat_expanded: &mut chrome.context_menu_mat_expanded,
-                            mat_search: &mut chrome.context_menu_mat_search,
-                        };
-                        render_object_property_sections(
-                            ui,
-                            "ctx",
-                            target_entity,
-                            &mut obj,
-                            display,
-                            global_material,
-                            mat_previews,
-                            &mut host,
-                        );
-                        });
-                    });
+                // 3. Visibility
+                if ctx_menu_action_row(
+                    ui,
+                    &pal,
+                    "isolate",
+                    icons::FUNNEL,
+                    "Isolate Object",
+                    ShredderAccent::Blue,
+                )
+                .clicked()
+                {
+                    cad_actions.push(CadObjectAction::Isolate(target_entity));
+                    close_menu = true;
+                }
+                if ctx_menu_action_row(
+                    ui,
+                    &pal,
+                    "show_all",
+                    icons::EYE,
+                    "Show All Objects",
+                    ShredderAccent::Blue,
+                )
+                .clicked()
+                {
+                    cad_actions.push(CadObjectAction::ShowAll);
+                    close_menu = true;
+                }
+
+                ui.add_space(2.0);
+                shredder_divider(ui);
+                ui.add_space(2.0);
+
+                // 4. Inspector & Appearance
+                if ctx_menu_action_row(
+                    ui,
+                    &pal,
+                    "inspect",
+                    icons::PALETTE,
+                    "Inspect Properties",
+                    ShredderAccent::Blue,
+                )
+                .clicked()
+                {
+                    cad_actions.push(CadObjectAction::SelectOnly(Some(target_entity)));
+                    chrome.zen_mode = false;
+                    chrome.right_panel_open = true;
+                    chrome.workspace_mode = WORKSPACE_MODE_OBSERVE;
+                    if let Some(ref mut t) = tool_opt {
+                        t.workspace_mode = WORKSPACE_MODE_OBSERVE;
+                    }
+                    close_menu = true;
+                }
+                if obj.has_any_override()
+                    && ctx_menu_action_row(
+                        ui,
+                        &pal,
+                        "reset_ov",
+                        icons::ARROW_COUNTER_CLOCKWISE,
+                        "Reset Overrides",
+                        ShredderAccent::Blue,
+                    )
+                    .clicked()
+                {
+                    obj.reset_overrides();
+                    close_menu = true;
+                }
+
+                ui.add_space(2.0);
+                shredder_divider(ui);
+                ui.add_space(2.0);
+
+                // 5. Danger
+                if ctx_menu_action_row(
+                    ui,
+                    &pal,
+                    "delete",
+                    icons::TRASH,
+                    "Delete Object",
+                    ShredderAccent::Red,
+                )
+                .clicked()
+                {
+                    cad_actions.push(CadObjectAction::Delete(target_entity));
+                    close_menu = true;
+                }
             });
         });
 
@@ -2916,13 +5101,13 @@ mod tests {
                         &mut actions,
                         None,
                     );
-                    let (area_rect, search_rect) = res.expect("directory rendered");
+                    let (area_rect, list_rect) = res.expect("directory rendered");
                     assert!(
-                        search_rect.left() >= left_rect.left() + 20.0
-                            && search_rect.right() <= left_rect.right() - 20.0
-                            && search_rect.top() >= left_rect.top() + 50.0
-                            && search_rect.bottom() <= left_rect.bottom() - 20.0,
-                        "search_rect {search_rect:?} lacked margins inside left_rect {left_rect:?}"
+                        list_rect.left() >= left_rect.left() + 18.0
+                            && list_rect.right() <= left_rect.right() - 18.0
+                            && list_rect.top() >= left_rect.top() + 36.0
+                            && list_rect.bottom() <= left_rect.bottom() - 18.0,
+                        "list_rect {list_rect:?} lacked margins inside left_rect {left_rect:?}"
                     );
                     assert!(
                         area_rect.bottom() <= left_rect.bottom(),

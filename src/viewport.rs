@@ -1105,12 +1105,29 @@ fn animate_viewport_camera(
         redraw.write(RequestRedraw);
     }
 
-    if let Some((o, u, v, n)) = tool
-        .as_deref_mut()
-        .and_then(|t| t.pending_align_to_plane.take())
-    {
-        cam_state.align_to_plane(o, u, v, n);
-        redraw.write(RequestRedraw);
+    if let Some(t) = tool.as_deref_mut() {
+        if let Some((o, u, v, n)) = t.pending_align_to_plane.take() {
+            if t.saved_3d_camera_pose.is_none() {
+                t.saved_3d_camera_pose = Some((
+                    cam_state.target_orientation,
+                    cam_state.target_pivot,
+                    cam_state.target_distance,
+                    cam_state.orthographic,
+                ));
+            }
+            cam_state.orthographic = true;
+            cam_state.align_to_plane(o, u, v, n);
+            redraw.write(RequestRedraw);
+        } else if t.pending_restore_3d_camera {
+            t.pending_restore_3d_camera = false;
+            if let Some((orient, pivot, dist, ortho)) = t.saved_3d_camera_pose.take() {
+                cam_state.target_orientation = orient;
+                cam_state.target_pivot = pivot;
+                cam_state.target_distance = dist;
+                cam_state.orthographic = ortho;
+                redraw.write(RequestRedraw);
+            }
+        }
     }
 
     let dt = time.delta_secs().clamp(1e-4, 0.05);
