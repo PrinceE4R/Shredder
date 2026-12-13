@@ -42,6 +42,10 @@ pub const MAX_ZOOM_DISTANCE: f32 = 1e6;
 #[derive(Default, Reflect, GizmoConfigGroup)]
 pub struct SketchDraftGizmoGroup;
 
+/// Always-on-top gizmo group for Setup Mode 3D Move/Rotate/Scale gizmos and calibration rulers.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+pub struct SetupGizmoGroup;
+
 pub struct ShredderViewportPlugin;
 
 impl Plugin for ShredderViewportPlugin {
@@ -56,6 +60,7 @@ impl Plugin for ShredderViewportPlugin {
 
         app.add_plugins(MaterialPlugin::<ThinGridMaterial>::default())
             .init_gizmo_group::<SketchDraftGizmoGroup>()
+            .init_gizmo_group::<SetupGizmoGroup>()
             .init_resource::<ViewportCameraState>()
             .init_resource::<ViewportDisplayState>()
             .init_resource::<GlobalMaterialState>()
@@ -819,6 +824,10 @@ fn setup_viewport_scene(
     let (draft_cfg, _) = gizmo_store.config_mut::<SketchDraftGizmoGroup>();
     draft_cfg.line.width = 1.6;
     draft_cfg.line.joints = GizmoLineJoint::Round(6);
+    let (setup_cfg, _) = gizmo_store.config_mut::<SetupGizmoGroup>();
+    setup_cfg.line.width = 2.6;
+    setup_cfg.line.joints = GizmoLineJoint::Round(6);
+    setup_cfg.depth_bias = -1.0;
 
     // Soft studio ambient light
     commands.insert_resource(GlobalAmbientLight {
@@ -1727,8 +1736,8 @@ fn handle_cad_object_actions(
     mut obj_query: Query<(
         Entity,
         &mut CadSceneObject,
-        &CadTopology,
-        &CadObjectOverlays,
+        Option<&CadTopology>,
+        Option<&CadObjectOverlays>,
         &Transform,
         &GlobalTransform,
     )>,
@@ -1742,11 +1751,15 @@ fn handle_cad_object_actions(
     for action in actions {
         match action {
             CadObjectAction::Frame(target) => {
-                if let Ok((_, _, topo, _, _, gtf)) = obj_query.get(target) {
+                if let Ok((_, _, topo_opt, _, _, gtf)) = obj_query.get(target) {
                     let (scale, _, _) = gtf.to_scale_rotation_translation();
-                    let world_center = gtf.to_matrix().transform_point3(topo.bounds_center);
                     let max_s = scale.x.abs().max(scale.y.abs()).max(scale.z.abs()).max(0.1);
-                    cam_state.frame_bounds(world_center, topo.bounds_radius * max_s);
+                    if let Some(topo) = topo_opt {
+                        let world_center = gtf.to_matrix().transform_point3(topo.bounds_center);
+                        cam_state.frame_bounds(world_center, topo.bounds_radius * max_s);
+                    } else {
+                        cam_state.frame_bounds(gtf.translation(), 2.5 * max_s);
+                    }
                     redraw.write(RequestRedraw);
                 }
             }
@@ -2225,7 +2238,12 @@ fn sync_cad_objects_and_overlays(
             ),
             cam_up_pad: Vec4::new(cam_up.x, cam_up.y, cam_up.z, max_mip),
             env_params: Vec4::new(1.0, env_rot, env_exp, has_env),
-            time_params: Vec4::new(if is_holo { elapsed_secs } else { 0.0 }, 1.0, 0.0, 0.0),
+            time_params: Vec4::new(
+                if is_holo { elapsed_secs } else { 0.0 },
+                1.0,
+                0.0,
+                if theme.light_mode { 1.0 } else { 0.0 },
+            ),
         };
         let needs_mat_write = assets.cad_materials.get(&cad_mat_h.0).is_some_and(|cur| {
             cur.uniform.cam_pos_ortho != next_u.cam_pos_ortho

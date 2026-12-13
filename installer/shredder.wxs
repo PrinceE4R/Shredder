@@ -1,0 +1,58 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="SHREDDER"
+    Manufacturer="Shredder Software"
+    Version="27.1.0"
+    UpgradeCode="8A6E4F1D-9C2B-4B73-A1E5-7D3B9F0C4218"
+    Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="ShredderIcon.ico" SourceFile="installer\shredder.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ShredderIcon.ico" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="SHREDDER">
+        <Directory Id="AssetsFolder" Name="assets" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="SHREDDER" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="MainApplication" Title="SHREDDER" Level="1">
+      <Component Id="MainExecutable" Directory="INSTALLFOLDER" Guid="C2B8D17A-3F92-4E6A-95C4-1B7E82D6A041">
+        <File Id="ShredderExe" Source="target\release\shredder.exe" KeyPath="yes" />
+      </Component>
+
+      <Files Directory="AssetsFolder" Include="..\assets\**" />
+
+      <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="E49F1C20-5B3A-4D7E-8A12-9C6D4F0E3B57">
+        <Shortcut
+          Id="ApplicationStartMenuShortcut"
+          Name="SHREDDER"
+          Description="SHREDDER CAD"
+          Target="[INSTALLFOLDER]shredder.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="ShredderIcon.ico" />
+        <RemoveFolder Id="CleanUpShortCut" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\ShredderSoftware\SHREDDER" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="F73A8E12-6C4D-4B91-A20E-5D8C1F3B7A64">
+        <Shortcut
+          Id="ApplicationDesktopShortcut"
+          Name="SHREDDER"
+          Description="SHREDDER CAD"
+          Target="[INSTALLFOLDER]shredder.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="ShredderIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\ShredderSoftware\SHREDDER" Name="desktop_shortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

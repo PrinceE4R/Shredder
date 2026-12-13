@@ -3647,6 +3647,8 @@ pub struct WrappedDatumPreview {
     pub plane_grid_curves: Vec<Vec<Vec3>>,
     /// Wrapped preview curves of every hosted sketch curve.
     pub sketch_curves: Vec<(Vec<Vec3>, Vec<Vec3>, bool)>,
+    /// Indices of sharp corner vertices in each corresponding `sketch_curves` polyline.
+    pub sketch_sharp_corners: Vec<Vec<usize>>,
     /// Surface anchor point where the Datum Plane center touches the target surface.
     pub anchor_world: Option<Vec3>,
 }
@@ -3745,7 +3747,9 @@ pub fn compute_wrap_datum_plane_to_surface(
         out.plane_grid_curves.push(line);
     }
 
-    // 3. Wrap every evaluated curve of every sketch hosted on this Datum Plane
+    // 3. Wrap every evaluated curve of every sketch hosted on this Datum Plane,
+    //    preserving exact sharp corner vertices and subdividing long straight edges so
+    //    sharp-edged sketches stay crisp while conforming smoothly to curved surfaces.
     for sk in hosted_sketches {
         let entries = sk.evaluated_segments_with_options(p_n, 0.012, false);
         for entry in entries {
@@ -3758,15 +3762,76 @@ pub fn compute_wrap_datum_plane_to_surface(
                     .first()
                     .zip(entry.polyline.last())
                     .is_some_and(|(a, b)| a.distance(*b) < 1e-3);
-            let mut w_pts = Vec::with_capacity(entry.polyline.len());
-            let mut w_nrms = Vec::with_capacity(entry.polyline.len());
-            for &pt in &entry.polyline {
+
+            // Clean consecutive duplicate vertices on the source Datum Plane
+            let raw_end = if closed {
+                entry.polyline.len() - 1
+            } else {
+                entry.polyline.len()
+            };
+            let mut clean: Vec<Vec3> = Vec::with_capacity(raw_end);
+            for &pt in &entry.polyline[..raw_end] {
+                if clean.last().is_none_or(|prev| prev.distance(pt) > 1e-5) {
+                    clean.push(pt);
+                }
+            }
+            if clean.len() < 2 {
+                continue;
+            }
+
+            // Detect sharp corners on the flat Datum Plane before surface wrapping (~23 deg)
+            let m = clean.len();
+            let mut is_corner = vec![false; m];
+            for i in 0..m {
+                if !closed && (i == 0 || i + 1 == m) {
+                    is_corner[i] = true;
+                    continue;
+                }
+                let prev = clean[(i + m - 1) % m];
+                let curr = clean[i];
+                let next = clean[(i + 1) % m];
+                let d_in = (curr - prev).normalize_or_zero();
+                let d_out = (next - curr).normalize_or_zero();
+                if d_in.length_squared() > 0.5 && d_out.length_squared() > 0.5 && d_in.dot(d_out) < 0.92 {
+                    is_corner[i] = true;
+                }
+            }
+
+            // Subdivide long straight edges so sharp polygons conform to curved surfaces
+            let mut dense: Vec<Vec3> = Vec::with_capacity(m * 2);
+            let mut sharp_indices: Vec<usize> = Vec::new();
+            let seg_count = if closed { m } else { m - 1 };
+            for i in 0..seg_count {
+                let a = clean[i];
+                let b = clean[(i + 1) % m];
+                if is_corner[i] {
+                    sharp_indices.push(dense.len());
+                }
+                dense.push(a);
+                let len = a.distance(b);
+                let subs = ((len / 0.14).ceil() as usize).clamp(1, 24);
+                for s in 1..subs {
+                    let t = s as f32 / subs as f32;
+                    dense.push(a.lerp(b, t));
+                }
+            }
+            if !closed {
+                sharp_indices.push(dense.len());
+                dense.push(clean[m - 1]);
+            } else if let Some(&first) = dense.first() {
+                dense.push(first);
+            }
+
+            let mut w_pts = Vec::with_capacity(dense.len());
+            let mut w_nrms = Vec::with_capacity(dense.len());
+            for &pt in &dense {
                 let (wp, wn) = wrap_point(pt);
                 w_pts.push(wp);
                 w_nrms.push(wn);
             }
             if w_pts.len() >= 2 {
                 out.sketch_curves.push((w_pts, w_nrms, closed));
+                out.sketch_sharp_corners.push(sharp_indices);
             }
         }
     }
@@ -3775,39 +3840,164 @@ pub fn compute_wrap_datum_plane_to_surface(
 }
 
 /// Converts a `WrappedDatumPreview` into a single clean 3D Fit-Point Bezier `SketchData`
-/// containing all smoothly wrapped curves (plus wrapped Datum Plane border if sketches are empty).
+/// containing all smoothly wrapped curves while keeping sharp corners razor-sharp
+/// (plus wrapped Datum Plane border if sketches are empty).
 pub fn build_sketch_from_wrapped_datum(preview: &WrappedDatumPreview) -> Option<SketchData> {
     let mut sketch = SketchData {
         support: SketchPlaneSupport::None3D,
         ..Default::default()
     };
 
-    let mut append_curve = |pts: &[Vec3], closed: bool| {
+    let mut append_curve = |pts: &[Vec3], closed: bool, sharp_corners: &[usize]| {
         if pts.len() < 2 {
             return;
         }
-        // Compact adaptive knot sampling for smooth, editable fit-point Bezier curves
-        let stride = (pts.len() / 16).max(1);
-        let mut fit_pts: Vec<Vec3> = Vec::new();
         let last_idx = if closed && pts.len() >= 3 && pts[0].distance(*pts.last().unwrap()) < 1e-3 {
             pts.len() - 1
         } else {
             pts.len()
         };
-        let mut k = 0usize;
-        while k < last_idx {
-            if fit_pts.last().is_none_or(|prev| prev.distance(pts[k]) > 1e-4) {
-                fit_pts.push(pts[k]);
+        if last_idx < 2 {
+            return;
+        }
+
+        // Collect sorted unique sharp corner anchors within [0..last_idx]
+        let mut anchors: Vec<usize> = sharp_corners
+            .iter()
+            .copied()
+            .filter(|&idx| idx < last_idx)
+            .collect();
+        anchors.sort_unstable();
+        anchors.dedup();
+
+        // Helper: measure max perpendicular deviation of a span from its straight chord
+        let span_max_dev = |span_indices: &[usize]| -> f32 {
+            if span_indices.len() <= 2 {
+                return 0.0;
             }
-            k += stride;
+            let a = pts[span_indices[0]];
+            let b = pts[*span_indices.last().unwrap()];
+            let ab = b - a;
+            let ab_len2 = ab.length_squared();
+            let mut max_d = 0.0_f32;
+            for &idx in &span_indices[1..span_indices.len() - 1] {
+                let p = pts[idx];
+                let d = if ab_len2 > 1e-10 {
+                    let t = ((p - a).dot(ab) / ab_len2).clamp(0.0, 1.0);
+                    p.distance(a + ab * t)
+                } else {
+                    p.distance(a)
+                };
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+            max_d
+        };
+
+        let mut fit_pts: Vec<Vec3> = Vec::new();
+        let mut fit_is_corner: Vec<bool> = Vec::new();
+
+        let has_sharp = if closed {
+            anchors.len() >= 2
+        } else {
+            anchors.iter().any(|&a| a > 0 && a + 1 < last_idx)
+                || (anchors.contains(&0) && anchors.contains(&(last_idx - 1)) && anchors.len() == 2)
+        };
+
+        if has_sharp {
+            // Walk span-by-span between consecutive sharp corners so every corner is preserved
+            // exactly and straight spans stay minimal straight segments.
+            let span_pairs: Vec<Vec<usize>> = if closed {
+                let mut pairs = Vec::with_capacity(anchors.len());
+                for ci in 0..anchors.len() {
+                    let s = anchors[ci];
+                    let e = anchors[(ci + 1) % anchors.len()];
+                    let mut idxs = Vec::new();
+                    let mut cur = s;
+                    loop {
+                        idxs.push(cur);
+                        if cur == e && idxs.len() > 1 {
+                            break;
+                        }
+                        cur = (cur + 1) % last_idx;
+                        if idxs.len() > last_idx + 1 {
+                            break;
+                        }
+                    }
+                    pairs.push(idxs);
+                }
+                pairs
+            } else {
+                let mut stops = anchors.clone();
+                if stops.first().copied() != Some(0) {
+                    stops.insert(0, 0);
+                }
+                if stops.last().copied() != Some(last_idx - 1) {
+                    stops.push(last_idx - 1);
+                }
+                stops
+                    .windows(2)
+                    .map(|w| (w[0]..=w[1]).collect::<Vec<usize>>())
+                    .collect()
+            };
+
+            for (si, span) in span_pairs.iter().enumerate() {
+                if span.len() < 2 {
+                    continue;
+                }
+                let start_pt = pts[span[0]];
+                let end_pt = pts[*span.last().unwrap()];
+                let chord = start_pt.distance(end_pt);
+                let is_straight = span_max_dev(span) < (chord * 0.002).max(1.5e-3);
+
+                if si == 0 {
+                    fit_pts.push(start_pt);
+                    fit_is_corner.push(true);
+                }
+                if !is_straight && span.len() > 2 {
+                    let stride = (span.len() / 8).max(1);
+                    let mut k = stride;
+                    while k + 1 < span.len() {
+                        let p = pts[span[k]];
+                        if fit_pts.last().is_none_or(|prev| prev.distance(p) > 1e-4)
+                            && p.distance(end_pt) > 1e-4
+                        {
+                            fit_pts.push(p);
+                            fit_is_corner.push(false);
+                        }
+                        k += stride;
+                    }
+                }
+                let is_closing_back = closed && si + 1 == span_pairs.len();
+                if !is_closing_back
+                    && fit_pts.last().is_none_or(|prev| prev.distance(end_pt) > 1e-4)
+                {
+                    fit_pts.push(end_pt);
+                    fit_is_corner.push(true);
+                }
+            }
+        } else {
+            // Smooth curve with no sharp corners: compact adaptive knot sampling
+            let stride = (last_idx / 16).max(1);
+            let mut k = 0usize;
+            while k < last_idx {
+                if fit_pts.last().is_none_or(|prev| prev.distance(pts[k]) > 1e-4) {
+                    fit_pts.push(pts[k]);
+                    fit_is_corner.push(false);
+                }
+                k += stride;
+            }
+            if !closed
+                && fit_pts
+                    .last()
+                    .is_none_or(|prev| prev.distance(pts[last_idx - 1]) > 1e-4)
+            {
+                fit_pts.push(pts[last_idx - 1]);
+                fit_is_corner.push(false);
+            }
         }
-        if !closed
-            && fit_pts
-                .last()
-                .is_none_or(|prev| prev.distance(pts[last_idx - 1]) > 1e-4)
-        {
-            fit_pts.push(pts[last_idx - 1]);
-        }
+
         if fit_pts.len() < 2 {
             return;
         }
@@ -3816,29 +4006,55 @@ pub fn build_sketch_from_wrapped_datum(preview: &WrappedDatumPreview) -> Option<
         let mut handles = Vec::with_capacity(n);
         for i in 0..n {
             let p = fit_pts[i];
-            let prev = if i > 0 {
-                fit_pts[i - 1]
-            } else if closed {
-                fit_pts[n - 1]
-            } else {
-                p
-            };
-            let next = if i + 1 < n {
-                fit_pts[i + 1]
-            } else if closed {
-                fit_pts[0]
-            } else {
-                p
-            };
-            let tang = (next - prev) * (1.0 / 6.0);
+            let has_prev = i > 0 || closed;
+            let has_next = i + 1 < n || closed;
+            let prev_idx = if i > 0 { i - 1 } else { n - 1 };
+            let next_idx = if i + 1 < n { i + 1 } else { 0 };
+            let prev = if has_prev { fit_pts[prev_idx] } else { p };
+            let next = if has_next { fit_pts[next_idx] } else { p };
+
+            let d_in = (p - prev).normalize_or_zero();
+            let d_out = (next - p).normalize_or_zero();
+            let sharp_3d = has_prev
+                && has_next
+                && d_in.length_squared() > 0.5
+                && d_out.length_squared() > 0.5
+                && d_in.dot(d_out) < 0.90;
+            let is_corner_pt = fit_is_corner.get(i).copied().unwrap_or(false) || sharp_3d;
+
             let pidx = sketch.add_point(p);
             pt_indices.push(pidx);
-            handles.push(PointBezierHandle {
-                point_idx: pidx,
-                mode: BezierHandleMode::Auto,
-                in_offset: (-tang).to_array(),
-                out_offset: tang.to_array(),
-            });
+
+            if is_corner_pt {
+                // Keep sharp corners crisp! Straight corner-to-corner spans use zero handles;
+                // curved spans entering/leaving a corner use one-sided tangents that never round the corner.
+                let prev_is_corner = has_prev && fit_is_corner.get(prev_idx).copied().unwrap_or(false);
+                let next_is_corner = has_next && fit_is_corner.get(next_idx).copied().unwrap_or(false);
+                let in_off = if !has_prev || prev_is_corner {
+                    Vec3::ZERO
+                } else {
+                    (prev - p) * (1.0 / 3.0)
+                };
+                let out_off = if !has_next || next_is_corner {
+                    Vec3::ZERO
+                } else {
+                    (next - p) * (1.0 / 3.0)
+                };
+                handles.push(PointBezierHandle {
+                    point_idx: pidx,
+                    mode: BezierHandleMode::Free,
+                    in_offset: in_off.to_array(),
+                    out_offset: out_off.to_array(),
+                });
+            } else {
+                let tang = (next - prev) * (1.0 / 6.0);
+                handles.push(PointBezierHandle {
+                    point_idx: pidx,
+                    mode: BezierHandleMode::Auto,
+                    in_offset: (-tang).to_array(),
+                    out_offset: tang.to_array(),
+                });
+            }
         }
         let id = sketch.alloc_id();
         sketch.segments.push(CurveSegment {
@@ -3859,8 +4075,13 @@ pub fn build_sketch_from_wrapped_datum(preview: &WrappedDatumPreview) -> Option<
     };
 
     if !preview.sketch_curves.is_empty() {
-        for (pts, _, closed) in &preview.sketch_curves {
-            append_curve(pts, *closed);
+        for (idx, (pts, _, closed)) in preview.sketch_curves.iter().enumerate() {
+            let corners = preview
+                .sketch_sharp_corners
+                .get(idx)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            append_curve(pts, *closed, corners);
         }
     } else if preview.plane_grid_curves.len() >= 10 {
         // If the Datum Plane had no sketches yet, wrap its outer border so user still gets a curve!
@@ -3868,10 +4089,10 @@ pub fn build_sketch_from_wrapped_datum(preview: &WrappedDatumPreview) -> Option<
         let bot = &preview.plane_grid_curves[0];
         let left = &preview.plane_grid_curves[5];
         let right = &preview.plane_grid_curves[9];
-        append_curve(top, false);
-        append_curve(bot, false);
-        append_curve(left, false);
-        append_curve(right, false);
+        append_curve(top, false, &[]);
+        append_curve(bot, false, &[]);
+        append_curve(left, false, &[]);
+        append_curve(right, false, &[]);
     }
 
     (!sketch.segments.is_empty()).then_some(sketch)

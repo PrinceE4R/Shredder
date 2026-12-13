@@ -4150,10 +4150,8 @@ pub fn solve_variational_quad_surface(
     // Step 3: True Multi-Order G1 / G2 / G3 / G4 / G5 cross-boundary derivative constraints on all 4 sides
     let fair_norm = (0.28 + fairness.max(0.05)).max(0.2);
     let g1_weight_base = 12.0 / fair_norm;
-    let g2_weight_base = 2.4 / fair_norm;
-    let g3_weight_base = 0.28 / fair_norm;
-    let g4_weight_base = 0.035 / fair_norm;
-    let g5_weight_base = 0.005 / fair_norm;
+    let g2_weight_base = 2.0 / fair_norm;
+    let g3_weight_base = 0.22 / fair_norm;
     let n_tan_samples = 15usize;
 
     let apply_side_ribbon = |h_mat: &mut [Vec<f64>],
@@ -4162,10 +4160,10 @@ pub fn solve_variational_quad_surface(
                              rib: &EdgeRibbonSpec,
                              boundary_cps: &[Vec<DVec3>]| {
         let ord = rib.continuity.order();
-        if ord == 0 {
+        if ord == 0 || rib.inward_tangent_curve.is_none() {
             return;
         }
-        let eff_ten = (rib.tension.clamp(0.25, 2.2) * 0.82).min(1.55);
+        let eff_ten = (rib.tension.clamp(0.2, 1.8) * 0.68).min(1.05);
         // Side mapping: 0 => v=0 (+v), 1 => u=1 (-u), 2 => v=1 (-v), 3 => u=0 (+u)
         let is_v_cross = side_idx == 0 || side_idx == 2;
         let sign_odd = if side_idx == 0 || side_idx == 3 { 1.0 } else { -1.0 };
@@ -4182,8 +4180,6 @@ pub fn solve_variational_quad_surface(
             let (du1, dv1) = if is_v_cross { (0, 1) } else { (1, 0) };
             let (du2, dv2) = if is_v_cross { (0, 2) } else { (2, 0) };
             let (du3, dv3) = if is_v_cross { (0, 3) } else { (3, 0) };
-            let (du4, dv4) = if is_v_cross { (0, 4) } else { (4, 0) };
-            let (du5, dv5) = if is_v_cross { (0, 5) } else { (5, 0) };
 
             let scale = span_len * eff_ten;
 
@@ -4192,7 +4188,7 @@ pub fn solve_variational_quad_surface(
                 let dir = tc.evaluate(s).normalize_or(DVec3::ZERO);
                 if dir.length_sq() > 0.5 {
                     let target_d1 = dir * (scale * sign_odd);
-                    let w1_eff = g1_weight_base * (1.0 + 0.15 * (ord.saturating_sub(1)) as f64) * win;
+                    let w1_eff = g1_weight_base * (1.0 + 0.12 * (ord.saturating_sub(1)) as f64) * win;
                     add_linear_constraint(
                         h_mat,
                         rhs,
@@ -4207,19 +4203,15 @@ pub fn solve_variational_quad_surface(
                 }
             }
 
-            // G2+: 2nd cross-boundary derivative (curvature continuity)
-            if ord >= 2 {
-                let target_d2 = if let Some(ref cc) = rib.inward_curvature_curve {
-                    let raw = cc.evaluate(s);
-                    // Clamp extreme curvature spikes for Class-A stability
-                    let max_curv = 8.0 / span_len.max(0.05);
-                    let len = raw.length();
-                    let clamped = if len > max_curv { raw * (max_curv / len) } else { raw };
-                    clamped * (scale * scale)
-                } else {
-                    DVec3::ZERO
-                };
-                let w2_mult = if rib.inward_curvature_curve.is_some() { 1.0 } else { 0.35 };
+            // G2+: 2nd cross-boundary derivative (only when parent curvature is actually available)
+            if ord >= 2
+                && let Some(ref cc) = rib.inward_curvature_curve
+            {
+                let raw = cc.evaluate(s);
+                let max_curv = 2.5 / span_len.max(0.05);
+                let len = raw.length();
+                let clamped = if len > max_curv { raw * (max_curv / len) } else { raw };
+                let target_d2 = clamped * (scale * scale);
                 add_linear_constraint(
                     h_mat,
                     rhs,
@@ -4228,23 +4220,21 @@ pub fn solve_variational_quad_surface(
                     du2,
                     dv2,
                     target_d2,
-                    g2_weight_base * w2_mult * win,
+                    g2_weight_base * win,
                     boundary_cps,
                 );
             }
 
-            // G3+: 3rd cross-boundary derivative (rate of curvature / torsion continuity)
-            if ord >= 3 {
-                let target_d3 = if let Some(ref jc) = rib.inward_jerk_curve {
-                    let raw = jc.evaluate(s);
-                    let max_jerk = 18.0 / (span_len * span_len).max(0.01);
-                    let len = raw.length();
-                    let clamped = if len > max_jerk { raw * (max_jerk / len) } else { raw };
-                    clamped * (scale * scale * scale * sign_odd)
-                } else {
-                    DVec3::ZERO
-                };
-                let w3_mult = if rib.inward_jerk_curve.is_some() { 1.0 } else { 0.45 };
+            // G3+: 3rd cross-boundary derivative (only when parent jerk is actually available)
+            if ord >= 3
+                && let Some(ref jc) = rib.inward_jerk_curve
+            {
+                let raw = jc.evaluate(s);
+                let max_jerk = 5.0 / (span_len * span_len).max(0.01);
+                let len = raw.length();
+                let clamped = if len > max_jerk { raw * (max_jerk / len) } else { raw };
+                let target_d3 = clamped * (scale * scale * scale * sign_odd);
+                let boost3 = if ord >= 4 { 1.25 } else { 1.0 };
                 add_linear_constraint(
                     h_mat,
                     rhs,
@@ -4253,37 +4243,7 @@ pub fn solve_variational_quad_surface(
                     du3,
                     dv3,
                     target_d3,
-                    g3_weight_base * w3_mult * win,
-                    boundary_cps,
-                );
-            }
-
-            // G4+: 4th cross-boundary derivative fairness (eliminates highlight waviness)
-            if ord >= 4 {
-                add_linear_constraint(
-                    h_mat,
-                    rhs,
-                    u_pt,
-                    v_pt,
-                    du4,
-                    dv4,
-                    DVec3::ZERO,
-                    g4_weight_base * win,
-                    boundary_cps,
-                );
-            }
-
-            // G5: 5th cross-boundary derivative ultra-smooth flow
-            if ord >= 5 {
-                add_linear_constraint(
-                    h_mat,
-                    rhs,
-                    u_pt,
-                    v_pt,
-                    du5,
-                    dv5,
-                    DVec3::ZERO,
-                    g5_weight_base * win,
+                    g3_weight_base * boost3 * win,
                     boundary_cps,
                 );
             }
@@ -4824,6 +4784,13 @@ pub fn solve_variational_nsided_surface(
             trim_poly.push(DVec2::new(p.x, p.y));
         }
     }
+    let mut trim_area2 = 0.0_f64;
+    for i in 0..trim_poly.len() {
+        let a = trim_poly[i];
+        let b = trim_poly[(i + 1) % trim_poly.len()];
+        trim_area2 += a.x * b.y - b.x * a.y;
+    }
+    let trim_inward_sign = if trim_area2 >= 0.0 { 1.0 } else { -1.0 };
 
     let dist_to_trim_boundary = |uv: DVec2| -> f64 {
         let m = trim_poly.len();
@@ -5010,6 +4977,26 @@ pub fn solve_variational_nsided_surface(
         let edge_samples = if n <= 6 { 24usize } else if n <= 12 { 16 } else { 12 };
 
         for (ei, te) in trim_edges.iter().enumerate() {
+            // Compute average UV-to-3D metric along this edge to prevent local UV speed spikes
+            let mut metric_sum = 0.0_f64;
+            let mut metric_cnt = 0usize;
+            for k in 1..edge_samples {
+                let s = k as f64 / edge_samples as f64;
+                let uv_ev = te.curve_uv.evaluate_derivatives(s);
+                let c3_ev = te.curve_3d.evaluate_derivatives(s);
+                let t2_len = DVec2::new(uv_ev.d1.x, uv_ev.d1.y).length();
+                let c3_len = c3_ev.d1.length();
+                if t2_len > 1e-6 && c3_len > 1e-6 {
+                    metric_sum += c3_len / t2_len;
+                    metric_cnt += 1;
+                }
+            }
+            let avg_metric = if metric_cnt > 0 {
+                metric_sum / metric_cnt as f64
+            } else {
+                diag
+            };
+
             for k in 0..=edge_samples {
                 let s = k as f64 / edge_samples as f64;
                 let uv3 = te.curve_uv.evaluate(s);
@@ -5028,22 +5015,25 @@ pub fn solve_variational_nsided_surface(
                 if !is_corner {
                     if let Some(rib) = edge_ribbons.get(ei) {
                         let ord = rib.continuity.order();
-                        if ord >= 1 {
+                        if ord >= 1 && rib.inward_tangent_curve.is_some() {
                             let uv_ev = te.curve_uv.evaluate_derivatives(s);
                             let c3_ev = te.curve_3d.evaluate_derivatives(s);
                             let t2 = DVec2::new(uv_ev.d1.x, uv_ev.d1.y);
                             let t2_len = t2.length();
                             let c3_len = c3_ev.d1.length();
                             if t2_len > 1e-6 && c3_len > 1e-6 {
-                                // CCW boundary => left normal (-ty, tx) points INWARD
-                                let n_in = DVec2::new(-t2.y / t2_len, t2.x / t2_len);
-                                let metric = (c3_len / t2_len) * rib.tension.clamp(0.3, 2.0);
+                                // Signed-area-verified inward normal in UV space
+                                let n_in = DVec2::new(-t2.y / t2_len, t2.x / t2_len) * trim_inward_sign;
+                                let local_metric = (c3_len / t2_len)
+                                    .clamp(avg_metric * 0.4, avg_metric * 2.5);
+                                let eff_ten = (rib.tension.clamp(0.2, 1.8) * 0.68).min(1.05);
+                                let metric = local_metric * eff_ten;
                                 let win = (4.0 * s * (1.0 - s)).powf(1.25);
 
                                 if let Some(ref tc) = rib.inward_tangent_curve {
                                     let t_dir = tc.evaluate(s).normalize_or(DVec3::ZERO);
                                     if t_dir.length_sq() > 0.5 {
-                                        let boost = 1.0 + 0.14 * (ord.saturating_sub(1)) as f64;
+                                        let boost = 1.0 + 0.12 * (ord.saturating_sub(1)) as f64;
                                         add_dir_deriv_order_cst(
                                             &mut h_base,
                                             &mut rhs_base,
@@ -5057,17 +5047,14 @@ pub fn solve_variational_nsided_surface(
                                     }
                                 }
 
-                                if ord >= 2 {
-                                    let target_d2 = if let Some(ref cc) = rib.inward_curvature_curve {
-                                        let raw = cc.evaluate(s);
-                                        let max_c = 8.0 / diag.max(0.05);
-                                        let len = raw.length();
-                                        let cl = if len > max_c { raw * (max_c / len) } else { raw };
-                                        cl * (metric * metric)
-                                    } else {
-                                        DVec3::ZERO
-                                    };
-                                    let m2 = if rib.inward_curvature_curve.is_some() { 1.0 } else { 0.35 };
+                                if ord >= 2
+                                    && let Some(ref cc) = rib.inward_curvature_curve
+                                {
+                                    let raw = cc.evaluate(s);
+                                    let max_c = 2.5 / diag.max(0.05);
+                                    let len = raw.length();
+                                    let cl = if len > max_c { raw * (max_c / len) } else { raw };
+                                    let target_d2 = cl * (metric * metric);
                                     add_dir_deriv_order_cst(
                                         &mut h_base,
                                         &mut rhs_base,
@@ -5076,22 +5063,19 @@ pub fn solve_variational_nsided_surface(
                                         n_in,
                                         2,
                                         target_d2,
-                                        w_g2 * m2 * win,
+                                        w_g2 * win,
                                     );
                                 }
 
-                                if ord >= 3 {
-                                    let target_d3 = if let Some(ref jc) = rib.inward_jerk_curve {
-                                        let raw = jc.evaluate(s);
-                                        let max_j = 18.0 / (diag * diag).max(0.01);
-                                        let len = raw.length();
-                                        let cl = if len > max_j { raw * (max_j / len) } else { raw };
-                                        cl * (metric * metric * metric)
-                                    } else {
-                                        DVec3::ZERO
-                                    };
-                                    let m3 = if rib.inward_jerk_curve.is_some() { 1.0 } else { 0.45 };
-                                    let boost3 = if ord >= 4 { 1.5 } else { 1.0 };
+                                if ord >= 3
+                                    && let Some(ref jc) = rib.inward_jerk_curve
+                                {
+                                    let raw = jc.evaluate(s);
+                                    let max_j = 5.0 / (diag * diag).max(0.01);
+                                    let len = raw.length();
+                                    let cl = if len > max_j { raw * (max_j / len) } else { raw };
+                                    let target_d3 = cl * (metric * metric * metric);
+                                    let boost3 = if ord >= 4 { 1.25 } else { 1.0 };
                                     add_dir_deriv_order_cst(
                                         &mut h_base,
                                         &mut rhs_base,
@@ -5100,7 +5084,7 @@ pub fn solve_variational_nsided_surface(
                                         n_in,
                                         3,
                                         target_d3,
-                                        w_g3 * m3 * boost3 * win,
+                                        w_g3 * boost3 * win,
                                     );
                                 }
                             }
@@ -6988,7 +6972,7 @@ fn align_loft_section_to_prev(prev: &ExactNurbsCurve, cur: &ExactNurbsCurve) -> 
     let closed_cur = is_exact_curve_closed(cur);
 
     if closed_prev && closed_cur {
-        let m = 24usize;
+        let m = 48usize;
         let prev_pts: Vec<DVec3> = (0..m).map(|i| prev.evaluate(i as f64 / m as f64)).collect();
         let cur_pts: Vec<DVec3> = (0..m).map(|i| cur.evaluate(i as f64 / m as f64)).collect();
         let mut best_cost = f64::INFINITY;
@@ -7021,7 +7005,7 @@ fn align_loft_section_to_prev(prev: &ExactNurbsCurve, cur: &ExactNurbsCurve) -> 
             };
             aligned_pts.push(cur_pts[idx]);
         }
-        let mut out = ExactNurbsCurve::interpolate_polyline(&aligned_pts, 33);
+        let mut out = ExactNurbsCurve::interpolate_polyline(&aligned_pts, 49);
         out.pin_endpoints(Some(aligned_pts[0]), Some(aligned_pts[0]));
         return out;
     }
@@ -7092,9 +7076,14 @@ fn variational_refine_surface(
     };
 
     // 1. Thin-plate bending energy regularization + gentle anchor toward base surface
+    // Use total V arc-length across sections so closed / U-turn lofts still have accurate span length.
     let mut span_len = 0.0_f64;
     for i in 0..nu {
-        span_len = span_len.max(p_base[i][0].distance(p_base[i][nv - 1]));
+        let mut arc_v = 0.0_f64;
+        for j in 1..nv {
+            arc_v += p_base[i][j - 1].distance(p_base[i][j]);
+        }
+        span_len = span_len.max(arc_v);
     }
     let fair_w = (fairness.clamp(0.05, 1.5)) * 0.25;
     let anchor_w = 0.04;
@@ -7199,22 +7188,31 @@ fn variational_refine_surface(
 
     // 4. Optional start (v=0) & end (v=1) G1..G5 boundary continuity ribbons
     let apply_v_ribbon = |ata: &mut [Vec<f64>], atb: &mut [DVec3], v_edge: f64, sign: f64, rib: &EdgeRibbonSpec| {
-        if rib.continuity.order() < 1 {
+        if rib.continuity.order() < 1 || rib.inward_tangent_curve.is_none() {
             return;
         }
+        let eff_ten = (rib.tension.clamp(0.2, 1.8) * 0.68).min(1.05);
+        let scale = eff_ten * span_len.max(0.1);
         let samples = 19usize;
         for s in 0..samples {
             let u = s as f64 / (samples - 1) as f64;
             if let Some(ref tan_c) = rib.inward_tangent_curve {
-                let target_dv = tan_c.evaluate(u) * (sign * rib.tension.clamp(0.25, 2.0) * span_len.max(0.2));
-                let terms = eval_dv_terms(u, v_edge, 1);
-                add_eq(ata, atb, &terms, target_dv, 280.0);
+                let dir = tan_c.evaluate(u).normalize_or(DVec3::ZERO);
+                if dir.length_sq() > 0.5 {
+                    let target_dv = dir * (sign * scale);
+                    let terms = eval_dv_terms(u, v_edge, 1);
+                    add_eq(ata, atb, &terms, target_dv, 280.0);
+                }
             }
             if rib.continuity.order() >= 2 {
                 if let Some(ref curv_c) = rib.inward_curvature_curve {
-                    let target_d2 = curv_c.evaluate(u) * (rib.tension.clamp(0.25, 2.0) * span_len.max(0.2));
+                    let raw = curv_c.evaluate(u);
+                    let max_curv = 2.5 / span_len.max(0.05);
+                    let len = raw.length();
+                    let clamped = if len > max_curv { raw * (max_curv / len) } else { raw };
+                    let target_d2 = clamped * (scale * scale);
                     let terms = eval_dv_terms(u, v_edge, 2);
-                    add_eq(ata, atb, &terms, target_d2, 95.0);
+                    add_eq(ata, atb, &terms, target_d2, 75.0);
                 }
             }
         }
@@ -7348,6 +7346,12 @@ pub fn solve_multisection_loft_kernel(
     }
     v_params[0] = 0.0;
     v_params[m - 1] = 1.0;
+    // Guarantee strictly increasing V parameters so cubic interpolation matrix is never singular
+    for k in 1..(m - 1) {
+        let min_v = v_params[k - 1] + 1e-4;
+        let max_v = 1.0 - (m - 1 - k) as f64 * 1e-4;
+        v_params[k] = v_params[k].clamp(min_v, max_v.max(min_v));
+    }
 
     // 4. Skin along V (Ruled linear OR Smooth exact cubic B-spline interpolation)
     let base_surf = if !smooth_sections {
@@ -7422,8 +7426,13 @@ pub fn solve_multisection_loft_kernel(
 
     // 5. Apply optional Guide Rails (0..100%), Guide Points, or start/end G1..G5 continuity ribbons!
     let has_rails = guide_rails.iter().any(|(_, inf)| *inf > 1e-4);
-    let has_ribbons = start_ribbon.is_some_and(|r| r.continuity.order() >= 1)
-        || end_ribbon.is_some_and(|r| r.continuity.order() >= 1);
+    let has_ribbons = start_ribbon.is_some_and(|r| {
+        r.continuity.order() >= 1
+            && (r.inward_tangent_curve.is_some() || r.inward_curvature_curve.is_some())
+    }) || end_ribbon.is_some_and(|r| {
+        r.continuity.order() >= 1
+            && (r.inward_tangent_curve.is_some() || r.inward_curvature_curve.is_some())
+    });
     if has_rails || !guide_points.is_empty() || has_ribbons {
         let pinned_v: Vec<(f64, &ExactNurbsCurve)> = v_params
             .iter()

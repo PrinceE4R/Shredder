@@ -169,6 +169,86 @@ impl Default for SerializedSurface {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerializedReferenceImage {
+    pub name: String,
+    pub visible: bool,
+    pub selectable: bool,
+    pub selected: bool,
+    pub created_order: u64,
+    pub asset_key: String,
+    pub texture_name: String,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub width_m: f32,
+    pub height_m: f32,
+    pub lock_aspect: bool,
+    pub opacity: f32,
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: f32,
+}
+
+impl Default for SerializedReferenceImage {
+    fn default() -> Self {
+        Self {
+            name: "Reference Image".to_owned(),
+            visible: true,
+            selectable: true,
+            selected: false,
+            created_order: 0,
+            asset_key: String::new(),
+            texture_name: String::new(),
+            pixel_width: 1,
+            pixel_height: 1,
+            width_m: 4.0,
+            height_m: 4.0,
+            lock_aspect: true,
+            opacity: 0.90,
+            position: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerializedImportedMesh {
+    pub name: String,
+    pub visible: bool,
+    pub selectable: bool,
+    pub selected: bool,
+    pub created_order: u64,
+    pub asset_key: String,
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+    pub uniform_scale: bool,
+}
+
+impl Default for SerializedImportedMesh {
+    fn default() -> Self {
+        Self {
+            name: "Imported Mesh".to_owned(),
+            visible: true,
+            selectable: true,
+            selected: false,
+            created_order: 0,
+            asset_key: String::new(),
+            position: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            uniform_scale: true,
+        }
+    }
+}
+
+pub fn content_hash_u32(bytes: &[u8]) -> u32 {
+    crc32fast::hash(bytes)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SerializedHistoryNode {
@@ -207,6 +287,10 @@ pub struct ShredderProjectFile {
     pub lines: Vec<SerializedSketch>,
     pub planes: Vec<SerializedDatumPlane>,
     pub surfaces: Vec<SerializedSurface>,
+    #[serde(default)]
+    pub reference_images: Vec<SerializedReferenceImage>,
+    #[serde(default)]
+    pub imported_meshes: Vec<SerializedImportedMesh>,
     pub history: Option<SerializedHistoryTree>,
     #[serde(default)]
     pub solid_visibility: BTreeMap<String, bool>,
@@ -223,6 +307,8 @@ impl Default for ShredderProjectFile {
             lines: Vec::new(),
             planes: Vec::new(),
             surfaces: Vec::new(),
+            reference_images: Vec::new(),
+            imported_meshes: Vec::new(),
             history: None,
             solid_visibility: BTreeMap::new(),
         }
@@ -253,6 +339,7 @@ pub fn material_to_key(kind: CadMaterialKind) -> &'static str {
         CadMaterialKind::MeanH => "MeanH",
         CadMaterialKind::ReflectivePolycarbonate => "ReflectivePoly",
         CadMaterialKind::Hologram => "Hologram",
+        CadMaterialKind::LiquidChrome => "LiquidChrome",
     }
 }
 
@@ -272,6 +359,7 @@ pub fn material_from_key(raw: &str) -> CadMaterialKind {
         "MeanH" => CadMaterialKind::MeanH,
         "ReflectivePoly" | "ReflectivePolycarbonate" => CadMaterialKind::ReflectivePolycarbonate,
         "Hologram" => CadMaterialKind::Hologram,
+        "LiquidChrome" => CadMaterialKind::LiquidChrome,
         _ => CadMaterialKind::Default,
     }
 }
@@ -335,6 +423,8 @@ impl ShredderProjectFile {
             lines,
             planes,
             surfaces: Vec::new(),
+            reference_images: Vec::new(),
+            imported_meshes: Vec::new(),
             history: None,
             solid_visibility: BTreeMap::new(),
         }
@@ -347,6 +437,16 @@ impl ShredderProjectFile {
     ) -> Self {
         self.surfaces = surfaces;
         self.history = history;
+        self
+    }
+
+    pub fn with_setup_items(
+        mut self,
+        reference_images: Vec<SerializedReferenceImage>,
+        imported_meshes: Vec<SerializedImportedMesh>,
+    ) -> Self {
+        self.reference_images = reference_images;
+        self.imported_meshes = imported_meshes;
         self
     }
 
@@ -575,10 +675,17 @@ fn write_zip_entries(entries: &[(String, Vec<u8>, bool)]) -> Result<Vec<u8>, Str
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| format!("ZIP entry name too long: {name}"))?;
 
-        let (method, payload, uncomp_len) = if *is_dir || raw_data.is_empty() {
+        let lower_name = name.to_ascii_lowercase();
+        let precompressed = lower_name.ends_with(".png")
+            || lower_name.ends_with(".jpg")
+            || lower_name.ends_with(".jpeg")
+            || lower_name.ends_with(".webp")
+            || lower_name.ends_with(".glb")
+            || lower_name.ends_with(".zip");
+        let (method, payload, uncomp_len) = if *is_dir || raw_data.is_empty() || precompressed {
             (ZIP_METHOD_STORE, raw_data.as_slice().to_vec(), raw_data.len())
         } else {
-            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
             enc.write_all(raw_data)
                 .map_err(|e| format!("Deflate error: {e}"))?;
             let compressed = enc.finish().map_err(|e| format!("Deflate finish error: {e}"))?;

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::math::CompassOctant;
@@ -17,8 +18,10 @@ use crate::backdrop_blur::BlurBackdropTarget;
 use crate::cad_plane::DatumPlaneData;
 use crate::cad_sketch::SketchData;
 use crate::cad_surface::{CadSurfaceData, SurfaceRecipe};
+use crate::cad_io::{EmbeddedTextureData, ImportedMeshPayload};
 use crate::cad_tools::{
-    ActiveToolState, HistoryNodeCategory, PendingProjectLoad, SceneHistory, format_bytes_compact,
+    ActiveToolState, CapturedImportedMesh, CapturedReferenceImage, HistoryNodeCategory,
+    PendingProjectLoad, SceneHistory, format_bytes_compact,
 };
 use crate::cad_tools_ui::{
     render_bottom_tool_bar, render_inline_constraint_editor, render_right_tool_card,
@@ -26,9 +29,10 @@ use crate::cad_tools_ui::{
 };
 use crate::hdri::{GlobalHdriState, HdriAction, HdriActionQueue, HdriPreviewTextures, HdriToastQueue};
 use crate::project_file::{
-    ProjectDialogChannel, ProjectDialogResult, SerializedDatumPlane, SerializedSketch,
-    SerializedSurface, ShredderProjectArchive, ShredderProjectFile, load_project_archive,
-    material_to_key, save_project_archive,
+    ProjectDialogChannel, ProjectDialogResult, SerializedDatumPlane, SerializedImportedMesh,
+    SerializedReferenceImage, SerializedSketch, SerializedSurface, ShredderProjectArchive,
+    ShredderProjectFile, content_hash_u32, load_project_archive, material_to_key,
+    save_project_archive,
 };
 use crate::surface_tools::{SurfaceAction, SurfaceWorkbenchState};
 use crate::surface_ui::{
@@ -550,6 +554,41 @@ pub fn viewport_ui_system(
             .collect();
         sig_rows.sort_by_key(|r| (r.0, r.1.clone()));
         sig_rows.hash(&mut h);
+        let mut setup_sig: Vec<(u64, [u32; 9])> = Vec::new();
+        for (e, img) in tool_params.setup_imgs.iter() {
+            setup_sig.push((
+                e.to_bits(),
+                [
+                    img.width_m.to_bits(),
+                    img.height_m.to_bits(),
+                    img.opacity.to_bits(),
+                    img.position[0].to_bits(),
+                    img.position[1].to_bits(),
+                    img.position[2].to_bits(),
+                    img.rotation_deg[0].to_bits(),
+                    img.rotation_deg[1].to_bits(),
+                    img.scale.to_bits(),
+                ],
+            ));
+        }
+        for (e, im) in tool_params.setup_meshes.iter() {
+            setup_sig.push((
+                e.to_bits(),
+                [
+                    im.position[0].to_bits(),
+                    im.position[1].to_bits(),
+                    im.position[2].to_bits(),
+                    im.rotation_deg[0].to_bits(),
+                    im.rotation_deg[1].to_bits(),
+                    im.rotation_deg[2].to_bits(),
+                    im.scale[0].to_bits(),
+                    im.scale[1].to_bits(),
+                    im.scale[2].to_bits(),
+                ],
+            ));
+        }
+        setup_sig.sort_by_key(|r| r.0);
+        setup_sig.hash(&mut h);
         if let Some(ref hist) = tool_params.history {
             hist.seq_counter.hash(&mut h);
         }
@@ -557,7 +596,11 @@ pub fn viewport_ui_system(
         let load_pending = tool_params
             .load_queue
             .as_ref()
-            .is_some_and(|lq| lq.replace_scene);
+            .is_some_and(|lq| lq.replace_scene)
+            || tool_params
+                .history
+                .as_ref()
+                .is_some_and(|h| h.pending_setup_restore.is_some());
         if !load_pending {
             match chrome.last_clean_scene_sig {
                 None => {
@@ -1563,6 +1606,140 @@ pub fn viewport_ui_system(
                 .history
                 .as_ref()
                 .map(|h| h.to_serialized());
+            let mut assets: BTreeMap<String, Vec<u8>> = chrome_ref
+                .project_assets
+                .iter()
+                .filter(|(k, _)| {
+                    !k.starts_with("images/img_") && !k.starts_with("meshes/mesh_")
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+
+            let mut ref_images: Vec<SerializedReferenceImage> = Vec::new();
+            let mut seen_img_orders: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            for (e, img) in tool_params.setup_imgs.iter() {
+                let Ok((_, obj, _, _, _)) = tool_params.cad_objects.get(e) else {
+                    continue;
+                };
+                if img.texture.png_bytes.is_empty() {
+                    continue;
+                }
+                seen_img_orders.insert(obj.created_order);
+                let crc = content_hash_u32(&img.texture.png_bytes);
+                let asset_key = format!("images/img_{crc:08x}.png");
+                assets
+                    .entry(asset_key.clone())
+                    .or_insert_with(|| img.texture.png_bytes.clone());
+                ref_images.push(SerializedReferenceImage {
+                    name: obj.name.clone(),
+                    visible: obj.visible,
+                    selectable: obj.selectable,
+                    selected: obj.selected,
+                    created_order: obj.created_order,
+                    asset_key,
+                    texture_name: img.texture.name.clone(),
+                    pixel_width: img.pixel_width,
+                    pixel_height: img.pixel_height,
+                    width_m: img.width_m,
+                    height_m: img.height_m,
+                    lock_aspect: img.lock_aspect,
+                    opacity: img.opacity,
+                    position: img.position,
+                    rotation_deg: img.rotation_deg,
+                    scale: img.scale,
+                });
+            }
+            if ref_images.is_empty()
+                && let Some(ref hist) = tool_params.history
+            {
+                for cap in &hist.live_setup_images {
+                    if cap.texture.png_bytes.is_empty()
+                        || !seen_img_orders.insert(cap.obj.created_order)
+                    {
+                        continue;
+                    }
+                    let crc = content_hash_u32(&cap.texture.png_bytes);
+                    let asset_key = format!("images/img_{crc:08x}.png");
+                    assets
+                        .entry(asset_key.clone())
+                        .or_insert_with(|| cap.texture.png_bytes.clone());
+                    ref_images.push(SerializedReferenceImage {
+                        name: cap.obj.name.clone(),
+                        visible: cap.obj.visible,
+                        selectable: cap.obj.selectable,
+                        selected: cap.obj.selected,
+                        created_order: cap.obj.created_order,
+                        asset_key,
+                        texture_name: cap.texture.name.clone(),
+                        pixel_width: cap.pixel_width,
+                        pixel_height: cap.pixel_height,
+                        width_m: cap.width_m,
+                        height_m: cap.height_m,
+                        lock_aspect: cap.lock_aspect,
+                        opacity: cap.opacity,
+                        position: cap.position,
+                        rotation_deg: cap.rotation_deg,
+                        scale: cap.scale,
+                    });
+                }
+            }
+            ref_images.sort_by_key(|r| r.created_order);
+
+            let mut imp_meshes: Vec<SerializedImportedMesh> = Vec::new();
+            let mut seen_mesh_orders: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            for (e, im) in tool_params.setup_meshes.iter() {
+                let Ok((_, obj, _, _, _)) = tool_params.cad_objects.get(e) else {
+                    continue;
+                };
+                let Ok(bytes) = serde_json::to_vec(&*im.payload) else {
+                    continue;
+                };
+                seen_mesh_orders.insert(obj.created_order);
+                let crc = content_hash_u32(&bytes);
+                let asset_key = format!("meshes/mesh_{crc:08x}.json");
+                assets.entry(asset_key.clone()).or_insert(bytes);
+                imp_meshes.push(SerializedImportedMesh {
+                    name: obj.name.clone(),
+                    visible: obj.visible,
+                    selectable: obj.selectable,
+                    selected: obj.selected,
+                    created_order: obj.created_order,
+                    asset_key,
+                    position: im.position,
+                    rotation_deg: im.rotation_deg,
+                    scale: im.scale,
+                    uniform_scale: im.uniform_scale,
+                });
+            }
+            if imp_meshes.is_empty()
+                && let Some(ref hist) = tool_params.history
+            {
+                for cap in &hist.live_setup_meshes {
+                    if !seen_mesh_orders.insert(cap.obj.created_order) {
+                        continue;
+                    }
+                    let Ok(bytes) = serde_json::to_vec(&*cap.payload) else {
+                        continue;
+                    };
+                    let crc = content_hash_u32(&bytes);
+                    let asset_key = format!("meshes/mesh_{crc:08x}.json");
+                    assets.entry(asset_key.clone()).or_insert(bytes);
+                    imp_meshes.push(SerializedImportedMesh {
+                        name: cap.obj.name.clone(),
+                        visible: cap.obj.visible,
+                        selectable: cap.obj.selectable,
+                        selected: cap.obj.selected,
+                        created_order: cap.obj.created_order,
+                        asset_key,
+                        position: cap.position,
+                        rotation_deg: cap.rotation_deg,
+                        scale: cap.scale,
+                        uniform_scale: cap.uniform_scale,
+                    });
+                }
+            }
+            imp_meshes.sort_by_key(|m| m.created_order);
+
             ShredderProjectArchive {
                 project: ShredderProjectFile::capture(
                     &theme_copy,
@@ -1575,8 +1752,9 @@ pub fn viewport_ui_system(
                     planes,
                 )
                 .with_surfaces_and_history(surfaces, history_tree)
+                .with_setup_items(ref_images, imp_meshes)
                 .with_solid_visibility(solid_vis),
-                assets: chrome_ref.project_assets.clone(),
+                assets,
             }
         };
         match action {
@@ -1595,6 +1773,8 @@ pub fn viewport_ui_system(
                     lq.lines.clear();
                     lq.planes.clear();
                     lq.surfaces.clear();
+                    lq.reference_images.clear();
+                    lq.imported_meshes.clear();
                     lq.solid_visibility.clear();
                     lq.history = None;
                     lq.replace_scene = true;
@@ -1627,6 +1807,7 @@ pub fn viewport_ui_system(
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("project.shred");
                             chrome.current_project_path = Some(saved.clone());
+                            chrome.project_assets = archive.assets.clone();
                             chrome.project_dirty = false;
                             chrome.last_clean_scene_sig = None;
                             chrome.toasts.push(
@@ -1690,6 +1871,90 @@ pub fn viewport_ui_system(
                         let _ = save_theme_settings(&theme_copy);
                         apply_theme_state(ctx, &theme_copy);
                         chrome.current_project_path = Some(path.clone());
+                        let mut tex_cache: HashMap<String, Arc<EmbeddedTextureData>> =
+                            HashMap::new();
+                        let mut loaded_ref_imgs: Vec<CapturedReferenceImage> = Vec::new();
+                        for sri in &archive.project.reference_images {
+                            let norm_key = sri
+                                .asset_key
+                                .replace('\\', "/")
+                                .trim_start_matches('/')
+                                .to_owned();
+                            let tex_arc = if let Some(cached) = tex_cache.get(&norm_key) {
+                                Arc::clone(cached)
+                            } else if let Some(png_bytes) = archive
+                                .assets
+                                .get(&sri.asset_key)
+                                .or_else(|| archive.assets.get(&norm_key))
+                            {
+                                let t = Arc::new(EmbeddedTextureData {
+                                    name: sri.texture_name.clone(),
+                                    width: sri.pixel_width,
+                                    height: sri.pixel_height,
+                                    png_bytes: png_bytes.clone(),
+                                });
+                                tex_cache.insert(norm_key, Arc::clone(&t));
+                                t
+                            } else {
+                                continue;
+                            };
+                            let mut obj = CadSceneObject::new(
+                                sri.name.clone(),
+                                CadObjectKind::ReferenceImage,
+                                sri.created_order,
+                            );
+                            obj.visible = sri.visible;
+                            obj.selectable = sri.selectable;
+                            obj.selected = sri.selected;
+                            loaded_ref_imgs.push(CapturedReferenceImage {
+                                obj,
+                                texture: tex_arc,
+                                pixel_width: sri.pixel_width,
+                                pixel_height: sri.pixel_height,
+                                width_m: sri.width_m,
+                                height_m: sri.height_m,
+                                lock_aspect: sri.lock_aspect,
+                                opacity: sri.opacity,
+                                position: sri.position,
+                                rotation_deg: sri.rotation_deg,
+                                scale: sri.scale,
+                            });
+                        }
+
+                        let mut mesh_cache: HashMap<String, Arc<ImportedMeshPayload>> =
+                            HashMap::new();
+                        let mut loaded_imp_meshes: Vec<CapturedImportedMesh> = Vec::new();
+                        for sim in &archive.project.imported_meshes {
+                            let payload_arc = if let Some(cached) = mesh_cache.get(&sim.asset_key) {
+                                Arc::clone(cached)
+                            } else if let Some(json_bytes) = archive.assets.get(&sim.asset_key)
+                                && let Ok(parsed) =
+                                    serde_json::from_slice::<ImportedMeshPayload>(json_bytes)
+                            {
+                                let p = Arc::new(parsed);
+                                mesh_cache.insert(sim.asset_key.clone(), Arc::clone(&p));
+                                p
+                            } else {
+                                continue;
+                            };
+                            let mut obj = CadSceneObject::new(
+                                sim.name.clone(),
+                                CadObjectKind::ImportedMesh,
+                                sim.created_order,
+                            );
+                            obj.visible = sim.visible;
+                            obj.selectable = sim.selectable;
+                            obj.selected = sim.selected;
+                            loaded_imp_meshes.push(CapturedImportedMesh {
+                                obj,
+                                payload: payload_arc,
+                                position: sim.position,
+                                rotation_deg: sim.rotation_deg,
+                                scale: sim.scale,
+                                uniform_scale: sim.uniform_scale,
+                            });
+                        }
+
                         chrome.project_assets = archive.assets;
                         chrome.project_dirty = false;
                         chrome.last_clean_scene_sig = None;
@@ -1697,6 +1962,8 @@ pub fn viewport_ui_system(
                             lq.lines = archive.project.lines.clone();
                             lq.planes = archive.project.planes.clone();
                             lq.surfaces = archive.project.surfaces.clone();
+                            lq.reference_images = loaded_ref_imgs;
+                            lq.imported_meshes = loaded_imp_meshes;
                             lq.solid_visibility = archive.project.solid_visibility.clone();
                             lq.history = archive.project.history.clone();
                             lq.replace_scene = true;
@@ -1731,6 +1998,7 @@ pub fn viewport_ui_system(
                             .and_then(|n| n.to_str())
                             .unwrap_or("project.shred");
                         chrome.current_project_path = Some(saved.clone());
+                        chrome.project_assets = archive.assets;
                         chrome.project_dirty = false;
                         chrome.last_clean_scene_sig = None;
                         chrome.toasts.push(
@@ -2105,7 +2373,7 @@ fn render_top_bar_menus(
                 chrome.toasts.push(
                     &ctx,
                     icons::INFO,
-                    "SHREDDER Surface CAD · v27.1",
+                    "SHREDDER™ - v27.1",
                     ShredderAccent::Blue,
                 );
             }
@@ -4071,19 +4339,11 @@ fn render_scene_objects_directory_items(
                                             chrome.rename_focus_requested = true;
                                         }
                                     } else if body_resp.clicked() {
-                                        if obj.kind.is_setup_only() {
-                                            if chrome.workspace_mode == WORKSPACE_MODE_SETUP
-                                                && let Some(ref mut swb) = setup_wb_opt
-                                            {
-                                                swb.push_action(SetupAction::SelectForEdit(entity));
-                                            }
+                                        let shift = ctx.input(|i| i.modifiers.shift);
+                                        if shift {
+                                            cad_actions.push(CadObjectAction::ToggleSelect(entity));
                                         } else {
-                                            let shift = ctx.input(|i| i.modifiers.shift);
-                                            if shift {
-                                                cad_actions.push(CadObjectAction::ToggleSelect(entity));
-                                            } else {
-                                                cad_actions.push(CadObjectAction::SelectOnly(Some(entity)));
-                                            }
+                                            cad_actions.push(CadObjectAction::SelectOnly(Some(entity)));
                                         }
                                     }
 
@@ -4734,6 +4994,8 @@ fn render_surface_right_card(
                     "Freedom NURBS"
                 } else if wb.tool != crate::surface_tools::SurfaceToolKind::Select {
                     wb.tool.label()
+                } else if selected_surf_entity.is_some() {
+                    "Edit Surface"
                 } else {
                     "Create Surface"
                 };
@@ -4754,7 +5016,14 @@ fn render_surface_right_card(
                 shredder_divider(ui);
 
                 let footer_active = surface_right_panel_footer_active(wb, workspace_mode);
-                let footer_reserve = if footer_active { 74.0 } else { 0.0 };
+                let editing_selected_surf = !footer_active && selected_surf_entity.is_some();
+                let footer_reserve = if footer_active {
+                    88.0
+                } else if editing_selected_surf {
+                    58.0
+                } else {
+                    0.0
+                };
                 let scroll_max_h = (ui.available_height() - footer_reserve).max(90.0);
 
                 egui::ScrollArea::vertical()
@@ -4789,6 +5058,31 @@ fn render_surface_right_card(
 
                 if footer_active {
                     render_surface_right_panel_footer(ui, wb, workspace_mode);
+                } else if editing_selected_surf {
+                    shredder_divider(ui);
+                    ui.add_space(4.0);
+                    let (footer_rect, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), 44.0),
+                        egui::Sense::hover(),
+                    );
+                    let (done_clicked, _) = crate::ui::render_right_panel_confirm_cancel_footer(
+                        ui,
+                        footer_rect,
+                        true,
+                        "Done",
+                        "Finish editing surface & return to Create Surface",
+                        true,
+                        false,
+                        "Cancel",
+                        "",
+                    );
+                    if done_clicked {
+                        if let Some(sel_e) = selected_surf_entity
+                            && let Ok((_, mut obj, _, _, _)) = cad_objects.get_mut(sel_e)
+                        {
+                            obj.selected = false;
+                        }
+                    }
                 }
             });
         });

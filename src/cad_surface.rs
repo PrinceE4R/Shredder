@@ -2880,21 +2880,27 @@ fn build_inward_tangent_curve(
         && cts.len() >= 2
         && cts.iter().any(|v| v.length_squared() > 1e-8)
     {
-        let dpts: Vec<DVec3> = cts.iter().map(|&v| DVec3::from_vec3(v)).collect();
-        let mut tc = ExactNurbsCurve::interpolate_polyline(&dpts, 15);
-        let mid = curve.evaluate(0.5);
-        let to_center = centroid - mid;
-        if tc.evaluate(0.5).dot(to_center) < 0.0 {
-            for cp in &mut tc.control_points {
-                *cp = -*cp;
+        // Normalize each parent cross-tangent to unit length before interpolating so parent
+        // surface parameterization speed never skews tangent direction!
+        let m = cts.len();
+        let mut dpts: Vec<DVec3> = Vec::with_capacity(m);
+        let mut dot_acc = 0.0_f64;
+        for (i, &v) in cts.iter().enumerate() {
+            let s = i as f64 / (m - 1).max(1) as f64;
+            let unit = DVec3::from_vec3(v).normalize_or(DVec3::ZERO);
+            if unit.length_sq() > 0.5 {
+                let to_center = (centroid - curve.evaluate(s)).normalize_or(DVec3::ZERO);
+                dot_acc += unit.dot(to_center);
             }
+            dpts.push(unit);
         }
-        if sign < 0.0 {
-            for cp in &mut tc.control_points {
-                *cp = -*cp;
-            }
+        // Global edge orientation (never flip individual samples mid-edge!)
+        let global_flip = if dot_acc < 0.0 { -1.0_f64 } else { 1.0_f64 };
+        let final_sign = global_flip * sign;
+        for v in &mut dpts {
+            *v = *v * final_sign;
         }
-        return Some(tc);
+        return Some(ExactNurbsCurve::interpolate_polyline(&dpts, 15));
     }
 
     // Plain sketch curve with explicit `-1` flip: synthesize a gentle opposite-side bend ribbon!
@@ -2905,12 +2911,11 @@ fn build_inward_tangent_curve(
             let p = curve.evaluate(s);
             let t_dir = curve.evaluate_derivatives(s).d1.normalize_or(DVec3::X);
             let to_c = centroid - p;
-            let span = to_c.length().max(0.05);
             let in_dir = (to_c - t_dir * to_c.dot(t_dir)).normalize_or(to_c.normalize_or(DVec3::Y));
             let up_arch = t_dir.cross(in_dir).normalize_or(DVec3::Z);
             // Gently arch toward the opposite/flipped side without self-folding
             let flipped_dir = (in_dir * 0.55 - up_arch * 0.83).normalize_or(in_dir);
-            pts.push(flipped_dir * (span * 0.45));
+            pts.push(flipped_dir);
         }
         return Some(ExactNurbsCurve::interpolate_polyline(&pts, 15));
     }
@@ -2918,47 +2923,87 @@ fn build_inward_tangent_curve(
     None
 }
 
-/// Builds optional 2nd-derivative (curvature) ribbon curve from parent surface `cross_curvatures`.
+/// Builds optional geometric 2nd-derivative (normal curvature) ribbon curve from parent surface
+/// `cross_curvatures`, stripping tangential parametric acceleration so non-uniform parent UVs
+/// never induce abnormal bulges!
 fn build_inward_curvature_curve(raw: &SampledCurveWithFrame) -> Option<ExactNurbsCurve> {
     let c2s = raw.cross_curvatures.as_ref()?;
     if c2s.len() < 2 || !c2s.iter().any(|v| v.length_squared() > 1e-8) {
         return None;
     }
     let cts = raw.cross_tangents.as_ref();
+    let norms = raw.surface_normals.as_ref();
     let dpts: Vec<DVec3> = c2s
         .iter()
         .enumerate()
-        .map(|(i, &c2)| {
-            // Normalize by |cross_tangent|^2 so curvature is arc-length parameterized (metric-independent!)
-            let sp2 = cts
+        .map(|(i, &c2_raw)| {
+            let c2 = DVec3::from_vec3(c2_raw);
+            let t_vec = cts
                 .and_then(|v| v.get(i))
-                .map(|t| (t.length_squared() as f64).max(1e-4))
-                .unwrap_or(1.0);
-            DVec3::from_vec3(c2) / sp2
+                .map(|&t| DVec3::from_vec3(t))
+                .unwrap_or(DVec3::X);
+            let sp2 = t_vec.length_sq().max(1e-4);
+            let t_hat = t_vec.normalize_or(DVec3::ZERO);
+            // Strip tangential parametric acceleration `(c2 · T_hat) * T_hat` so only true geometric
+            // normal curvature is transferred to the child surface!
+            let c2_geom = if let Some(n_raw) = norms.and_then(|v| v.get(i)) {
+                let n_hat = DVec3::from_vec3(*n_raw).normalize_or(DVec3::ZERO);
+                if n_hat.length_sq() > 0.5 {
+                    n_hat * c2.dot(n_hat)
+                } else {
+                    c2 - t_hat * c2.dot(t_hat)
+                }
+            } else {
+                c2 - t_hat * c2.dot(t_hat)
+            };
+            c2_geom / sp2
         })
         .collect();
+    if !dpts.iter().any(|v| v.length_sq() > 1e-10) {
+        return None;
+    }
     Some(ExactNurbsCurve::interpolate_polyline(&dpts, 15))
 }
 
-/// Builds optional 3rd-derivative (jerk / curvature-rate) ribbon curve from parent surface `cross_jerks`.
+/// Builds optional geometric 3rd-derivative (normal curvature-rate / jerk) ribbon curve from parent
+/// surface `cross_jerks`, stripping tangential parametric acceleration.
 fn build_inward_jerk_curve(raw: &SampledCurveWithFrame, tangent_sign: f32) -> Option<ExactNurbsCurve> {
+    if tangent_sign < 0.0 {
+        return None;
+    }
     let c3s = raw.cross_jerks.as_ref()?;
     if c3s.len() < 2 || !c3s.iter().any(|v| v.length_squared() > 1e-8) {
         return None;
     }
-    let sign = if tangent_sign < 0.0 { -1.0_f64 } else { 1.0_f64 };
     let cts = raw.cross_tangents.as_ref();
+    let norms = raw.surface_normals.as_ref();
     let dpts: Vec<DVec3> = c3s
         .iter()
         .enumerate()
-        .map(|(i, &c3)| {
-            let sp = cts
+        .map(|(i, &c3_raw)| {
+            let c3 = DVec3::from_vec3(c3_raw);
+            let t_vec = cts
                 .and_then(|v| v.get(i))
-                .map(|t| (t.length() as f64).max(1e-2))
-                .unwrap_or(1.0);
-            DVec3::from_vec3(c3) * (sign / (sp * sp * sp))
+                .map(|&t| DVec3::from_vec3(t))
+                .unwrap_or(DVec3::X);
+            let sp = t_vec.length().max(1e-2);
+            let t_hat = t_vec.normalize_or(DVec3::ZERO);
+            let c3_geom = if let Some(n_raw) = norms.and_then(|v| v.get(i)) {
+                let n_hat = DVec3::from_vec3(*n_raw).normalize_or(DVec3::ZERO);
+                if n_hat.length_sq() > 0.5 {
+                    n_hat * c3.dot(n_hat)
+                } else {
+                    c3 - t_hat * c3.dot(t_hat)
+                }
+            } else {
+                c3 - t_hat * c3.dot(t_hat)
+            };
+            c3_geom / (sp * sp * sp)
         })
         .collect();
+    if !dpts.iter().any(|v| v.length_sq() > 1e-10) {
+        return None;
+    }
     Some(ExactNurbsCurve::interpolate_polyline(&dpts, 15))
 }
 
@@ -3018,6 +3063,24 @@ pub fn solve_blend_surface(
     let use_ribbon_a = cont_a != ContinuityOrder::G0 && (has_ct_a || sign_a < 0.0);
     let use_ribbon_b = cont_b != ContinuityOrder::G0 && (has_ct_b || sign_b < 0.0);
 
+    // Determine ONE consistent global orientation sign per parent edge (never flip individual
+    // samples mid-edge, which causes twisted S-bulges along curved seams!)
+    let mut dot_a_acc = 0.0_f64;
+    let mut dot_b_acc = 0.0_f64;
+    for i in 0..n_fit {
+        let p0 = DVec3::from_vec3(ca.points[i]);
+        let p1 = DVec3::from_vec3(cb.points[i]);
+        let chord_dir = (p1 - p0).normalize_or(DVec3::X);
+        if let Some(v) = ca.cross_tangents.as_ref().and_then(|c| c.get(i)).filter(|v| v.length_squared() > 1e-8) {
+            dot_a_acc += DVec3::from_vec3(*v).normalize().dot(chord_dir);
+        }
+        if let Some(v) = cb.cross_tangents.as_ref().and_then(|c| c.get(i)).filter(|v| v.length_squared() > 1e-8) {
+            dot_b_acc += DVec3::from_vec3(*v).normalize().dot(-chord_dir);
+        }
+    }
+    let global_flip_a = if dot_a_acc < 0.0 { -1.0_f64 } else { 1.0_f64 };
+    let global_flip_b = if dot_b_acc < 0.0 { -1.0_f64 } else { 1.0_f64 };
+
     let mut ta_pts = Vec::with_capacity(n_fit);
     let mut tb_pts = Vec::with_capacity(n_fit);
     let mut normal_acc = DVec3::ZERO;
@@ -3044,10 +3107,7 @@ pub fn solve_blend_surface(
                 .as_ref()
                 .and_then(|v| v.get(i).copied())
                 .filter(|v| v.length_squared() > 1e-8)
-                .map(|v| {
-                    let d = DVec3::from_vec3(v).normalize();
-                    if d.dot(chord_dir) < -0.15 { -d } else { d }
-                })
+                .map(|v| DVec3::from_vec3(v).normalize() * global_flip_a)
                 .unwrap_or(chord_dir);
             if sign_a < 0.0 { -base } else { base }
         } else if sign_a < 0.0 {
@@ -3062,10 +3122,7 @@ pub fn solve_blend_surface(
                 .as_ref()
                 .and_then(|v| v.get(i).copied())
                 .filter(|v| v.length_squared() > 1e-8)
-                .map(|v| {
-                    let d = DVec3::from_vec3(v).normalize();
-                    if d.dot(-chord_dir) < -0.15 { -d } else { d }
-                })
+                .map(|v| DVec3::from_vec3(v).normalize() * global_flip_b)
                 .unwrap_or(-chord_dir);
             if sign_b < 0.0 { -base } else { base }
         } else if sign_b < 0.0 {
@@ -3075,10 +3132,10 @@ pub fn solve_blend_surface(
         };
 
         if align && sign_a > 0.0 && has_ct_a {
-            ta = (ta * 0.72 + chord_dir * 0.28).normalize_or(chord_dir);
+            ta = (ta * 0.82 + chord_dir * 0.18).normalize_or(chord_dir);
         }
         if align && sign_b > 0.0 && has_ct_b {
-            tb_in = (tb_in * 0.72 + (-chord_dir) * 0.28).normalize_or(-chord_dir);
+            tb_in = (tb_in * 0.82 + (-chord_dir) * 0.18).normalize_or(-chord_dir);
         }
 
         ta_pts.push(ta);
@@ -3086,8 +3143,8 @@ pub fn solve_blend_surface(
     }
     avg_chord /= n_fit as f64;
 
-    let ten = (tension as f64).clamp(0.25, 2.2);
-    let handle_ten = (ten * 0.78).min(1.15);
+    let ten = (tension as f64).clamp(0.25, 2.0);
+    let handle_ten = (ten * 0.68).min(1.0);
     let make_side_curve = |p0: DVec3, p1: DVec3, t0: DVec3, t1_in: DVec3| -> ExactNurbsCurve {
         let len = p0.dist(p1);
         if (!use_ribbon_a && !use_ribbon_b) || len < 1e-6 {
@@ -3121,7 +3178,7 @@ pub fn solve_blend_surface(
 
     let ribbons = [
         EdgeRibbonSpec {
-            continuity: if use_ribbon_a || cont_a.order() >= 2 {
+            continuity: if use_ribbon_a {
                 cont_a.to_kernel()
             } else {
                 KernelContinuity::G0
@@ -3132,12 +3189,12 @@ pub fn solve_blend_surface(
             } else {
                 None
             },
-            inward_curvature_curve: if cont_a.order() >= 2 {
+            inward_curvature_curve: if use_ribbon_a && cont_a.order() >= 2 && sign_a > 0.0 {
                 build_inward_curvature_curve(&ca)
             } else {
                 None
             },
-            inward_jerk_curve: if cont_a.order() >= 3 {
+            inward_jerk_curve: if use_ribbon_a && cont_a.order() >= 3 && sign_a > 0.0 {
                 build_inward_jerk_curve(&ca, tangent_signs[0])
             } else {
                 None
@@ -3145,7 +3202,7 @@ pub fn solve_blend_surface(
         },
         EdgeRibbonSpec::default(),
         EdgeRibbonSpec {
-            continuity: if use_ribbon_b || cont_b.order() >= 2 {
+            continuity: if use_ribbon_b {
                 cont_b.to_kernel()
             } else {
                 KernelContinuity::G0
@@ -3156,12 +3213,12 @@ pub fn solve_blend_surface(
             } else {
                 None
             },
-            inward_curvature_curve: if cont_b.order() >= 2 {
+            inward_curvature_curve: if use_ribbon_b && cont_b.order() >= 2 && sign_b > 0.0 {
                 build_inward_curvature_curve(&cb)
             } else {
                 None
             },
-            inward_jerk_curve: if cont_b.order() >= 3 {
+            inward_jerk_curve: if use_ribbon_b && cont_b.order() >= 3 && sign_b > 0.0 {
                 build_inward_jerk_curve(&cb, tangent_signs[1])
             } else {
                 None
@@ -3239,13 +3296,159 @@ fn build_affine_swept_rail(
     c
 }
 
+/// Splits a single closed curve (such as a Rectangle, Polygon, Circle, Ellipse, or Closed Spline
+/// drawn on a Datum Plane) into clean C1-smooth sub-edges:
+/// - If sharp corners are detected (turning angle > ~22 deg), splits at the EXACT corner vertices
+///   so straight/curved sides never suffer cubic-spline oscillation across corners.
+/// - Otherwise (smooth closed loop like Circle/Ellipse), splits into 4 dense equal-arc quarters.
+pub fn split_closed_curve_into_edges(
+    raw: &SampledCurveWithFrame,
+    max_edges: Option<usize>,
+) -> Option<Vec<SampledCurveWithFrame>> {
+    if !raw.is_closed_loop() || raw.points.len() < 4 {
+        return None;
+    }
+    let raw_end = if raw
+        .points
+        .first()
+        .zip(raw.points.last())
+        .is_some_and(|(a, b)| a.distance(*b) < 1e-3)
+    {
+        raw.points.len() - 1
+    } else {
+        raw.points.len()
+    };
+    let mut ring: Vec<Vec3> = Vec::with_capacity(raw_end);
+    for &p in &raw.points[..raw_end] {
+        if ring.last().is_none_or(|prev| prev.distance(p) > 1e-5) {
+            ring.push(p);
+        }
+    }
+    if ring.len() >= 2 && ring[0].distance(*ring.last().unwrap()) <= 1e-5 {
+        ring.pop();
+    }
+    let m = ring.len();
+    if m < 3 {
+        return None;
+    }
+
+    // Detect sharp corners cyclically around the closed loop
+    let mut corners: Vec<usize> = Vec::new();
+    for i in 0..m {
+        let prev = ring[(i + m - 1) % m];
+        let curr = ring[i];
+        let next = ring[(i + 1) % m];
+        let d_in = (curr - prev).normalize_or_zero();
+        let d_out = (next - curr).normalize_or_zero();
+        if d_in.length_squared() > 0.5 && d_out.length_squared() > 0.5 && d_in.dot(d_out) < 0.92 {
+            corners.push(i);
+        }
+    }
+
+    let limit = max_edges.unwrap_or(24);
+    if corners.len() >= 2 && corners.len() <= limit {
+        let k = corners.len();
+        let mut edges = Vec::with_capacity(k);
+        for ci in 0..k {
+            let s = corners[ci];
+            let e = corners[(ci + 1) % k];
+            let mut pts = Vec::new();
+            let mut cur = s;
+            loop {
+                pts.push(ring[cur]);
+                if cur == e && pts.len() > 1 {
+                    break;
+                }
+                cur = (cur + 1) % m;
+                if pts.len() > m + 1 {
+                    break;
+                }
+            }
+            if pts.len() >= 2 {
+                edges.push(SampledCurveWithFrame::from_points(pts));
+            }
+        }
+        if edges.len() >= 2 {
+            return Some(edges);
+        }
+    }
+
+    // Smooth closed loop (Circle / Ellipse / Closed Spline) or > limit corners -> 4 exact quarters
+    let sampled = raw.resample(65);
+    if sampled.points.len() >= 13 {
+        let mut quarters: Vec<SampledCurveWithFrame> = Vec::with_capacity(4);
+        let step = (sampled.points.len() - 1) / 4;
+        for q in 0..4 {
+            let s = q * step;
+            let e = if q == 3 {
+                sampled.points.len() - 1
+            } else {
+                (q + 1) * step
+            };
+            quarters.push(SampledCurveWithFrame::from_points(
+                sampled.points[s..=e].to_vec(),
+            ));
+        }
+        return Some(quarters);
+    }
+    None
+}
+
 /// Exact 1:1 FreeCAD `"Fill boundary 2 to 4"` (`Surface::GeomFillSurface`) solver supporting
-/// 2, 3, or 4 boundary curves on any XY / Datum Plane sketch or surface edge with `Stretch`,
-/// `Coons`, and `Curved` styles!
+/// 1 closed loop or 2, 3, or 4 boundary curves on any XY / Datum Plane sketch or surface edge
+/// with `Stretch`, `Coons`, and `Curved` styles!
 pub fn solve_stretch_surface(
     raw_edges: &[SampledCurveWithFrame],
     fill_style: StretchFillStyle,
 ) -> (NurbsSurface, Option<ExactSurfaceEval>) {
+    if raw_edges.len() == 1 {
+        if let Some(sub_edges) = split_closed_curve_into_edges(&raw_edges[0], None) {
+            // If the closed 2D sketch has >4 exact corners OR is a smooth closed loop (Circle / Ellipse /
+            // Closed Spline, where split_closed_curve_into_edges falls back to 4 arbitrary quarters whose
+            // tangents are continuous across the quarter joins), use the exact trimmed variational N-sided
+            // solver so the filled boundary follows the exact sketch curve with zero corner pinching or
+            // abnormal wavy edges!
+            let is_sharp_poly_2_to_4 = (2..=4).contains(&sub_edges.len()) && {
+                let mut sharp_joins = 0usize;
+                for i in 0..sub_edges.len() {
+                    let a = &sub_edges[i].points;
+                    let b = &sub_edges[(i + 1) % sub_edges.len()].points;
+                    if a.len() >= 2 && b.len() >= 2 {
+                        let d_in = (a[a.len() - 1] - a[a.len() - 2]).normalize_or_zero();
+                        let d_out = (b[1] - b[0]).normalize_or_zero();
+                        if d_in.length_squared() > 0.5 && d_out.length_squared() > 0.5 && d_in.dot(d_out) < 0.92 {
+                            sharp_joins += 1;
+                        }
+                    }
+                }
+                sharp_joins >= 2
+            };
+            if is_sharp_poly_2_to_4 {
+                return solve_stretch_surface(&sub_edges, fill_style);
+            }
+            let curves: Vec<ExactNurbsCurve> = sub_edges
+                .iter()
+                .map(|c| ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37))
+                .collect();
+            let ribbons = vec![EdgeRibbonSpec::default(); curves.len()];
+            let flatness = match fill_style {
+                StretchFillStyle::Stretch => 0.72,
+                StretchFillStyle::Coons => 0.45,
+                StretchFillStyle::Curved => 0.20,
+            };
+            let var_surf = solve_variational_nsided_surface(
+                curves,
+                ribbons,
+                &[],
+                &[],
+                0.35,
+                flatness,
+            );
+            let nurbs = var_surf.to_cad_nurbs();
+            return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
+        }
+        return (NurbsSurface::default_patch(2.0, 2.0), None);
+    }
     if raw_edges.len() < 2 {
         return (NurbsSurface::default_patch(2.0, 2.0), None);
     }
@@ -3828,24 +4031,23 @@ pub fn solve_super_surface(
         return (NurbsSurface::default_patch(2.0, 2.0), None);
     }
 
-    // 1 single closed curve (e.g. Circle / Ellipse / Closed Spline on a Datum Plane!):
-    // Split into 4 smooth quarter edges so it solves cleanly as a Class-A quad patch!
+    // 1 single closed curve (Rectangle / Polygon / Circle / Ellipse / Closed Spline on a Datum Plane):
+    // Split at exact sharp corners (or 4 equal-arc quarters for smooth loops) so edges stay exact & clean!
     if raw_edges.len() == 1 {
-        let sampled = raw_edges[0].resample(49);
-        if sampled.is_closed_loop() && sampled.points.len() >= 13 {
-            let mut quarters: Vec<SampledCurveWithFrame> = Vec::with_capacity(4);
-            let step = (sampled.points.len() - 1) / 4;
-            for q in 0..4 {
-                let s = q * step;
-                let e = if q == 3 { sampled.points.len() - 1 } else { (q + 1) * step };
-                quarters.push(SampledCurveWithFrame::from_points(sampled.points[s..=e].to_vec()));
-            }
-            let c0 = continuities.first().copied().unwrap_or(ContinuityOrder::G1);
+        if let Some(sub_edges) = split_closed_curve_into_edges(&raw_edges[0], Some(24)) {
+            let has_frame = raw_edges[0].surface_normals.is_some();
+            let c0 = if has_frame {
+                continuities.first().copied().unwrap_or(ContinuityOrder::G1)
+            } else {
+                ContinuityOrder::G0
+            };
             let s0 = tangent_signs.first().copied().unwrap_or(1.0);
+            let conts = vec![c0; sub_edges.len()];
+            let signs = vec![s0; sub_edges.len()];
             return solve_super_surface(
-                &quarters,
-                &[c0; 4],
-                &[s0; 4],
+                &sub_edges,
+                &conts,
+                &signs,
                 guide_rails,
                 guide_rail_influences,
                 guide_points,

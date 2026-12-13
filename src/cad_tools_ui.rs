@@ -681,46 +681,19 @@ where
             });
 
             // Fixed symmetric centers ensure Confirm and Cancel NEVER shift or nudge when hovered
-            ui.scope_builder(UiBuilder::new().max_rect(footer_rect), |ui| {
-                ui.set_clip_rect(footer_rect);
-                let btn_h = 36.0;
-                let cy = footer_rect.center().y;
-                let half_span = (footer_rect.width() * 0.25).clamp(44.0, 56.0);
-                let confirm_slot = Rect::from_center_size(
-                    pos2(footer_rect.center().x - half_span, cy),
-                    vec2(btn_h, btn_h),
-                );
-                let cancel_slot = Rect::from_center_size(
-                    pos2(footer_rect.center().x + half_span, cy),
-                    vec2(btn_h, btn_h),
-                );
-
-                ui.scope_builder(UiBuilder::new().max_rect(confirm_slot), |ui| {
-                    if ShredderButton::new(icons::CHECK, "Confirm")
-                        .accent(ShredderAccent::Green)
-                        .expand_mode(ExpandMode::FromCenter)
-                        .height(btn_h)
-                        .tooltip("Save Sketch / Plane")
-                        .show(ui)
-                        .clicked()
-                    {
-                        confirmed = true;
-                    }
-                });
-
-                ui.scope_builder(UiBuilder::new().max_rect(cancel_slot), |ui| {
-                    if ShredderButton::new(icons::X, "Cancel")
-                        .accent(ShredderAccent::Blue)
-                        .expand_mode(ExpandMode::FromCenter)
-                        .height(btn_h)
-                        .tooltip("Discard Active Draft")
-                        .show(ui)
-                        .clicked()
-                    {
-                        cancelled = true;
-                    }
-                });
-            });
+            let (c_ok, c_no) = crate::ui::render_right_panel_confirm_cancel_footer(
+                ui,
+                footer_rect,
+                true,
+                "Confirm",
+                "Save Sketch / Plane",
+                true,
+                true,
+                "Cancel",
+                "Discard Active Draft",
+            );
+            confirmed = c_ok;
+            cancelled = c_no;
         });
 
     (confirmed, cancelled, collapsed)

@@ -11,7 +11,7 @@ pub mod tabs;
 pub mod text_field;
 pub mod theme;
 
-pub use button::{ExpandMode, IsoFaceIcon, ShredderButton, ShredderPillButton};
+pub use button::{ExpandMode, IsoFaceIcon, ShredderButton, ShredderPillButton, render_right_panel_confirm_cancel_footer};
 pub use card::{
     ShredderCard, ShredderDialog, modal_blur_texture, paint_frosted_modal_backdrop,
     set_modal_blur_texture,

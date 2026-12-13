@@ -5286,6 +5286,7 @@ dependencies = [
  "serde_json",
  "tiny-skia",
  "ttf-parser",
+ "winit",
 ]
 
 [[package]]

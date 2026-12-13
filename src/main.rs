@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -79,8 +81,33 @@ fn main() {
         .add_plugins(shredder::setup_tools::ShredderSetupPlugin)
         .insert_resource(ClearColor(init_bg))
         .add_systems(Startup, configure_egui_system)
-        .add_systems(EguiPrimaryContextPass, viewport_ui_system)
-        .run();
+        .add_systems(EguiPrimaryContextPass, viewport_ui_system);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_systems(Startup, set_window_icon);
+
+    app.run();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn set_window_icon(primary: Query<Entity, With<bevy::window::PrimaryWindow>>) {
+    let Ok(entity) = primary.single() else {
+        return;
+    };
+    let png_bytes = include_bytes!("../assets/logos/ShredderLogoGlitched.png");
+    let Ok(img) = image::load_from_memory(png_bytes) else {
+        return;
+    };
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let Ok(icon) = winit::window::Icon::from_rgba(rgba.into_raw(), w, h) else {
+        return;
+    };
+    bevy::winit::WINIT_WINDOWS.with_borrow(|winit_windows| {
+        if let Some(window) = winit_windows.get_window(entity) {
+            window.set_window_icon(Some(icon));
+        }
+    });
 }
 
 fn configure_egui_system(

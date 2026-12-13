@@ -528,7 +528,10 @@ impl SurfaceWorkbenchState {
                 self.picked_edges.len() >= 2
                     || (self.picked_edges.len() == 1 && self.preview_nurbs.is_some())
             }
-            SurfaceToolKind::Stretch => (2..=4).contains(&self.picked_edges.len()),
+            SurfaceToolKind::Stretch => {
+                (2..=4).contains(&self.picked_edges.len())
+                    || (self.picked_edges.len() == 1 && self.preview_nurbs.is_some())
+            }
             SurfaceToolKind::MultisectionLoft => self.picked_edges.len() >= 2,
             SurfaceToolKind::Grid => {
                 self.picked_edges.len() >= 3
@@ -726,10 +729,38 @@ impl SceneEdgeLookup {
                 let fallback_n = sk.support.frame().map(|(_, _, _, n)| n).unwrap_or(Vec3::Z);
                 let entries = sk.evaluated_segments_with_options(fallback_n, 0.008, false);
                 let want = target.to_handle();
-                let entry = entries.into_iter().find(|e| e.target == want && !e.is_construction)?;
+                let local_poly = if let Some(entry) =
+                    entries.into_iter().find(|e| e.target == want && !e.is_construction)
+                {
+                    entry.polyline
+                } else {
+                    // Direct fallback for SplitPiece / nested split curves or targets not in top-level list
+                    let raw_ref = match *target {
+                        SketchCurveTarget::Segment(id) => {
+                            Some(crate::cad_sketch::EdgeTargetRef::Segment(id))
+                        }
+                        SketchCurveTarget::SplitPiece {
+                            split_id,
+                            piece_idx,
+                        } => Some(crate::cad_sketch::EdgeTargetRef::SplitPiece {
+                            split_id,
+                            piece_idx,
+                        }),
+                        SketchCurveTarget::Chain(id) => {
+                            Some(crate::cad_sketch::EdgeTargetRef::Chain(id))
+                        }
+                        SketchCurveTarget::Trim(_) | SketchCurveTarget::Blend(_) => None,
+                    };
+                    let poly = raw_ref
+                        .map(|r| sk.evaluate_target_raw_polyline(r, fallback_n, 0.008))
+                        .unwrap_or_default();
+                    if poly.len() < 2 {
+                        return None;
+                    }
+                    poly
+                };
                 let m = tf.to_matrix();
-                let pts: Vec<Vec3> = entry
-                    .polyline
+                let pts: Vec<Vec3> = local_poly
                     .into_iter()
                     .map(|p| m.transform_point3(p))
                     .collect();
@@ -905,12 +936,15 @@ pub fn evaluate_surface_recipe(
         SurfaceRecipe::Stretch {
             edges, fill_style, ..
         } => {
-            if edges.len() < 2 {
+            if edges.is_empty() {
                 return None;
             }
             let mut curves = Vec::with_capacity(edges.len().min(4));
             for e in edges.iter().take(4) {
                 curves.push(lookup.resolve_edge(&e.source, e.flip)?);
+            }
+            if curves.len() == 1 && !curves[0].is_closed_loop() {
+                return None;
             }
             if heal_gaps && curves.len() >= 3 {
                 heal_small_curve_gaps(&mut curves);
@@ -1129,9 +1163,9 @@ fn pick_visible_surface_edge(
     }
 
     // 2. Visible surface edges (ALL 0..N trim edges of SuperSurfaces / Split halves + 4-sided boundaries)
-    //    Give surface edges a 3.5 px priority bonus over coincident sketch curves so clicking a
-    //    SuperSurface edge reliably picks the surface edge (with full G1/G2 normal frame!).
-    let mut best_surf_dist = best_dist + 3.5;
+    //    Give coincident surface edges a gentle 1.5 px priority bonus over overlapping sketch curves
+    //    without stealing clicks from nearby split curves.
+    let mut best_surf_dist = best_dist + 1.5;
     for (&order, (name, surf, tf, visible)) in &lookup.surfaces {
         if !visible {
             continue;
@@ -1344,7 +1378,7 @@ fn active_recipe_from_workbench(wb: &SurfaceWorkbenchState) -> Option<SurfaceRec
                 flatness: wb.flatness,
             })
         }
-        SurfaceToolKind::Stretch if (2..=4).contains(&wb.picked_edges.len()) => {
+        SurfaceToolKind::Stretch if (1..=4).contains(&wb.picked_edges.len()) => {
             Some(SurfaceRecipe::Stretch {
                 edges: wb.picked_edges.iter().take(4).cloned().collect(),
                 fill_style: wb.stretch_style,
@@ -1464,6 +1498,7 @@ fn capture_snapshot_from_all_objs(
         sketch_draft: tool.sketch_draft.clone(),
         plane_draft: tool.plane_draft.clone(),
         editing_created_order,
+        ..Default::default()
     }
 }
 
@@ -1982,6 +2017,50 @@ fn process_surface_actions_system(
                                     })
                                 },
                             );
+                            let cutter_sketch_planes: Vec<(Vec3, Vec3)> = all_objs
+                                .get(cutter_e)
+                                .ok()
+                                .and_then(|(_, _, tf, sk_opt, _, _, _, _)| {
+                                    sk_opt.map(|sk| {
+                                        let m = tf.to_matrix();
+                                        let mut candidates = Vec::new();
+                                        let (orig_l, _, _, norm_l) = sk
+                                            .support
+                                            .frame()
+                                            .unwrap_or((Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z));
+                                        let entries = sk.evaluated_segments_with_options(norm_l, 0.008, false);
+                                        let mut all_pts: Vec<Vec3> = Vec::new();
+                                        for e in &entries {
+                                            if !e.is_construction {
+                                                for &p in &e.polyline {
+                                                    all_pts.push(m.transform_point3(p));
+                                                }
+                                            }
+                                        }
+                                        let world_n = tf.rotation * norm_l.normalize_or_zero();
+                                        // 1. Extruded plane through curve chord perpendicular to sketch plane (for curves drawn above/on a surface)
+                                        if all_pts.len() >= 2 {
+                                            let p0 = all_pts[0];
+                                            let p1 = all_pts[all_pts.len() - 1];
+                                            let chord = p1 - p0;
+                                            let cut_n = chord.cross(world_n).normalize_or_zero();
+                                            if cut_n.length_squared() > 0.5 {
+                                                candidates.push(((p0 + p1) * 0.5, cut_n));
+                                            }
+                                        }
+                                        // 2. Sketch support plane itself (for curves drawn on an intersecting Datum Plane)
+                                        if world_n.length_squared() > 0.5 {
+                                            let orig_w = if let Some(&first_p) = all_pts.first() {
+                                                first_p
+                                            } else {
+                                                m.transform_point3(orig_l)
+                                            };
+                                            candidates.push((orig_w, world_n));
+                                        }
+                                        candidates
+                                    })
+                                })
+                                .unwrap_or_default();
                             if let Some((t_obj, t_tf, t_sd)) = target_info {
                                 let split_res = if let Some((cid, c_tf, c_sd)) = cutter_surf {
                                     split_cad_surface_by_surface(&t_sd, &t_tf, &c_sd, &c_tf)
@@ -1990,7 +2069,10 @@ fn process_surface_actions_system(
                                     split_cad_surface_by_plane(&t_sd, &t_tf, orig, norm)
                                         .map(|h| (h, None, orig, norm))
                                 } else {
-                                    None
+                                    cutter_sketch_planes.into_iter().find_map(|(orig, norm)| {
+                                        split_cad_surface_by_plane(&t_sd, &t_tf, orig, norm)
+                                            .map(|h| (h, None, orig, norm))
+                                    })
                                 };
                                 if let Some(((var_a, var_b), cutter_order, orig, norm)) = split_res
                                 {
@@ -2832,6 +2914,7 @@ fn capture_snapshot_from_split_queries(
         sketch_draft: tool.sketch_draft.clone(),
         plane_draft: tool.plane_draft.clone(),
         editing_created_order: None,
+        ..Default::default()
     }
 }
 
@@ -3692,53 +3775,81 @@ fn surface_viewport_interaction_system(
             }
         }
         SurfaceToolKind::SplitSurface => {
-            wb.hovered_edge = None;
-            wb.hovered_edge_screen = None;
+            if wb.split_target.is_some() {
+                let hovered = pick_visible_surface_edge(cursor, cam, cam_gtf, &lookup, false)
+                    .filter(|(src, _, _)| matches!(src, SurfaceEdgeSource::SketchCurve { .. }));
+                wb.hovered_edge = hovered;
+                wb.hovered_edge_screen = wb
+                    .hovered_edge
+                    .as_ref()
+                    .map(|(_, _, lbl)| (cursor, lbl.clone()));
+                if wb.hovered_edge.is_some() {
+                    redraw.write(RequestRedraw);
+                }
+            } else {
+                wb.hovered_edge = None;
+                wb.hovered_edge_screen = None;
+            }
             if mouse.just_pressed(MouseButton::Left)
                 && let Some(ray) = ray_opt
             {
-                let mut best_e: Option<(f32, Entity, String)> = None;
-                for (ent, obj, tf, _, _, topo) in surfaces_q.iter() {
-                    if !obj.visible {
-                        continue;
-                    }
-                    if let Some((t, _)) = raycast_surface_mesh(&ray, topo, tf)
-                        && best_e.as_ref().is_none_or(|b| t < b.0)
-                    {
-                        best_e = Some((t, ent, obj.name.clone()));
-                    }
-                }
-                if wb.split_target.is_some() {
-                    for (ent, obj, _, dp) in planes_q.iter() {
+                if wb.split_target.is_some()
+                    && let Some((SurfaceEdgeSource::SketchCurve { sketch_order, .. }, _, lbl)) =
+                        wb.hovered_edge.clone()
+                    && let Some((sk_ent, _, _, _)) = sketches_q
+                        .iter()
+                        .find(|(_, o, _, _)| o.created_order == sketch_order)
+                {
+                    wb.split_cutter = Some(sk_ent);
+                    tool.push_toast(
+                        format!("Cutter: {lbl} — press Enter or Confirm to split"),
+                        ShredderAccent::Green,
+                    );
+                    redraw.write(RequestRedraw);
+                } else {
+                    let mut best_e: Option<(f32, Entity, String)> = None;
+                    for (ent, obj, tf, _, _, topo) in surfaces_q.iter() {
                         if !obj.visible {
                             continue;
                         }
-                        let (orig, rot) = dp.effective_frame();
-                        let n = rot * Vec3::Z;
-                        let denom = ray.direction.dot(n);
-                        if denom.abs() > 1e-4 {
-                            let t = (orig - ray.origin).dot(n) / denom;
-                            if t > 0.0 && best_e.as_ref().is_none_or(|b| t < b.0) {
-                                best_e = Some((t, ent, obj.name.clone()));
+                        if let Some((t, _)) = raycast_surface_mesh(&ray, topo, tf)
+                            && best_e.as_ref().is_none_or(|b| t < b.0)
+                        {
+                            best_e = Some((t, ent, obj.name.clone()));
+                        }
+                    }
+                    if wb.split_target.is_some() {
+                        for (ent, obj, _, dp) in planes_q.iter() {
+                            if !obj.visible {
+                                continue;
+                            }
+                            let (orig, rot) = dp.effective_frame();
+                            let n = rot * Vec3::Z;
+                            let denom = ray.direction.dot(n);
+                            if denom.abs() > 1e-4 {
+                                let t = (orig - ray.origin).dot(n) / denom;
+                                if t > 0.0 && best_e.as_ref().is_none_or(|b| t < b.0) {
+                                    best_e = Some((t, ent, obj.name.clone()));
+                                }
                             }
                         }
                     }
-                }
-                if let Some((_, ent, nm)) = best_e {
-                    if wb.split_target.is_none() {
-                        wb.split_target = Some(ent);
-                        tool.push_toast(
-                            format!("Split target: {nm} — now click cutting surface or plane"),
-                            ShredderAccent::Blue,
-                        );
-                    } else if wb.split_target != Some(ent) {
-                        wb.split_cutter = Some(ent);
-                        tool.push_toast(
-                            format!("Cutter: {nm} — press Enter or Confirm to split"),
-                            ShredderAccent::Green,
-                        );
+                    if let Some((_, ent, nm)) = best_e {
+                        if wb.split_target.is_none() {
+                            wb.split_target = Some(ent);
+                            tool.push_toast(
+                                format!("Split target: {nm} — now click cutting surface, plane, or split curve"),
+                                ShredderAccent::Blue,
+                            );
+                        } else if wb.split_target != Some(ent) {
+                            wb.split_cutter = Some(ent);
+                            tool.push_toast(
+                                format!("Cutter: {nm} — press Enter or Confirm to split"),
+                                ShredderAccent::Green,
+                            );
+                        }
+                        redraw.write(RequestRedraw);
                     }
-                    redraw.write(RequestRedraw);
                 }
             }
         }

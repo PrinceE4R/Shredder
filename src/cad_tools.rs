@@ -2963,9 +2963,37 @@ pub struct CapturedObject {
     pub payload: CapturedPayload,
 }
 
+#[derive(Clone, Debug)]
+pub struct CapturedReferenceImage {
+    pub obj: CadSceneObject,
+    pub texture: std::sync::Arc<crate::cad_io::EmbeddedTextureData>,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub width_m: f32,
+    pub height_m: f32,
+    pub lock_aspect: bool,
+    pub opacity: f32,
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CapturedImportedMesh {
+    pub obj: CadSceneObject,
+    pub payload: std::sync::Arc<crate::cad_io::ImportedMeshPayload>,
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+    pub uniform_scale: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SceneSnapshot {
     pub objects: Vec<CapturedObject>,
+    pub setup_images: Vec<CapturedReferenceImage>,
+    pub setup_meshes: Vec<CapturedImportedMesh>,
+    pub setup_captured: bool,
     pub mode: BottomToolMode,
     pub sketch_draft: Option<SketchDraftSession>,
     pub plane_draft: Option<PlaneDraftSession>,
@@ -3157,7 +3185,35 @@ fn analyze_undo_record(
                     is_plane_draft: true,
                 });
             }
-            let total_objs = snap.objects.len();
+            let n_ref_img = snap.setup_images.len();
+            for ri in &snap.setup_images {
+                let sz = 192 + ri.obj.name.len();
+                total_bytes += sz;
+                entries.push(HistoryObjectEntry {
+                    name: ri.obj.name.clone(),
+                    kind_label: "Reference Image".to_string(),
+                    estimated_bytes: sz,
+                    purged: false,
+                    obj_created_order: Some(ri.obj.created_order),
+                    is_sketch_draft: false,
+                    is_plane_draft: false,
+                });
+            }
+            let n_imp_mesh = snap.setup_meshes.len();
+            for im in &snap.setup_meshes {
+                let sz = 192 + im.obj.name.len();
+                total_bytes += sz;
+                entries.push(HistoryObjectEntry {
+                    name: im.obj.name.clone(),
+                    kind_label: "Imported Mesh".to_string(),
+                    estimated_bytes: sz,
+                    purged: false,
+                    obj_created_order: Some(im.obj.created_order),
+                    is_sketch_draft: false,
+                    is_plane_draft: false,
+                });
+            }
+            let total_objs = snap.objects.len() + n_ref_img + n_imp_mesh;
             let lbl = if let Some(sd) = &snap.sketch_draft {
                 format!("Scene ({total_objs}) + Sketch '{}'", sd.name)
             } else if let Some(pd) = &snap.plane_draft {
@@ -3174,6 +3230,12 @@ fn analyze_undo_record(
                 }
                 if n_plane > 0 {
                     parts.push(format!("{n_plane}P"));
+                }
+                if n_ref_img > 0 {
+                    parts.push(format!("{n_ref_img}I"));
+                }
+                if n_imp_mesh > 0 {
+                    parts.push(format!("{n_imp_mesh}R"));
                 }
                 format!("Scene · {total_objs} obj ({})", parts.join(" "))
             };
@@ -3219,6 +3281,19 @@ pub struct SceneHistory {
     /// Monotonically incremented whenever Undo / Redo / History Node Restore replaces scene state
     /// so external workbenches (e.g. Surfacing) can invalidate stale handles/edit sessions.
     pub generation: u64,
+    /// Live O(1) Arc-backed snapshot of Setup Mode Reference Images synced from ECS.
+    pub live_setup_images: Vec<CapturedReferenceImage>,
+    /// Live O(1) Arc-backed snapshot of Setup Mode Imported Meshes synced from ECS.
+    pub live_setup_meshes: Vec<CapturedImportedMesh>,
+    /// Queued Setup Mode state to reconcile on Undo / Redo / History Restore / `.shred` Load.
+    pub pending_setup_restore: Option<(Vec<CapturedReferenceImage>, Vec<CapturedImportedMesh>)>,
+    /// Queued pre-edit Setup Mode snapshot `(label, pre_images, pre_meshes)` to record into the History Tree.
+    pub pending_setup_undo_snapshot:
+        Option<(String, Vec<CapturedReferenceImage>, Vec<CapturedImportedMesh>)>,
+    /// Queued request to delete currently selected Setup Mode entities (from Edit -> Delete / hotkey).
+    pub pending_setup_delete_selected: bool,
+    /// Queued specific Setup Mode entity IDs to delete (from context menu / inspector Delete).
+    pub pending_setup_delete_entities: Vec<Entity>,
 }
 
 impl SceneHistory {
@@ -3304,7 +3379,23 @@ impl SceneHistory {
         self.pending_checkpoint = false;
     }
 
-    fn append_node(&mut self, parent_id: Option<u64>, rec: UndoRecord, custom_label: Option<&str>) -> u64 {
+    pub fn queue_setup_undo(
+        &mut self,
+        label: impl Into<String>,
+        pre_images: Vec<CapturedReferenceImage>,
+        pre_meshes: Vec<CapturedImportedMesh>,
+    ) {
+        self.pending_setup_undo_snapshot = Some((label.into(), pre_images, pre_meshes));
+    }
+
+    fn append_node(&mut self, parent_id: Option<u64>, mut rec: UndoRecord, custom_label: Option<&str>) -> u64 {
+        if let UndoRecord::Full(ref mut snap) = rec
+            && !snap.setup_captured
+        {
+            snap.setup_images = self.live_setup_images.clone();
+            snap.setup_meshes = self.live_setup_meshes.clone();
+            snap.setup_captured = true;
+        }
         let id = self.next_id + 1;
         self.next_id = id;
         self.seq_counter += 1;
@@ -3691,6 +3782,8 @@ pub struct PendingProjectLoad {
     pub lines: Vec<SerializedSketch>,
     pub planes: Vec<SerializedDatumPlane>,
     pub surfaces: Vec<SerializedSurface>,
+    pub reference_images: Vec<CapturedReferenceImage>,
+    pub imported_meshes: Vec<CapturedImportedMesh>,
     pub history: Option<SerializedHistoryTree>,
     pub solid_visibility: std::collections::BTreeMap<String, bool>,
 }
@@ -4187,6 +4280,9 @@ pub fn capture_scene_snapshot_from_query(
         .and_then(|e| items.get(e).ok().map(|(_, obj, _, _, _, _, _, _, _)| obj.created_order));
     SceneSnapshot {
         objects: rows.into_iter().map(|(_, c)| c).collect(),
+        setup_images: Vec::new(),
+        setup_meshes: Vec::new(),
+        setup_captured: false,
         mode: tool.mode,
         sketch_draft: tool.sketch_draft.clone(),
         plane_draft: tool.plane_draft.clone(),
@@ -4264,7 +4360,7 @@ pub fn restore_undo_record(
     env_texture: Handle<Image>,
     tool: &mut ActiveToolState,
     cache_reset: &mut OverlaySyncCacheReset,
-) {
+) -> Option<(Vec<CapturedReferenceImage>, Vec<CapturedImportedMesh>)> {
     match record {
         UndoRecord::Draft {
             mode,
@@ -4294,8 +4390,15 @@ pub fn restore_undo_record(
             tool.box_select = None;
             tool.ui_drag_checkpoint = None;
             cache_reset.0 = true;
+            None
         }
-        UndoRecord::Full(snapshot) => {
+        UndoRecord::Full(mut snapshot) => {
+            let setup_state = snapshot.setup_captured.then(|| {
+                (
+                    std::mem::take(&mut snapshot.setup_images),
+                    std::mem::take(&mut snapshot.setup_meshes),
+                )
+            });
             restore_scene_snapshot(
                 snapshot,
                 commands,
@@ -4308,6 +4411,7 @@ pub fn restore_undo_record(
                 tool,
                 cache_reset,
             );
+            setup_state
         }
     }
 }
@@ -4527,6 +4631,24 @@ pub fn handle_project_load_queue(
             env_tex.clone(),
         );
     }
+
+    let mut loaded_ref_imgs = std::mem::take(&mut load_q.reference_images);
+    for ri in &mut loaded_ref_imgs {
+        if ri.obj.created_order > 0 {
+            seq.ensure_above(ri.obj.created_order);
+        } else {
+            ri.obj.created_order = seq.next();
+        }
+    }
+    let mut loaded_imp_meshes = std::mem::take(&mut load_q.imported_meshes);
+    for im in &mut loaded_imp_meshes {
+        if im.obj.created_order > 0 {
+            seq.ensure_above(im.obj.created_order);
+        } else {
+            im.obj.created_order = seq.next();
+        }
+    }
+    history.pending_setup_restore = Some((loaded_ref_imgs, loaded_imp_meshes));
 
     if let Some(hist) = load_q.history.take() {
         history.restore_serialized(hist);
@@ -5893,7 +6015,10 @@ pub fn handle_tool_hotkeys_and_clipboard(
             }
 
             // Blender-style G (Grab), S (Scale — unless consumed by Symmetry), R (Rotate) initiation
-            let op_req = if keys.just_pressed(KeyCode::KeyG) {
+            // (In Setup Mode, setup_tools.rs handles G/S/R directly for Reference Images & Imported Meshes.)
+            let op_req = if tool.workspace_mode == crate::view_cube::WORKSPACE_MODE_SETUP {
+                None
+            } else if keys.just_pressed(KeyCode::KeyG) {
                 Some(TransformOpKind::Grab)
             } else if keys.just_pressed(KeyCode::KeyS) && !symmetry_consumed_s {
                 Some(TransformOpKind::Scale)
@@ -5949,6 +6074,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
     if action_requests.is_empty()
         && history.pending_restore_node.is_none()
         && !history.pending_checkpoint
+        && history.pending_setup_undo_snapshot.is_none()
     {
         return;
     }
@@ -5960,6 +6086,16 @@ pub fn handle_tool_hotkeys_and_clipboard(
         .as_ref()
         .map(|h| h.env_texture.clone())
         .unwrap_or_default();
+
+    if let Some((lbl, pre_imgs, pre_meshes)) = history.pending_setup_undo_snapshot.take() {
+        let items_ro = items.as_readonly();
+        let mut snap = capture_scene_snapshot_from_query(&items_ro, &tool);
+        snap.setup_images = pre_imgs;
+        snap.setup_meshes = pre_meshes;
+        snap.setup_captured = true;
+        history.push_record_labeled(UndoRecord::Full(snap), Some(&lbl));
+        redraw.write(RequestRedraw);
+    }
 
     if history.pending_checkpoint {
         history.pending_checkpoint = false;
@@ -5984,7 +6120,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
         };
         match history.restore_node(target_id, live_now) {
             Ok((label, rec)) => {
-                restore_undo_record(
+                if let Some(setup_state) = restore_undo_record(
                     rec,
                     &mut commands,
                     &items_ro,
@@ -5995,7 +6131,9 @@ pub fn handle_tool_hotkeys_and_clipboard(
                     env_tex.clone(),
                     &mut tool,
                     &mut cache_reset,
-                );
+                ) {
+                    history.pending_setup_restore = Some(setup_state);
+                }
                 tool.push_toast(
                     format!("Restored #{target_id} · {label}"),
                     ShredderAccent::Blue,
@@ -6174,21 +6312,10 @@ pub fn handle_tool_hotkeys_and_clipboard(
                                 selected: true,
                                 ..cap.obj
                             };
-                            match &mut cap.payload {
-                                CapturedPayload::Sketch(sk) => {
-                                    for p in &mut sk.points {
-                                        p[0] += 0.8;
-                                        p[1] += 0.4;
-                                    }
-                                }
-                                CapturedPayload::Plane(pl) => {
-                                    pl.offset_local[2] += 0.8;
-                                    let (o, r) = pl.effective_frame();
-                                    cap.transform = Transform::from_translation(o).with_rotation(r);
-                                }
-                                CapturedPayload::Mesh(_) | CapturedPayload::NurbsSurface(_) => {
-                                    cap.transform.translation += Vec3::new(1.2, 0.0, 0.0);
-                                }
+                            // Preserve exact original world position when pasting sketches, planes, meshes, and surfaces
+                            if let CapturedPayload::Plane(pl) = &cap.payload {
+                                let (o, r) = pl.effective_frame();
+                                cap.transform = Transform::from_translation(o).with_rotation(r);
                             }
                             spawn_captured_object(
                                 &mut commands,
@@ -6255,6 +6382,8 @@ pub fn handle_tool_hotkeys_and_clipboard(
                             format!("{pname} has dependent sketch(es) — set Independent first"),
                             ShredderAccent::Red,
                         );
+                    } else {
+                        history.pending_setup_delete_selected = true;
                     }
                 }
             }
@@ -6278,6 +6407,8 @@ pub fn handle_tool_hotkeys_and_clipboard(
                     despawn_cad_entity_and_links(&mut commands, target, overlays, link);
                     tool.push_toast(format!("Deleted {name}"), ShredderAccent::Blue);
                     redraw.write(RequestRedraw);
+                } else {
+                    history.pending_setup_delete_entities.push(target);
                 }
             }
             CadObjectAction::Duplicate(source) => {
@@ -6729,7 +6860,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 };
                 match history.step_undo(live_rec) {
                     Ok((nid, prev)) => {
-                        restore_undo_record(
+                        if let Some(setup_state) = restore_undo_record(
                             prev,
                             &mut commands,
                             &items_ro,
@@ -6740,7 +6871,9 @@ pub fn handle_tool_hotkeys_and_clipboard(
                             env_tex.clone(),
                             &mut tool,
                             &mut cache_reset,
-                        );
+                        ) {
+                            history.pending_setup_restore = Some(setup_state);
+                        }
                         tool.push_toast(format!("Undo -> #{nid}"), ShredderAccent::Blue);
                         redraw.write(RequestRedraw);
                     }
@@ -6755,7 +6888,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 let items_ro = items.as_readonly();
                 match history.step_redo() {
                     Ok((nid, next)) => {
-                        restore_undo_record(
+                        if let Some(setup_state) = restore_undo_record(
                             next,
                             &mut commands,
                             &items_ro,
@@ -6766,7 +6899,9 @@ pub fn handle_tool_hotkeys_and_clipboard(
                             env_tex.clone(),
                             &mut tool,
                             &mut cache_reset,
-                        );
+                        ) {
+                            history.pending_setup_restore = Some(setup_state);
+                        }
                         tool.push_toast(format!("Redo -> #{nid}"), ShredderAccent::Blue);
                         redraw.write(RequestRedraw);
                     }

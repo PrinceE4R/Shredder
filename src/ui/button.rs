@@ -1,5 +1,5 @@
 use bevy_egui::egui::{
-    self, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, StrokeKind, vec2,
+    self, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, StrokeKind, pos2, vec2,
 };
 
 use super::theme::{
@@ -682,4 +682,68 @@ mod tests {
         }
         assert!(expanded_w >= h * 2.20, "active inline button must expand on hover: {expanded_w}");
     }
+}
+
+/// Unified Right-Panel Confirm / Cancel footer shared across Sketch, Surface, and Setup modes.
+/// Uses identical fixed symmetric centers and 36px circular expanding `ShredderButton`s so
+/// Confirm and Cancel have the exact same style in every mode and never shift on hover.
+#[allow(clippy::too_many_arguments)]
+pub fn render_right_panel_confirm_cancel_footer(
+    ui: &mut egui::Ui,
+    footer_rect: Rect,
+    show_confirm: bool,
+    confirm_label: &str,
+    confirm_tooltip: &str,
+    confirm_enabled: bool,
+    show_cancel: bool,
+    cancel_label: &str,
+    cancel_tooltip: &str,
+) -> (bool, bool) {
+    let mut confirmed = false;
+    let mut cancelled = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+        ui.set_clip_rect(footer_rect);
+        let btn_h = 36.0;
+        let cy = footer_rect.center().y;
+        let half_span = (footer_rect.width() * 0.25).clamp(44.0, 56.0);
+        let (confirm_cx, cancel_cx) = if show_confirm && show_cancel {
+            (footer_rect.center().x - half_span, footer_rect.center().x + half_span)
+        } else {
+            (footer_rect.center().x, footer_rect.center().x)
+        };
+
+        if show_confirm {
+            let confirm_slot = Rect::from_center_size(pos2(confirm_cx, cy), vec2(btn_h, btn_h));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(confirm_slot), |ui| {
+                if ShredderButton::new(egui_phosphor::fill::CHECK, confirm_label)
+                    .accent(ShredderAccent::Green)
+                    .expand_mode(ExpandMode::FromCenter)
+                    .height(btn_h)
+                    .enabled(confirm_enabled)
+                    .tooltip(confirm_tooltip)
+                    .show(ui)
+                    .clicked()
+                {
+                    confirmed = true;
+                }
+            });
+        }
+
+        if show_cancel {
+            let cancel_slot = Rect::from_center_size(pos2(cancel_cx, cy), vec2(btn_h, btn_h));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cancel_slot), |ui| {
+                if ShredderButton::new(egui_phosphor::fill::X, cancel_label)
+                    .accent(ShredderAccent::Red)
+                    .expand_mode(ExpandMode::FromCenter)
+                    .height(btn_h)
+                    .tooltip(cancel_tooltip)
+                    .show(ui)
+                    .clicked()
+                {
+                    cancelled = true;
+                }
+            });
+        }
+    });
+    (confirmed, cancelled)
 }

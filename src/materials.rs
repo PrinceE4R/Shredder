@@ -19,7 +19,7 @@ use egui_phosphor::fill as icons;
 
 use crate::ui::{ShredderTextField, active_palette, lerp_color, metrics, text_font};
 
-const CAD_SURFACE_WGSL: &str = include_str!("../assets/shaders/cad_surface.wgsl");
+const CAD_SURFACE_WGSL: &str = include_str!("cad_surface.wgsl");
 pub const CAD_SURFACE_SHADER_HANDLE: Handle<Shader> =
     bevy::asset::uuid_handle!("4c8a1f3d-27b9-4e11-b86d-50a2c7e3190f");
 
@@ -66,10 +66,11 @@ pub enum CadMaterialKind {
     MeanH = 12,
     ReflectivePolycarbonate = 13,
     Hologram = 14,
+    LiquidChrome = 15,
 }
 
 impl CadMaterialKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Default,
         Self::SculptClay,
         Self::AluminiumSteel,
@@ -85,6 +86,7 @@ impl CadMaterialKind {
         Self::MeanH,
         Self::ReflectivePolycarbonate,
         Self::Hologram,
+        Self::LiquidChrome,
     ];
 
     #[inline]
@@ -109,6 +111,7 @@ impl CadMaterialKind {
             Self::MeanH => "Mean H",
             Self::ReflectivePolycarbonate => "Reflective Poly",
             Self::Hologram => "Hologram",
+            Self::LiquidChrome => "Liquid Chrome",
         }
     }
 
@@ -130,6 +133,7 @@ impl CadMaterialKind {
             Self::MeanH => "Mean H",
             Self::ReflectivePolycarbonate => "Reflective Poly",
             Self::Hologram => "Hologram",
+            Self::LiquidChrome => "Liquid Chrome",
         }
     }
 
@@ -151,6 +155,7 @@ impl CadMaterialKind {
             Self::MeanH => "Mean Curvature Heatmap",
             Self::ReflectivePolycarbonate => "Smoked Mirror Clearcoat",
             Self::Hologram => "Translucent Lattice Scanline",
+            Self::LiquidChrome => "Mirror Chrome with Cobalt & Magenta Rim",
         }
     }
 
@@ -168,6 +173,7 @@ impl CadMaterialKind {
             Self::DarkRubber => "dark rubber matte black elastomer",
             Self::RainbowGlass => "rainbow glass dispersion clearcoat crystal prism",
             Self::Hologram => "hologram holographic sci-fi translucent scanline cyan neon glow",
+            Self::LiquidChrome => "liquid chrome mirror metallic cobalt magenta dispersion reflection",
             Self::ZebraStripes => "zebra stripes surface analyser analyzer curvature iso",
             Self::CheckNormalMatcap => "check normal matcap blender normals map",
             Self::GaussianK => "gaussian curvature k heatmap",
@@ -193,7 +199,8 @@ impl CadMaterialKind {
             | Self::ReflectivePolycarbonate
             | Self::BronzeGold
             | Self::RainbowMetalLight
-            | Self::RainbowMetalDark => MaterialCategory::Metals,
+            | Self::RainbowMetalDark
+            | Self::LiquidChrome => MaterialCategory::Metals,
             Self::ZebraStripes
             | Self::CheckNormalMatcap
             | Self::GaussianK
@@ -779,6 +786,34 @@ fn shade_preview_sample(
             let a = (0.26 + 0.60 * holo_fres + scan_beam * 0.20 + grid_hit * 0.14).clamp(0.24, 0.94);
             finish_pbr(lin, a, false)
         }
+        CadMaterialKind::LiquidChrome => {
+            let r = (-v).reflect(n).normalize();
+            let y = r.y;
+            let az = r.z.atan2(r.x);
+            let base = Vec3::new(0.03, 0.035, 0.045)
+                .lerp(Vec3::new(0.14, 0.16, 0.20), smoothstep_cpu(-0.4, 0.6, y));
+            let strip1 = smoothstep_cpu(0.55, 0.92, r.dot(Vec3::new(0.35, 0.88, 0.30).normalize()));
+            let strip2 = smoothstep_cpu(0.68, 0.96, r.dot(Vec3::new(-0.65, 0.52, -0.50).normalize()));
+            let horizon = (-y.abs() * 9.0).exp() * (0.55 + 0.45 * (az * 2.0).sin());
+            let env = base
+                + Vec3::new(1.0, 1.0, 1.02) * strip1 * 1.25
+                + Vec3::new(0.75, 0.85, 1.0) * strip2 * 0.72
+                + Vec3::new(0.32, 0.36, 0.42) * horizon;
+            let fresnel = (1.0 - ndotv).powf(3.2);
+            let ndotl = n.dot(Vec3::new(0.45, 0.82, 0.38).normalize()).max(0.0);
+            let disp = Vec3::new(0.0, 0.42, 0.95).lerp(
+                Vec3::new(0.86, 0.08, 0.72),
+                0.5 + 0.5 * (r.x * 4.2 + r.z * 3.1).sin(),
+            );
+            let raw = env * (0.92 + 0.15 * ndotl) + disp * fresnel * 0.52;
+            let col = Vec3::new(
+                raw.x / (raw.x + 0.35) * 1.28,
+                raw.y / (raw.y + 0.35) * 1.28,
+                raw.z / (raw.z + 0.35) * 1.28,
+            )
+            .clamp(Vec3::ZERO, Vec3::ONE);
+            (col * edge_vignette, 1.0)
+        }
     }
 }
 
@@ -811,6 +846,7 @@ pub fn paint_material_sphere_preview(
             CadMaterialKind::DarkRubber => Color32::from_rgb(48, 50, 56),
             CadMaterialKind::ReflectivePolycarbonate => Color32::from_rgb(84, 92, 104),
             CadMaterialKind::Hologram => Color32::from_rgb(48, 212, 245),
+            CadMaterialKind::LiquidChrome => Color32::from_rgb(168, 186, 218),
             _ => Color32::from_rgb(154, 158, 166),
         };
         ui.painter().circle_filled(center, radius * 0.91, fallback);
@@ -1037,7 +1073,7 @@ mod tests {
 
     #[test]
     fn all_materials_have_short_distinct_names_and_reflective_poly_exists() {
-        assert_eq!(CadMaterialKind::ALL.len(), 15);
+        assert_eq!(CadMaterialKind::ALL.len(), 16);
         let mut names = std::collections::HashSet::new();
         let mut short_names = std::collections::HashSet::new();
         let mut indices = std::collections::HashSet::new();

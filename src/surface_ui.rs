@@ -103,7 +103,7 @@ pub fn render_surface_right_panel_footer(
                 wb.picked_guide_points.len()
             ),
             SurfaceToolKind::Stretch => format!(
-                "Stretch ({}) · {}/2–4 edges",
+                "Stretch ({}) · {}/1–4 edges",
                 wb.stretch_style.label(),
                 wb.picked_edges.len()
             ),
@@ -172,50 +172,43 @@ pub fn render_surface_right_panel_footer(
         ui.add_space(6.0);
     }
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        if show_confirm {
-            let ok_tip = if in_freedom_edit {
-                "Commit CV edits (Enter)"
-            } else {
-                "Build surface (Enter)"
-            };
-            let ok_btn = ShredderPillButton::new("Confirm")
-                .icon(icons::CHECK)
-                .accent(ShredderAccent::Green)
-                .height(32.0)
-                .selected(true)
-                .show(ui)
-                .on_hover_text(ok_tip);
-            if ok_btn.clicked() {
-                if in_freedom_edit {
-                    wb.push_action(SurfaceAction::ConfirmFreedomEdit);
-                } else {
-                    wb.push_action(SurfaceAction::ConfirmActiveTool);
-                }
-            }
+    let ok_tip = if in_freedom_edit {
+        "Commit CV edits (Enter)"
+    } else {
+        "Build surface (Enter)"
+    };
+    let cancel_tip = if in_freedom_edit {
+        "Revert CV edits (Esc)"
+    } else {
+        "Cancel active tool (Esc)"
+    };
+    let (footer_rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 44.0), egui::Sense::hover());
+    let (ok_clicked, cancel_clicked) = crate::ui::render_right_panel_confirm_cancel_footer(
+        ui,
+        footer_rect,
+        show_confirm,
+        "Confirm",
+        ok_tip,
+        true,
+        show_cancel,
+        "Cancel",
+        cancel_tip,
+    );
+    if ok_clicked {
+        if in_freedom_edit {
+            wb.push_action(SurfaceAction::ConfirmFreedomEdit);
+        } else {
+            wb.push_action(SurfaceAction::ConfirmActiveTool);
         }
-        if show_cancel {
-            let cancel_tip = if in_freedom_edit {
-                "Revert CV edits (Esc)"
-            } else {
-                "Cancel active tool (Esc)"
-            };
-            let cancel_btn = ShredderPillButton::new("Cancel")
-                .icon(icons::X)
-                .accent(ShredderAccent::Red)
-                .height(32.0)
-                .show(ui)
-                .on_hover_text(cancel_tip);
-            if cancel_btn.clicked() {
-                if in_freedom_edit {
-                    wb.push_action(SurfaceAction::CancelFreedomEdit);
-                } else {
-                    wb.push_action(SurfaceAction::CancelActiveTool);
-                }
-            }
+    }
+    if cancel_clicked {
+        if in_freedom_edit {
+            wb.push_action(SurfaceAction::CancelFreedomEdit);
+        } else {
+            wb.push_action(SurfaceAction::CancelActiveTool);
         }
-    });
+    }
 }
 
 /// Renders Plasticity-style circular floating `G0`/`G1`/`G2` badges directly over each join edge
@@ -467,8 +460,8 @@ pub fn render_surface_right_inspector_section(
     let in_active_tool = wb.tool != SurfaceToolKind::Select || wb.freedom_edit.is_some();
 
     // 0. Idle Surface Mode Creation Menu (Matches Sketch Mode's "Create New" layout,
-    //    and disappears cleanly whenever you enter any surface tool until you finish & exit!)
-    if in_surface_mode && !in_active_tool {
+    //    and disappears cleanly whenever you enter any surface tool OR edit a selected surface!)
+    if in_surface_mode && !in_active_tool && selected_surface.is_none() {
         ui.label(
             egui::RichText::new("CREATE SURFACE")
                 .font(text_font(10.0))
@@ -1321,7 +1314,9 @@ pub fn render_surface_right_inspector_section(
     }
 
     // 2. Selected NURBS Surface Properties (Edit CVs, Boundary Lock, Make Editable, Continuity, Live Params)
-    if let Some(ref mut view) = selected_surface {
+    //    Shown when editing a selected surface or inside Freedom CV edit (not appended below creation tools!)
+    let show_selected_props = !in_surface_mode || !in_active_tool || wb.freedom_edit.is_some();
+    if show_selected_props && let Some(ref mut view) = selected_surface {
         ui.label(
             egui::RichText::new(format!(
                 "SURFACE · {}",

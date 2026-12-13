@@ -7718,7 +7718,7 @@ impl SketchData {
                     split_id: sp.id,
                     piece_idx,
                 };
-                if chained_refs.contains(&piece_ref) {
+                if chained_refs.contains(&piece_ref) || split_hosts.contains(&piece_ref) {
                     continue;
                 }
                 let hidden = sp.hidden_pieces.contains(&piece_idx);

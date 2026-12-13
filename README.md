@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logos/ShredderLogoGlitched.svg" alt="SHREDDER Logo" width="120" />
+  <img src="assets/logos/ShredderLogoGlitched.svg" alt="SHREDDER Logo" width="400" />
 </p>
 
-# SHREDDER
+# SHREDDER™
 
 **Native, GPU-accelerated 3D CAD, Parametric Sketching & Class-A NURBS Surface Modeling application built in pure Rust.**
 
