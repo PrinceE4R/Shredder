@@ -951,6 +951,10 @@ impl Default for ProjectDialogChannel {
 }
 
 impl ProjectDialogChannel {
+    pub fn queue_open_path(&self, path: PathBuf) {
+        let _ = self.tx.send(ProjectDialogResult::OpenPicked(Some(path)));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn trigger_open(&mut self, initial_dir: Option<PathBuf>) {
         if self.pending_dialog {

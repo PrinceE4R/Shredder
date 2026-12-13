@@ -19,3 +19,4 @@ pub mod svg;
 pub mod ui;
 pub mod view_cube;
 pub mod viewport;
+pub mod win_drop;

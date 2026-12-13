@@ -3368,30 +3368,115 @@ pub fn split_closed_curve_into_edges(
                 edges.push(SampledCurveWithFrame::from_points(pts));
             }
         }
+        // If a closed loop has only 2 sharp bends/corners and we aren't restricted to <=2,
+        // bisect each half so N-sided solvers receive >= 4 non-degenerate edges.
+        if edges.len() == 2 && limit >= 4 {
+            let mut quad_edges = Vec::with_capacity(4);
+            for half in edges {
+                let dense = if half.points.len() < 17 {
+                    half.resample(17)
+                } else {
+                    half
+                };
+                let mid = dense.points.len() / 2;
+                quad_edges.push(SampledCurveWithFrame::from_points(
+                    dense.points[..=mid].to_vec(),
+                ));
+                quad_edges.push(SampledCurveWithFrame::from_points(
+                    dense.points[mid..].to_vec(),
+                ));
+            }
+            return Some(quad_edges);
+        }
         if edges.len() >= 2 {
             return Some(edges);
         }
     }
 
-    // Smooth closed loop (Circle / Ellipse / Closed Spline) or > limit corners -> 4 exact quarters
-    let sampled = raw.resample(65);
-    if sampled.points.len() >= 13 {
-        let mut quarters: Vec<SampledCurveWithFrame> = Vec::with_capacity(4);
-        let step = (sampled.points.len() - 1) / 4;
-        for q in 0..4 {
+    // Dense polyline with > limit sharp corners: partition ring directly into `limit` spans
+    // without resampling so exact corner coordinates are preserved verbatim.
+    if corners.len() > limit && limit >= 3 && m >= limit * 2 {
+        let mut edges = Vec::with_capacity(limit);
+        for i in 0..limit {
+            let s = (i * m) / limit;
+            let e = ((i + 1) * m) / limit;
+            let mut pts = Vec::new();
+            let mut idx = s;
+            loop {
+                pts.push(ring[idx % m]);
+                if idx == e {
+                    break;
+                }
+                idx += 1;
+            }
+            if pts.len() >= 2 {
+                edges.push(SampledCurveWithFrame::from_points(pts));
+            }
+        }
+        if edges.len() >= 3 {
+            return Some(edges);
+        }
+    }
+
+    // Smooth closed loop (Circle / Ellipse / Closed 3D Spline): sample densely and split into
+    // 8 equal-arc segments (or 4 if limit == 4) so each segment bends <= 45 deg and follows
+    // arbitrary 3D curvature tightly without corner pinching.
+    let seg_count = if limit <= 4 { 4usize } else { 8usize };
+    let sample_count = seg_count * 16 + 1;
+    let sampled = raw.resample(sample_count);
+    if sampled.points.len() >= seg_count * 3 + 1 {
+        let mut parts: Vec<SampledCurveWithFrame> = Vec::with_capacity(seg_count);
+        let step = (sampled.points.len() - 1) / seg_count;
+        for q in 0..seg_count {
             let s = q * step;
-            let e = if q == 3 {
+            let e = if q + 1 == seg_count {
                 sampled.points.len() - 1
             } else {
                 (q + 1) * step
             };
-            quarters.push(SampledCurveWithFrame::from_points(
+            parts.push(SampledCurveWithFrame::from_points(
                 sampled.points[s..=e].to_vec(),
             ));
         }
-        return Some(quarters);
+        return Some(parts);
     }
     None
+}
+
+fn has_all_sharp_corners(edges: &[SampledCurveWithFrame]) -> bool {
+    if !(3..=4).contains(&edges.len()) {
+        return false;
+    }
+    for i in 0..edges.len() {
+        let a = &edges[i].points;
+        let b = &edges[(i + 1) % edges.len()].points;
+        if a.len() < 2 || b.len() < 2 {
+            return false;
+        }
+        let d_in = (a[a.len() - 1] - a[a.len() - 2]).normalize_or_zero();
+        let d_out = (b[1] - b[0]).normalize_or_zero();
+        if d_in.length_squared() <= 0.5 || d_out.length_squared() <= 0.5 || d_in.dot(d_out) >= 0.88 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_two_edge_closed_loop(a: &SampledCurveWithFrame, b: &SampledCurveWithFrame) -> bool {
+    if a.points.len() < 2 || b.points.len() < 2 {
+        return false;
+    }
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for &p in a.points.iter().chain(b.points.iter()) {
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    let diag = (bmax - bmin).length().max(0.1);
+    let tol = (diag * 0.015).clamp(0.008, 0.045);
+    let d_same = a.start().distance(b.start()) + a.end().distance(b.end());
+    let d_flip = a.start().distance(b.end()) + a.end().distance(b.start());
+    d_same.min(d_flip) <= tol * 2.0 && a.start().distance(a.end()) > tol * 2.0
 }
 
 /// Exact 1:1 FreeCAD `"Fill boundary 2 to 4"` (`Surface::GeomFillSurface`) solver supporting
@@ -3403,32 +3488,15 @@ pub fn solve_stretch_surface(
 ) -> (NurbsSurface, Option<ExactSurfaceEval>) {
     if raw_edges.len() == 1 {
         if let Some(sub_edges) = split_closed_curve_into_edges(&raw_edges[0], None) {
-            // If the closed 2D sketch has >4 exact corners OR is a smooth closed loop (Circle / Ellipse /
-            // Closed Spline, where split_closed_curve_into_edges falls back to 4 arbitrary quarters whose
-            // tangents are continuous across the quarter joins), use the exact trimmed variational N-sided
-            // solver so the filled boundary follows the exact sketch curve with zero corner pinching or
-            // abnormal wavy edges!
-            let is_sharp_poly_2_to_4 = (2..=4).contains(&sub_edges.len()) && {
-                let mut sharp_joins = 0usize;
-                for i in 0..sub_edges.len() {
-                    let a = &sub_edges[i].points;
-                    let b = &sub_edges[(i + 1) % sub_edges.len()].points;
-                    if a.len() >= 2 && b.len() >= 2 {
-                        let d_in = (a[a.len() - 1] - a[a.len() - 2]).normalize_or_zero();
-                        let d_out = (b[1] - b[0]).normalize_or_zero();
-                        if d_in.length_squared() > 0.5 && d_out.length_squared() > 0.5 && d_in.dot(d_out) < 0.92 {
-                            sharp_joins += 1;
-                        }
-                    }
-                }
-                sharp_joins >= 2
-            };
-            if is_sharp_poly_2_to_4 {
+            // Only route true sharp-cornered 3/4-sided loops through the untrimmed quad kernel;
+            // smooth closed 3D loops & N-gons use the trimmed variational solver so boundaries
+            // follow exact 3D edges without corner pinching.
+            if has_all_sharp_corners(&sub_edges) {
                 return solve_stretch_surface(&sub_edges, fill_style);
             }
             let curves: Vec<ExactNurbsCurve> = sub_edges
                 .iter()
-                .map(|c| ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37))
+                .map(|c| ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 49))
                 .collect();
             let ribbons = vec![EdgeRibbonSpec::default(); curves.len()];
             let flatness = match fill_style {
@@ -3452,10 +3520,47 @@ pub fn solve_stretch_surface(
     if raw_edges.len() < 2 {
         return (NurbsSurface::default_patch(2.0, 2.0), None);
     }
+    if raw_edges.len() == 2 && is_two_edge_closed_loop(&raw_edges[0], &raw_edges[1]) {
+        let mut quad_edges = Vec::with_capacity(4);
+        for edge in raw_edges {
+            let dense = if edge.points.len() < 25 {
+                edge.resample(25)
+            } else {
+                edge.clone()
+            };
+            let mid = dense.points.len() / 2;
+            quad_edges.push(SampledCurveWithFrame::from_points(
+                dense.points[..=mid].to_vec(),
+            ));
+            quad_edges.push(SampledCurveWithFrame::from_points(
+                dense.points[mid..].to_vec(),
+            ));
+        }
+        let curves: Vec<ExactNurbsCurve> = quad_edges
+            .iter()
+            .map(|c| ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 49))
+            .collect();
+        let ribbons = vec![EdgeRibbonSpec::default(); curves.len()];
+        let flatness = match fill_style {
+            StretchFillStyle::Stretch => 0.72,
+            StretchFillStyle::Coons => 0.45,
+            StretchFillStyle::Curved => 0.20,
+        };
+        let var_surf = solve_variational_nsided_surface(
+            curves,
+            ribbons,
+            &[],
+            &[],
+            0.35,
+            flatness,
+        );
+        let nurbs = var_surf.to_cad_nurbs();
+        return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
+    }
     let curves: Vec<ExactNurbsCurve> = raw_edges
         .iter()
         .take(4)
-        .map(|c| ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37))
+        .map(|c| ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 49))
         .collect();
     let var_surf = solve_stretch_surface_kernel(&curves, fill_style.to_kernel());
     let nurbs = var_surf.to_cad_nurbs();
@@ -4031,8 +4136,10 @@ pub fn solve_super_surface(
         return (NurbsSurface::default_patch(2.0, 2.0), None);
     }
 
-    // 1 single closed curve (Rectangle / Polygon / Circle / Ellipse / Closed Spline on a Datum Plane):
-    // Split at exact sharp corners (or 4 equal-arc quarters for smooth loops) so edges stay exact & clean!
+    // 1 single closed curve (Rectangle / Polygon / Circle / Ellipse / Closed 3D Spline):
+    // Route sharp 4-corner quads through the untrimmed quad path, and send all smooth closed
+    // 3D loops & N-gons directly to the trimmed variational N-sided solver (never forcing smooth
+    // curves into 90-degree UV quad corners or 2-edge Blend strips!).
     if raw_edges.len() == 1 {
         if let Some(sub_edges) = split_closed_curve_into_edges(&raw_edges[0], Some(24)) {
             let has_frame = raw_edges[0].surface_normals.is_some();
@@ -4044,19 +4151,144 @@ pub fn solve_super_surface(
             let s0 = tangent_signs.first().copied().unwrap_or(1.0);
             let conts = vec![c0; sub_edges.len()];
             let signs = vec![s0; sub_edges.len()];
-            return solve_super_surface(
-                &sub_edges,
-                &conts,
-                &signs,
-                guide_rails,
-                guide_rail_influences,
-                guide_points,
-                align,
-                fairness,
-                flatness,
+            if sub_edges.len() == 4 && has_all_sharp_corners(&sub_edges) {
+                return solve_super_surface(
+                    &sub_edges,
+                    &conts,
+                    &signs,
+                    guide_rails,
+                    guide_rail_influences,
+                    guide_points,
+                    align,
+                    fairness,
+                    flatness,
+                );
+            }
+            let rail_curves: Vec<(ExactNurbsCurve, f64)> = guide_rails
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let inf = guide_rail_influences.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) as f64;
+                    (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 49), inf)
+                })
+                .collect();
+            let rail_refs: Vec<(&ExactNurbsCurve, f64)> =
+                rail_curves.iter().map(|(c, inf)| (c, *inf)).collect();
+            let pt_targets: Vec<DVec3> = guide_points.iter().map(|&p| DVec3::from_vec3(p)).collect();
+            let items: Vec<(ExactNurbsCurve, usize)> = sub_edges
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 49), i))
+                .collect();
+            let ordered = order_and_orient_edge_loop(items);
+            let mut centroid = DVec3::ZERO;
+            for (edge, _) in &ordered {
+                centroid = centroid + edge.evaluate(0.5);
+            }
+            centroid = centroid / (ordered.len().max(1) as f64);
+            let mut edges = Vec::with_capacity(ordered.len());
+            let mut edge_ribbons = Vec::with_capacity(ordered.len());
+            for (edge, orig_idx) in ordered {
+                let raw_opt = sub_edges.get(orig_idx);
+                edge_ribbons.push(EdgeRibbonSpec {
+                    continuity: c0.to_kernel(),
+                    tension: if align { 1.0 } else { 0.85 },
+                    inward_tangent_curve: if c0.order() >= 1 {
+                        raw_opt.and_then(|raw| build_inward_tangent_curve(&edge, raw, centroid, s0))
+                    } else {
+                        None
+                    },
+                    inward_curvature_curve: if c0.order() >= 2 {
+                        raw_opt.and_then(build_inward_curvature_curve)
+                    } else {
+                        None
+                    },
+                    inward_jerk_curve: if c0.order() >= 3 {
+                        raw_opt.and_then(|raw| build_inward_jerk_curve(raw, s0))
+                    } else {
+                        None
+                    },
+                });
+                edges.push(edge);
+            }
+            let var_surf = solve_variational_nsided_surface(
+                edges,
+                edge_ribbons,
+                &rail_refs,
+                &pt_targets,
+                (fairness as f64).clamp(0.05, 1.5),
+                (flatness as f64).clamp(0.0, 1.0),
             );
+            let nurbs = var_surf.to_cad_nurbs();
+            return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
         }
         return (NurbsSurface::default_patch(2.0, 2.0), None);
+    }
+
+    // 2 edges forming a closed loop (meeting at BOTH endpoints): bisect each edge into 4 edges
+    // and solve via trimmed N-sided variational patch instead of 2-edge Blend.
+    if raw_edges.len() == 2 && is_two_edge_closed_loop(&raw_edges[0], &raw_edges[1]) {
+        let mut split_edges = Vec::with_capacity(4);
+        let mut split_conts = Vec::with_capacity(4);
+        let mut split_signs = Vec::with_capacity(4);
+        for (ei, edge) in raw_edges.iter().enumerate() {
+            let dense = if edge.points.len() < 25 {
+                edge.resample(25)
+            } else {
+                edge.clone()
+            };
+            let mid = dense.points.len() / 2;
+            let c_i = continuities.get(ei).copied().unwrap_or(ContinuityOrder::G0);
+            let s_i = tangent_signs.get(ei).copied().unwrap_or(1.0);
+            split_edges.push(SampledCurveWithFrame::from_points(
+                dense.points[..=mid].to_vec(),
+            ));
+            split_edges.push(SampledCurveWithFrame::from_points(
+                dense.points[mid..].to_vec(),
+            ));
+            split_conts.push(c_i);
+            split_conts.push(c_i);
+            split_signs.push(s_i);
+            split_signs.push(s_i);
+        }
+        let rail_curves: Vec<(ExactNurbsCurve, f64)> = guide_rails
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let inf = guide_rail_influences.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) as f64;
+                (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 49), inf)
+            })
+            .collect();
+        let rail_refs: Vec<(&ExactNurbsCurve, f64)> =
+            rail_curves.iter().map(|(c, inf)| (c, *inf)).collect();
+        let pt_targets: Vec<DVec3> = guide_points.iter().map(|&p| DVec3::from_vec3(p)).collect();
+        let items: Vec<(ExactNurbsCurve, usize)> = split_edges
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 49), i))
+            .collect();
+        let ordered = order_and_orient_edge_loop(items);
+        let mut edges = Vec::with_capacity(ordered.len());
+        let mut edge_ribbons = Vec::with_capacity(ordered.len());
+        for (edge, orig_idx) in ordered {
+            let cont = split_conts.get(orig_idx).copied().unwrap_or(ContinuityOrder::G0);
+            edge_ribbons.push(EdgeRibbonSpec {
+                continuity: cont.to_kernel(),
+                tension: if align { 1.0 } else { 0.85 },
+                ..Default::default()
+            });
+            edges.push(edge);
+        }
+        let var_surf = solve_variational_nsided_surface(
+            edges,
+            edge_ribbons,
+            &rail_refs,
+            &pt_targets,
+            (fairness as f64).clamp(0.05, 1.5),
+            (flatness as f64).clamp(0.0, 1.0),
+        );
+        let nurbs = var_surf.to_cad_nurbs();
+        return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
     }
 
     let rail_curves: Vec<(ExactNurbsCurve, f64)> = guide_rails
@@ -4139,7 +4371,7 @@ pub fn solve_super_surface(
         let items: Vec<(ExactNurbsCurve, usize)> = raw_edges
             .iter()
             .enumerate()
-            .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37), i))
+            .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 49), i))
             .collect();
         let ordered = order_and_orient_edge_loop(items);
         let u0 = ordered[0].0.clone();
@@ -4199,7 +4431,7 @@ pub fn solve_super_surface(
     let items: Vec<(ExactNurbsCurve, usize)> = raw_edges
         .iter()
         .enumerate()
-        .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37), i))
+        .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 49), i))
         .collect();
     let ordered = order_and_orient_edge_loop(items);
     let n = ordered.len();
@@ -6141,5 +6373,132 @@ mod tests {
         assert!(step.contains("ISO-10303-21;"));
         assert!(step.contains("B_SPLINE_SURFACE_WITH_KNOTS"));
         assert!(step.contains("END-ISO-10303-21;"));
+    }
+
+    #[test]
+    fn stretch_and_supersurface_follow_closed_3d_loop_edges() {
+        // 1. Smooth 3D wavy closed spline loop (saddle / potato-chip in X, Y, Z)
+        let n_pts = 73usize;
+        let mut loop_pts = Vec::with_capacity(n_pts);
+        for i in 0..n_pts {
+            let t = std::f32::consts::TAU * (i as f32 / (n_pts - 1) as f32);
+            loop_pts.push(Vec3::new(
+                1.4 * t.cos(),
+                1.1 * t.sin(),
+                0.45 * (2.0 * t).sin() + 0.2 * (3.0 * t).cos(),
+            ));
+        }
+        let closed_3d = SampledCurveWithFrame::from_points(loop_pts.clone());
+        assert!(closed_3d.is_closed_loop());
+
+        let assert_mesh_follows_loop = |exact: &Option<ExactSurfaceEval>, label: &str| {
+            let ex = exact.as_ref().expect("expected exact evaluator");
+            let mesh = ex.build_bevy_mesh(2, true);
+            let pos = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .and_then(|a| a.as_float3())
+                .expect("mesh positions");
+            assert!(pos.len() >= loop_pts.len(), "{label}: too few vertices");
+            let indices = mesh.indices().expect("mesh indices");
+            assert!(indices.len() >= 30, "{label}: too few triangles");
+
+            // Check every point on the closed 3D sketch lies close to a boundary/mesh vertex
+            // AND the exact B-spline surface matches the boundary curves tightly.
+            if let ExactSurfaceEval::Variational(var) = ex {
+                let mut max_surf_err = 0.0_f64;
+                for te in var.trim_edges.as_ref().expect("trimmed variational") {
+                    for k in 0..=16 {
+                        let s = k as f64 / 16.0;
+                        let uv = te.curve_uv.evaluate(s);
+                        let ps = var.evaluate(uv.x, uv.y);
+                        let pe = te.curve_3d.evaluate(s);
+                        max_surf_err = max_surf_err.max(ps.dist(pe));
+                    }
+                }
+                assert!(
+                    max_surf_err < 0.025,
+                    "{label}: variational surface drifted from 3D edge by {max_surf_err}"
+                );
+            }
+
+            let mut max_mesh_dist = 0.0_f32;
+            for &lp in &loop_pts {
+                let d = pos
+                    .iter()
+                    .map(|&p| Vec3::from_array(p).distance(lp))
+                    .fold(f32::INFINITY, f32::min);
+                max_mesh_dist = max_mesh_dist.max(d);
+            }
+            assert!(
+                max_mesh_dist < 0.06,
+                "{label}: mesh failed to follow closed 3D loop (max_dist={max_mesh_dist})"
+            );
+        };
+
+        for style in [
+            StretchFillStyle::Stretch,
+            StretchFillStyle::Coons,
+            StretchFillStyle::Curved,
+        ] {
+            let (_, exact) = solve_stretch_surface(&[closed_3d.clone()], style);
+            assert_mesh_follows_loop(&exact, &format!("Stretch({style:?})"));
+        }
+
+        let (_, ss_exact) = solve_super_surface(
+            &[closed_3d.clone()],
+            &[ContinuityOrder::G0],
+            &[1.0],
+            &[],
+            &[],
+            &[],
+            true,
+            0.35,
+            0.25,
+        );
+        assert_mesh_follows_loop(&ss_exact, "SuperSurface(smooth 3D loop)");
+
+        // 2. Concave 3D closed L-shape / kidney loop with non-planar Z elevation
+        let concave_pts = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.3),
+            Vec3::new(2.0, 0.8, 0.5),
+            Vec3::new(0.8, 0.8, 0.1),
+            Vec3::new(0.8, 2.0, 0.4),
+            Vec3::new(0.0, 2.0, 0.2),
+            Vec3::new(0.0, 0.0, 0.0),
+        ];
+        let concave_3d = SampledCurveWithFrame::from_points(concave_pts);
+        let (_, st_c) = solve_stretch_surface(&[concave_3d.clone()], StretchFillStyle::Stretch);
+        let (_, ss_c) = solve_super_surface(
+            &[concave_3d],
+            &[ContinuityOrder::G0],
+            &[1.0],
+            &[],
+            &[],
+            &[],
+            true,
+            0.35,
+            0.25,
+        );
+        for (lbl, ex) in [("Stretch(concave)", st_c), ("SuperSurface(concave)", ss_c)] {
+            let m = ex.unwrap().build_bevy_mesh(2, true);
+            assert!(m.indices().unwrap().len() >= 30, "{lbl}: missing concave triangles");
+        }
+
+        // 3. Two-edge closed 3D loop (two curves meeting at both endpoints)
+        let half_a = SampledCurveWithFrame::from_points(loop_pts[..=36].to_vec());
+        let half_b = SampledCurveWithFrame::from_points(loop_pts[36..].to_vec());
+        let (_, ss_2) = solve_super_surface(
+            &[half_a.clone(), half_b.clone()],
+            &[ContinuityOrder::G0, ContinuityOrder::G0],
+            &[1.0, 1.0],
+            &[],
+            &[],
+            &[],
+            true,
+            0.35,
+            0.25,
+        );
+        assert_mesh_follows_loop(&ss_2, "SuperSurface(2-edge closed 3D loop)");
     }
 }

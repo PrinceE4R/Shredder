@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 #[cfg(target_arch = "wasm32")]
 use bevy::asset::AssetMetaCheck;
@@ -19,6 +19,43 @@ use shredder::ui::{ShredderPalette, apply_theme_state, load_theme_settings, setu
 use shredder::viewport::ShredderViewportPlugin;
 
 fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let cli_open_path: Option<PathBuf> = std::env::args_os().skip(1).find_map(|arg| {
+        let raw = arg.to_string_lossy();
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        let is_shred = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("shred"));
+        if !is_shred {
+            return None;
+        }
+        let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+        let cleaned = resolved
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .unwrap_or(resolved);
+        cleaned.is_file().then_some(cleaned)
+    });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        if exe_dir.join("assets").is_dir() {
+            let _ = std::env::set_current_dir(exe_dir);
+        } else if let Some(repo_root) = exe_dir.parent().and_then(|p| p.parent())
+            && repo_root.join("assets").is_dir()
+        {
+            let _ = std::env::set_current_dir(repo_root);
+        }
+    }
+
     let saved_theme = load_theme_settings();
     let init_pal = ShredderPalette::for_theme_state(&saved_theme);
     let init_bg = Color::srgb(
@@ -84,9 +121,28 @@ fn main() {
         .add_systems(EguiPrimaryContextPass, viewport_ui_system);
 
     #[cfg(not(target_arch = "wasm32"))]
-    app.add_systems(Startup, set_window_icon);
+    {
+        app.insert_resource(CliOpenProjectPath(cli_open_path))
+            .add_systems(Startup, (set_window_icon, open_cli_project_system));
+    }
 
     app.run();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Resource)]
+struct CliOpenProjectPath(Option<PathBuf>);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_cli_project_system(
+    mut cli_path: ResMut<CliOpenProjectPath>,
+    dlg: Res<shredder::project_file::ProjectDialogChannel>,
+    mut redraw: MessageWriter<bevy::window::RequestRedraw>,
+) {
+    if let Some(path) = cli_path.0.take() {
+        dlg.queue_open_path(path);
+        redraw.write(bevy::window::RequestRedraw);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

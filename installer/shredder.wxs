@@ -27,6 +27,20 @@
     <Feature Id="MainApplication" Title="SHREDDER" Level="1">
       <Component Id="MainExecutable" Directory="INSTALLFOLDER" Guid="C2B8D17A-3F92-4E6A-95C4-1B7E82D6A041">
         <File Id="ShredderExe" Source="target\release\shredder.exe" KeyPath="yes" />
+        <ProgId Id="Shredder.ProjectFile" Description="SHREDDER CAD Project" Icon="ShredderExe" IconIndex="0">
+          <Extension Id="shred" ContentType="application/x-shredder">
+            <Verb Id="open" Command="Open" TargetFile="ShredderExe" Argument='"%1"' />
+          </Extension>
+        </ProgId>
+        <RegistryKey Root="HKLM" Key="Software\Classes\.shred\OpenWithProgids">
+          <RegistryValue Name="Shredder.ProjectFile" Type="string" Value="" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Applications\shredder.exe\SupportedTypes">
+          <RegistryValue Name=".shred" Type="string" Value="" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Applications\shredder.exe\shell\open\command">
+          <RegistryValue Type="string" Value='"[INSTALLFOLDER]shredder.exe" "%1"' />
+        </RegistryKey>
       </Component>
 
       <Files Directory="AssetsFolder" Include="..\assets\**" />

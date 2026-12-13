@@ -3720,7 +3720,7 @@ impl VariationalBSplineSurface {
         let trim_loop = self.trim_edges.as_ref().map(|edges| {
             let mut loop_pts = Vec::new();
             for te in edges {
-                let segs = 12usize;
+                let segs = 24usize;
                 for k in 0..segs {
                     let s = k as f64 / segs as f64;
                     let p = te.curve_uv.evaluate(s);
@@ -4024,12 +4024,12 @@ pub fn solve_variational_quad_surface(
     let bend_u = curve_total_bend_rad(&u0).max(curve_total_bend_rad(&u1));
     let bend_v = curve_total_bend_rad(&v0).max(curve_total_bend_rad(&v1));
     let base_n = if has_guides { 14usize } else { 11usize };
-    let nu = (base_n + (bend_u * 2.2).ceil() as usize)
+    let nu = (base_n + (bend_u * 3.5).ceil() as usize)
         .max(deg_u + 8)
-        .clamp(11, 18);
-    let nv = (base_n + (bend_v * 2.2).ceil() as usize)
+        .clamp(11, 25);
+    let nv = (base_n + (bend_v * 3.5).ceil() as usize)
         .max(deg_v + 8)
-        .clamp(11, 18);
+        .clamp(11, 25);
     let knots_u = clamped_uniform_knots_f64(nu, deg_u);
     let knots_v = clamped_uniform_knots_f64(nv, deg_v);
 
@@ -4858,7 +4858,9 @@ pub fn solve_variational_nsided_surface(
         let (g0u, g1u, g2u, g3u) = assemble_fairness_gram_1d(nu, deg_u, &knots_u);
         let (g0v, g1v, g2v, g3v) = assemble_fairness_gram_1d(nv, deg_v, &knots_v);
         let (w1, w2) = xnurbs_flatness_weights(flatness);
-        let w3 = 0.014 * w2;
+        // Normalize 3rd-order term across grid resolutions so g3 (~nu^5) never fights G0 edges
+        let res_scale = (12.0 / nu as f64).powi(3);
+        let w3 = 0.012 * w2 * res_scale;
 
         let total_cps = nu * nv;
         let idx = |i: usize, j: usize| i * nv + j;
@@ -4969,12 +4971,12 @@ pub fn solve_variational_nsided_surface(
         };
 
         // Dense G0 boundary constraints + extra corner weight + true G1..G5 directional derivative constraints
-        let w_g0 = 1.5e4;
-        let w_corner = 6.0e4;
+        let w_g0 = 1.6e5;
+        let w_corner = 6.4e5;
         let w_g1 = 55.0;
         let w_g2 = 12.0;
         let w_g3 = 1.4;
-        let edge_samples = if n <= 6 { 24usize } else if n <= 12 { 16 } else { 12 };
+        let edge_samples = if n <= 6 { 32usize } else if n <= 12 { 24 } else { 18 };
 
         for (ei, te) in trim_edges.iter().enumerate() {
             // Compute average UV-to-3D metric along this edge to prevent local UV speed spikes
@@ -5198,17 +5200,17 @@ pub fn solve_variational_nsided_surface(
 
     let has_guides = !active_rails.is_empty() || !guide_points.is_empty();
     let init_n = if max_bend > 1.4 || n >= 8 || has_guides || deg >= 4 {
-        16usize
+        17usize
     } else {
-        13usize
+        14usize
     };
     let mut surf = solve_at_res(init_n);
 
-    // Measure max boundary & exact-rail deviation; auto-refine up to 20x20 when needed!
+    // Measure max boundary & exact-rail deviation; auto-refine up to 24x24 when needed!
     let mut max_err = 0.0_f64;
     for te in &trim_edges {
-        for k in 0..=10 {
-            let s = k as f64 / 10.0;
+        for k in 0..=12 {
+            let s = k as f64 / 12.0;
             let uv3 = te.curve_uv.evaluate(s);
             let p_surf = surf.evaluate(uv3.x, uv3.y);
             let p_edge = te.curve_3d.evaluate(s);
@@ -5226,8 +5228,8 @@ pub fn solve_variational_nsided_surface(
             max_err = max_err.max(p_surf.dist(q));
         }
     }
-    if max_err > diag * 0.0012 && init_n < 20 {
-        surf = solve_at_res(20);
+    if max_err > diag * 0.0008 && init_n < 24 {
+        surf = solve_at_res(24);
     }
 
     surf
@@ -5395,6 +5397,168 @@ fn min_dist_to_poly_2d(p: DVec2, poly: &[DVec2]) -> f64 {
     best
 }
 
+/// Recovers missing constrained boundary edges `(i, (i+1) % n_bound)` inside a 2D planar
+/// Delaunay triangulation so concave / twisted closed trim loops never drop border triangles.
+fn enforce_constrained_boundary_edges(
+    pts: &[DVec2],
+    n_bound: usize,
+    tris: &mut Vec<[usize; 3]>,
+) {
+    if n_bound < 3 {
+        return;
+    }
+    for i in 0..n_bound {
+        let a = i;
+        let b = (i + 1) % n_bound;
+        let has_edge = tris.iter().any(|t| t.contains(&a) && t.contains(&b));
+        if has_edge {
+            continue;
+        }
+
+        let pa = pts[a];
+        let pb = pts[b];
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(tris.len());
+        for &t in tris.iter() {
+            let crosses = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]
+                .into_iter()
+                .any(|(u, v)| {
+                    u != a
+                        && u != b
+                        && v != a
+                        && v != b
+                        && segments_strictly_intersect_2d(pa, pb, pts[u], pts[v])
+                });
+            if crosses {
+                removed.push(t);
+            } else {
+                kept.push(t);
+            }
+        }
+        if removed.is_empty() {
+            continue;
+        }
+        *tris = kept;
+
+        // Collect directed boundary edges of the removed cavity (edges whose reverse isn't in `removed`)
+        let mut dir_edges: Vec<(usize, usize)> = Vec::with_capacity(removed.len() * 3);
+        for t in &removed {
+            dir_edges.push((t[0], t[1]));
+            dir_edges.push((t[1], t[2]));
+            dir_edges.push((t[2], t[0]));
+        }
+        let mut cavity: Vec<(usize, usize)> = Vec::new();
+        for (ei, &(u, v)) in dir_edges.iter().enumerate() {
+            let has_twin = dir_edges
+                .iter()
+                .enumerate()
+                .any(|(ej, &(ou, ov))| ej != ei && ou == v && ov == u);
+            if !has_twin {
+                cavity.push((u, v));
+            }
+        }
+
+        // Trace two closed polygons: chain from b -> ... -> a closed by (a, b), and a -> ... -> b closed by (b, a)
+        let trace_chain = |start: usize, goal: usize, edges: &mut Vec<(usize, usize)>| -> Vec<usize> {
+            let mut chain = vec![start];
+            let mut cur = start;
+            let max_steps = edges.len() + 2;
+            for _ in 0..max_steps {
+                if cur == goal {
+                    break;
+                }
+                if let Some(pos) = edges.iter().position(|&(u, _)| u == cur) {
+                    let (_, nxt) = edges.remove(pos);
+                    chain.push(nxt);
+                    cur = nxt;
+                } else {
+                    break;
+                }
+            }
+            chain
+        };
+
+        let mut remaining = cavity;
+        let poly_left = trace_chain(b, a, &mut remaining);
+        let poly_right = trace_chain(a, b, &mut remaining);
+
+        for poly in [poly_left, poly_right] {
+            if poly.len() >= 3 && *poly.first().unwrap() != *poly.last().unwrap() {
+                ear_clip_polygon_2d(pts, &poly, tris);
+            }
+        }
+    }
+}
+
+fn ear_clip_polygon_2d(pts: &[DVec2], poly_indices: &[usize], out_tris: &mut Vec<[usize; 3]>) {
+    let mut ring: Vec<usize> = poly_indices.to_vec();
+    if ring.len() < 3 {
+        return;
+    }
+    let area2 = {
+        let mut s = 0.0_f64;
+        for i in 0..ring.len() {
+            let p0 = pts[ring[i]];
+            let p1 = pts[ring[(i + 1) % ring.len()]];
+            s += p0.x * p1.y - p1.x * p0.y;
+        }
+        s
+    };
+    if area2 < 0.0 {
+        ring.reverse();
+    }
+
+    let point_in_tri = |p: DVec2, a: DVec2, b: DVec2, c: DVec2| -> bool {
+        let c1 = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        let c2 = (c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x);
+        let c3 = (a.x - c.x) * (p.y - c.y) - (a.y - c.y) * (p.x - c.x);
+        c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
+    };
+
+    let mut guard = ring.len() * ring.len() + 16;
+    while ring.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = ring.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let i_prev = (i + m - 1) % m;
+            let i_next = (i + 1) % m;
+            let a = ring[i_prev];
+            let b = ring[i];
+            let c = ring[i_next];
+            let (pa, pb, pc) = (pts[a], pts[b], pts[c]);
+            let cross = (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x);
+            if cross <= 1e-13 {
+                continue;
+            }
+            let any_inside = (0..m).any(|k| {
+                k != i_prev && k != i && k != i_next && point_in_tri(pts[ring[k]], pa, pb, pc)
+            });
+            if !any_inside {
+                out_tris.push([a, b, c]);
+                ring.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if ring.len() == 3 {
+        let (pa, pb, pc) = (pts[ring[0]], pts[ring[1]], pts[ring[2]]);
+        if (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x) >= 0.0 {
+            out_tris.push([ring[0], ring[1], ring[2]]);
+        } else {
+            out_tris.push([ring[0], ring[2], ring[1]]);
+        }
+    } else if ring.len() > 3 {
+        for k in 1..(ring.len() - 1) {
+            out_tris.push([ring[0], ring[k], ring[k + 1]]);
+        }
+    }
+}
+
 /// Curvature-adaptive analytical tessellator for `VariationalBSplineSurface`:
 /// - Untrimmed Quad: curvature-adaptive UV grid with exact analytical B-spline derivatives & normals.
 /// - Trimmed N-Sided: curvature-adaptive exact 3D boundary loop + Bowyer-Watson Delaunay interior
@@ -5483,7 +5647,8 @@ pub fn tessellate_variational_surface(
             }
         }
 
-        let raw_tris = delaunay_triangulate_2d(&all_uv);
+        let mut raw_tris = delaunay_triangulate_2d(&all_uv);
+        enforce_constrained_boundary_edges(&all_uv, n_bound, &mut raw_tris);
         let mut indices = Vec::with_capacity(raw_tris.len() * 3);
         for t in raw_tris {
             let a = all_uv[t[0]];
@@ -6693,13 +6858,7 @@ pub fn solve_stretch_surface_kernel(
             c1 = c1.reversed();
         }
         let max_bend = curve_total_bend_rad(&c0).max(curve_total_bend_rad(&c1));
-        let nu = if max_bend > 2.4 {
-            25
-        } else if max_bend > 1.2 {
-            19
-        } else {
-            15
-        };
+        let nu = (15usize + (max_bend * 4.5).ceil() as usize).clamp(15, 33);
         let nv = 4usize;
         let deg_u = 3usize.min(nu - 1);
         let deg_v = 3usize.min(nv - 1);
@@ -6772,20 +6931,8 @@ pub fn solve_stretch_surface_kernel(
 
     let bend_u = curve_total_bend_rad(&c_v0).max(curve_total_bend_rad(&c_v1));
     let bend_v = curve_total_bend_rad(&c_u0).max(curve_total_bend_rad(&c_u1));
-    let nu = if bend_u > 2.4 {
-        25
-    } else if bend_u > 1.2 {
-        19
-    } else {
-        15
-    };
-    let nv = if bend_v > 2.4 {
-        25
-    } else if bend_v > 1.2 {
-        19
-    } else {
-        15
-    };
+    let nu = (15usize + (bend_u * 4.5).ceil() as usize).clamp(15, 33);
+    let nv = (15usize + (bend_v * 4.5).ceil() as usize).clamp(15, 33);
     let deg_u = 3usize.min(nu - 1);
     let deg_v = 3usize.min(nv - 1);
     let knots_u = clamped_uniform_knots_f64(nu, deg_u);

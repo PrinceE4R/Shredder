@@ -59,6 +59,7 @@ use crate::{
         CadSharedPrimitives, CadTopology, MainViewportCamera, OverlaySyncCacheReset,
         SetupGizmoGroup, ViewportInputGate, make_unique_copy_name, ray_triangle_intersect,
     },
+    win_drop::{ExternalDropChannel, ExternalDropItem, ensure_windows_drop_target_system},
 };
 
 // ============================================================================
@@ -477,6 +478,7 @@ pub enum SetupAction {
     StartCalibration(Entity),
     ApplyCalibration,
     CancelCalibration,
+    CancelEditSession,
     ExitActiveSession,
     DeleteSetupEntity(Entity),
     TransformSketch {
@@ -507,12 +509,35 @@ pub struct SetupModalTransform {
     pub start_scale: [f32; 3],
 }
 
+/// Pre-edit snapshot so pressing Cancel in Setup Edit mode reverts all changes cleanly.
+#[derive(Clone, Debug)]
+pub enum SetupEditSnapshot {
+    Image {
+        entity: Entity,
+        width_m: f32,
+        height_m: f32,
+        lock_aspect: bool,
+        opacity: f32,
+        position: [f32; 3],
+        rotation_deg: [f32; 3],
+        scale: f32,
+    },
+    Mesh {
+        entity: Entity,
+        position: [f32; 3],
+        rotation_deg: [f32; 3],
+        scale: [f32; 3],
+        uniform_scale: bool,
+    },
+}
+
 /// Active state of the Setup Workbench.
 #[derive(Resource, Default)]
 pub struct SetupWorkbenchState {
     pub active_tool: SetupToolKind,
     pub transform_mode: SetupTransformMode,
     pub selected_entity: Option<Entity>,
+    pub edit_snapshot: Option<SetupEditSnapshot>,
     pub calibration: Option<ImageCalibrationState>,
     pub gizmo_hover: Option<GizmoAxis>,
     pub gizmo_drag: Option<SetupGizmoDrag>,
@@ -556,17 +581,21 @@ pub struct ShredderSetupPlugin;
 
 impl Plugin for ShredderSetupPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SetupWorkbenchState>().add_systems(
-            Update,
-            (
-                setup_apply_history_restore_system,
-                setup_process_actions_system,
-                setup_sync_visuals_system,
-                setup_viewport_interaction_system,
-                setup_draw_gizmos_system,
-            )
-                .chain(),
-        );
+        app.init_resource::<SetupWorkbenchState>()
+            .init_resource::<ExternalDropChannel>()
+            .add_systems(
+                Update,
+                (
+                    ensure_windows_drop_target_system,
+                    setup_apply_history_restore_system,
+                    setup_handle_external_drops_system,
+                    setup_process_actions_system,
+                    setup_sync_visuals_system,
+                    setup_viewport_interaction_system,
+                    setup_draw_gizmos_system,
+                )
+                    .chain(),
+            );
     }
 }
 
@@ -959,6 +988,478 @@ fn setup_apply_history_restore_system(
     redraw.write(RequestRedraw);
 }
 
+fn capture_edit_snapshot_for_entity(
+    ent: Entity,
+    scene: &SetupSceneQueries,
+) -> Option<SetupEditSnapshot> {
+    let (_, _, img_opt, im_opt, _, _) = scene.objects_q.get(ent).ok()?;
+    if let Some(img) = img_opt {
+        Some(SetupEditSnapshot::Image {
+            entity: ent,
+            width_m: img.width_m,
+            height_m: img.height_m,
+            lock_aspect: img.lock_aspect,
+            opacity: img.opacity,
+            position: img.position,
+            rotation_deg: img.rotation_deg,
+            scale: img.scale,
+        })
+    } else if let Some(im) = im_opt {
+        Some(SetupEditSnapshot::Mesh {
+            entity: ent,
+            position: im.position,
+            rotation_deg: im.rotation_deg,
+            scale: im.scale,
+            uniform_scale: im.uniform_scale,
+        })
+    } else {
+        None
+    }
+}
+
+fn spawn_imported_image_rgba_into_scene(
+    commands: &mut Commands,
+    assets: &mut SetupSpawnAssets,
+    scene: &mut SetupSceneQueries,
+    history: &mut SceneHistory,
+    setup_wb: &mut SetupWorkbenchState,
+    base_name: &str,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> bool {
+    let Some(tex) = EmbeddedTextureData::from_rgba(base_name, w, h, rgba) else {
+        setup_wb.push_toast(
+            icons::WARNING,
+            "Failed to encode image pixels",
+            ShredderAccent::Red,
+        );
+        return false;
+    };
+    let existing_names: Vec<String> = scene
+        .objects_q
+        .iter()
+        .map(|(_, o, _, _, _, _)| o.name.clone())
+        .collect();
+    let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(scene);
+    let final_name = make_unique_copy_name(base_name, &existing_names);
+    let Some(ent) = spawn_reference_image_entity(
+        commands,
+        assets,
+        final_name.clone(),
+        Arc::new(tex),
+        w,
+        h,
+    ) else {
+        return false;
+    };
+    history.queue_setup_undo(
+        format!("Import Image '{final_name}'"),
+        pre_imgs,
+        pre_meshes,
+    );
+    if setup_wb.workspace_mode == WORKSPACE_MODE_SETUP {
+        for (_, mut o, _, _, _, _) in scene.objects_q.iter_mut() {
+            o.selected = false;
+        }
+        setup_wb.selected_entity = Some(ent);
+        setup_wb.active_tool = SetupToolKind::EditObject;
+        setup_wb.edit_snapshot = None;
+    }
+    setup_wb.push_toast(
+        icons::IMAGE,
+        format!("Imported reference '{final_name}' ({w}×{h}px)"),
+        ShredderAccent::Green,
+    );
+    assets.redraw.write(RequestRedraw);
+    true
+}
+
+fn spawn_imported_svg_into_scene(
+    commands: &mut Commands,
+    assets: &mut SetupSpawnAssets,
+    scene: &SetupSceneQueries,
+    history: &mut SceneHistory,
+    setup_wb: &mut SetupWorkbenchState,
+    base_name: &str,
+    svg_txt: &str,
+) -> bool {
+    let Some(sketch) = import_svg_to_fitpoint_sketch(svg_txt, 4.0) else {
+        setup_wb.push_toast(
+            icons::WARNING,
+            "SVG contained no supported vector paths",
+            ShredderAccent::Red,
+        );
+        return false;
+    };
+    let existing_names: Vec<String> = scene
+        .objects_q
+        .iter()
+        .map(|(_, o, _, _, _, _)| o.name.clone())
+        .collect();
+    let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(scene);
+    let curve_cnt = sketch.segments.len();
+    let final_name = make_unique_copy_name(base_name, &existing_names);
+    history.queue_setup_undo(
+        format!("Import SVG '{final_name}'"),
+        pre_imgs,
+        pre_meshes,
+    );
+    let env_tex = assets
+        .hdri
+        .as_ref()
+        .map(|h| h.env_texture.clone())
+        .unwrap_or_default();
+    let scene_obj = CadSceneObject::new(
+        final_name.clone(),
+        CadObjectKind::Sketch,
+        assets.seq.next(),
+    );
+    let ent = spawn_sketch_entity(
+        commands,
+        &mut assets.meshes,
+        &mut assets.std_materials,
+        &mut assets.cad_materials,
+        &assets.shared,
+        scene_obj,
+        sketch,
+        Transform::IDENTITY,
+        env_tex,
+    );
+    if setup_wb.workspace_mode == WORKSPACE_MODE_SETUP {
+        setup_wb.selected_entity = Some(ent);
+        setup_wb.active_tool = SetupToolKind::EditObject;
+        setup_wb.edit_snapshot = None;
+    }
+    setup_wb.push_toast(
+        icons::BEZIER_CURVE,
+        format!("Imported SVG '{final_name}' ({curve_cnt} fit-point Bezier curve(s))"),
+        ShredderAccent::Green,
+    );
+    assets.redraw.write(RequestRedraw);
+    true
+}
+
+fn spawn_imported_mesh_from_path_into_scene(
+    commands: &mut Commands,
+    assets: &mut SetupSpawnAssets,
+    scene: &mut SetupSceneQueries,
+    history: &mut SceneHistory,
+    setup_wb: &mut SetupWorkbenchState,
+    path: &std::path::Path,
+) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported Mesh")
+        .to_owned();
+    let existing_names: Vec<String> = scene
+        .objects_q
+        .iter()
+        .map(|(_, o, _, _, _, _)| o.name.clone())
+        .collect();
+    match import_mesh_from_path(path) {
+        Ok(payload) => {
+            let part_cnt = payload.primitives.len();
+            let tex_cnt: usize = payload
+                .primitives
+                .iter()
+                .map(|p| {
+                    usize::from(p.base_color_texture.is_some())
+                        + usize::from(p.normal_texture.is_some())
+                        + usize::from(p.metallic_roughness_texture.is_some())
+                })
+                .sum();
+            let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(scene);
+            let final_name = make_unique_copy_name(&stem, &existing_names);
+            history.queue_setup_undo(
+                format!("Import Mesh '{final_name}'"),
+                pre_imgs,
+                pre_meshes,
+            );
+            let ent = spawn_imported_mesh_entity(
+                commands,
+                assets,
+                final_name.clone(),
+                Arc::new(payload),
+            );
+            if setup_wb.workspace_mode == WORKSPACE_MODE_SETUP {
+                for (_, mut o, _, _, _, _) in scene.objects_q.iter_mut() {
+                    o.selected = false;
+                }
+                setup_wb.selected_entity = Some(ent);
+                setup_wb.active_tool = SetupToolKind::EditObject;
+                setup_wb.edit_snapshot = None;
+            }
+            setup_wb.push_toast(
+                icons::POLYGON,
+                format!(
+                    "Imported '{final_name}' ({part_cnt} part(s), {tex_cnt} texture(s))"
+                ),
+                ShredderAccent::Green,
+            );
+        }
+        Err(e) => {
+            setup_wb.push_toast(icons::WARNING, e, ShredderAccent::Red);
+        }
+    }
+    assets.redraw.write(RequestRedraw);
+}
+
+fn spawn_imported_step_from_path_into_scene(
+    commands: &mut Commands,
+    assets: &mut SetupSpawnAssets,
+    scene: &SetupSceneQueries,
+    history: &mut SceneHistory,
+    setup_wb: &mut SetupWorkbenchState,
+    path: &std::path::Path,
+) {
+    match std::fs::read_to_string(path) {
+        Ok(step_txt) => match import_step_exploded_surfaces(&step_txt) {
+            Ok(faces) => {
+                let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(scene);
+                let count = faces.len();
+                history.queue_setup_undo(
+                    format!("Import STEP ({count} faces)"),
+                    pre_imgs,
+                    pre_meshes,
+                );
+                let mut existing_names: Vec<String> = scene
+                    .objects_q
+                    .iter()
+                    .map(|(_, o, _, _, _, _)| o.name.clone())
+                    .collect();
+                let env_tex = assets
+                    .hdri
+                    .as_ref()
+                    .map(|h| h.env_texture.clone())
+                    .unwrap_or_default();
+                for (fname, surf_data) in faces {
+                    let uniq = make_unique_copy_name(&fname, &existing_names);
+                    existing_names.push(uniq.clone());
+                    let scene_obj = CadSceneObject::new(
+                        uniq,
+                        CadObjectKind::Surface,
+                        assets.seq.next(),
+                    );
+                    spawn_nurbs_surface_entity(
+                        commands,
+                        &mut assets.meshes,
+                        &mut assets.std_materials,
+                        &mut assets.cad_materials,
+                        &assets.shared,
+                        scene_obj,
+                        surf_data,
+                        Transform::IDENTITY,
+                        env_tex.clone(),
+                    );
+                }
+                setup_wb.push_toast(
+                    icons::SQUARES_FOUR,
+                    format!("Imported STEP -> {count} exploded surface(s)"),
+                    ShredderAccent::Green,
+                );
+            }
+            Err(e) => {
+                setup_wb.push_toast(icons::WARNING, e, ShredderAccent::Red);
+            }
+        },
+        Err(e) => {
+            setup_wb.push_toast(
+                icons::WARNING,
+                format!("Could not read STEP file: {e}"),
+                ShredderAccent::Red,
+            );
+        }
+    }
+    assets.redraw.write(RequestRedraw);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_handle_external_drops_system(
+    mut commands: Commands,
+    mut file_drops: MessageReader<bevy::window::FileDragAndDrop>,
+    drop_channel: Res<ExternalDropChannel>,
+    project_dialogs: Option<Res<crate::project_file::ProjectDialogChannel>>,
+    mut setup_wb: ResMut<SetupWorkbenchState>,
+    mut history: ResMut<SceneHistory>,
+    mut assets: SetupSpawnAssets,
+    mut scene: SetupSceneQueries,
+) {
+    let mut items: Vec<ExternalDropItem> = drop_channel.drain();
+    for ev in file_drops.read() {
+        if let bevy::window::FileDragAndDrop::DroppedFile { path_buf, .. } = ev {
+            items.push(ExternalDropItem::FilePath(path_buf.clone()));
+        }
+    }
+    if items.is_empty() {
+        return;
+    }
+
+    for item in items {
+        match item {
+            ExternalDropItem::FilePath(path) => {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Dropped")
+                    .to_owned();
+                match ext.as_str() {
+                    "shred" => {
+                        if let Some(ref dlg) = project_dialogs {
+                            dlg.queue_open_path(path);
+                        }
+                    }
+                    "svg" => match std::fs::read_to_string(&path) {
+                        Ok(svg_txt) => {
+                            spawn_imported_svg_into_scene(
+                                &mut commands,
+                                &mut assets,
+                                &scene,
+                                &mut history,
+                                &mut setup_wb,
+                                &stem,
+                                &svg_txt,
+                            );
+                        }
+                        Err(e) => {
+                            setup_wb.push_toast(
+                                icons::WARNING,
+                                format!("Could not read dropped SVG: {e}"),
+                                ShredderAccent::Red,
+                            );
+                        }
+                    },
+                    "obj" | "gltf" | "glb" => {
+                        spawn_imported_mesh_from_path_into_scene(
+                            &mut commands,
+                            &mut assets,
+                            &mut scene,
+                            &mut history,
+                            &mut setup_wb,
+                            &path,
+                        );
+                    }
+                    "step" | "stp" => {
+                        spawn_imported_step_from_path_into_scene(
+                            &mut commands,
+                            &mut assets,
+                            &scene,
+                            &mut history,
+                            &mut setup_wb,
+                            &path,
+                        );
+                    }
+                    _ => match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            if let Some((w, h, rgba)) = decode_image_rgba(&bytes) {
+                                spawn_imported_image_rgba_into_scene(
+                                    &mut commands,
+                                    &mut assets,
+                                    &mut scene,
+                                    &mut history,
+                                    &mut setup_wb,
+                                    &stem,
+                                    w,
+                                    h,
+                                    &rgba,
+                                );
+                            } else {
+                                setup_wb.push_toast(
+                                    icons::WARNING,
+                                    format!("Unsupported dropped file '.{ext}'"),
+                                    ShredderAccent::Red,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            setup_wb.push_toast(
+                                icons::WARNING,
+                                format!("Could not read dropped file: {e}"),
+                                ShredderAccent::Red,
+                            );
+                        }
+                    },
+                }
+            }
+            ExternalDropItem::ImageBytes { name, bytes } => {
+                let stem = std::path::Path::new(&name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("DroppedImage")
+                    .to_owned();
+                let is_svg = name.to_ascii_lowercase().ends_with(".svg")
+                    || bytes
+                        .iter()
+                        .take(512)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .windows(4)
+                        .any(|w| w.eq_ignore_ascii_case(b"<svg"));
+                if is_svg {
+                    if let Ok(svg_txt) = std::str::from_utf8(&bytes) {
+                        spawn_imported_svg_into_scene(
+                            &mut commands,
+                            &mut assets,
+                            &scene,
+                            &mut history,
+                            &mut setup_wb,
+                            &stem,
+                            svg_txt,
+                        );
+                    }
+                } else if let Some((w, h, rgba)) = decode_image_rgba(&bytes) {
+                    spawn_imported_image_rgba_into_scene(
+                        &mut commands,
+                        &mut assets,
+                        &mut scene,
+                        &mut history,
+                        &mut setup_wb,
+                        &stem,
+                        w,
+                        h,
+                        &rgba,
+                    );
+                } else {
+                    setup_wb.push_toast(
+                        icons::WARNING,
+                        "Dropped web content could not be decoded as an image",
+                        ShredderAccent::Red,
+                    );
+                }
+            }
+            ExternalDropItem::RgbaImage {
+                name,
+                width,
+                height,
+                rgba,
+            } => {
+                spawn_imported_image_rgba_into_scene(
+                    &mut commands,
+                    &mut assets,
+                    &mut scene,
+                    &mut history,
+                    &mut setup_wb,
+                    &name,
+                    width,
+                    height,
+                    &rgba,
+                );
+            }
+            ExternalDropItem::Error(err) => {
+                setup_wb.push_toast(icons::WARNING, err, ShredderAccent::Red);
+            }
+        }
+    }
+    assets.redraw.write(RequestRedraw);
+}
+
 fn setup_process_actions_system(
     mut commands: Commands,
     mut setup_wb: ResMut<SetupWorkbenchState>,
@@ -1014,6 +1515,7 @@ fn setup_process_actions_system(
                 for (e, mut o, _, _, _, _) in scene.objects_q.iter_mut() {
                     o.selected = e == ent;
                 }
+                setup_wb.edit_snapshot = capture_edit_snapshot_for_entity(ent, &scene);
                 setup_wb.selected_entity = Some(ent);
                 setup_wb.active_tool = SetupToolKind::EditObject;
                 setup_wb.calibration = None;
@@ -1097,7 +1599,65 @@ fn setup_process_actions_system(
                 };
                 assets.redraw.write(RequestRedraw);
             }
+            SetupAction::CancelEditSession => {
+                if let Some(snap) = setup_wb.edit_snapshot.take() {
+                    match snap {
+                        SetupEditSnapshot::Image {
+                            entity,
+                            width_m,
+                            height_m,
+                            lock_aspect,
+                            opacity,
+                            position,
+                            rotation_deg,
+                            scale,
+                        } => {
+                            if let Ok((_, _, Some(mut img), _, _, _)) =
+                                scene.objects_q.get_mut(entity)
+                            {
+                                img.width_m = width_m;
+                                img.height_m = height_m;
+                                img.lock_aspect = lock_aspect;
+                                img.opacity = opacity;
+                                img.position = position;
+                                img.rotation_deg = rotation_deg;
+                                img.scale = scale;
+                                img.dirty_mesh = true;
+                                img.dirty_mat = true;
+                            }
+                        }
+                        SetupEditSnapshot::Mesh {
+                            entity,
+                            position,
+                            rotation_deg,
+                            scale,
+                            uniform_scale,
+                        } => {
+                            if let Ok((_, _, _, Some(mut im), _, _)) =
+                                scene.objects_q.get_mut(entity)
+                            {
+                                im.position = position;
+                                im.rotation_deg = rotation_deg;
+                                im.scale = scale;
+                                im.uniform_scale = uniform_scale;
+                            }
+                        }
+                    }
+                }
+                setup_wb.active_tool = SetupToolKind::Idle;
+                setup_wb.calibration = None;
+                setup_wb.gizmo_drag = None;
+                setup_wb.modal_transform = None;
+                setup_wb.selected_entity = None;
+                for (_, mut o, _, _, _, _) in scene.objects_q.iter_mut() {
+                    if o.kind.is_setup_only() {
+                        o.selected = false;
+                    }
+                }
+                assets.redraw.write(RequestRedraw);
+            }
             SetupAction::ExitActiveSession => {
+                setup_wb.edit_snapshot = None;
                 setup_wb.active_tool = SetupToolKind::Idle;
                 setup_wb.calibration = None;
                 setup_wb.gizmo_drag = None;
@@ -1156,61 +1716,19 @@ fn setup_process_actions_system(
                         .and_then(|s| s.to_str())
                         .unwrap_or("Imported")
                         .to_owned();
-                    let existing_names: Vec<String> = scene
-                        .objects_q
-                        .iter()
-                        .map(|(_, o, _, _, _, _)| o.name.clone())
-                        .collect();
 
                     if ext == "svg" {
                         match std::fs::read_to_string(&path) {
                             Ok(svg_txt) => {
-                                if let Some(sketch) = import_svg_to_fitpoint_sketch(&svg_txt, 4.0) {
-                                    let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(&scene);
-                                    let curve_cnt = sketch.segments.len();
-                                    let final_name = make_unique_copy_name(&stem, &existing_names);
-                                    history.queue_setup_undo(
-                                        format!("Import SVG '{final_name}'"),
-                                        pre_imgs,
-                                        pre_meshes,
-                                    );
-                                    let env_tex = assets
-                                        .hdri
-                                        .as_ref()
-                                        .map(|h| h.env_texture.clone())
-                                        .unwrap_or_default();
-                                    let scene_obj = CadSceneObject::new(
-                                        final_name.clone(),
-                                        CadObjectKind::Sketch,
-                                        assets.seq.next(),
-                                    );
-                                    let ent = spawn_sketch_entity(
-                                        &mut commands,
-                                        &mut assets.meshes,
-                                        &mut assets.std_materials,
-                                        &mut assets.cad_materials,
-                                        &assets.shared,
-                                        scene_obj,
-                                        sketch,
-                                        Transform::IDENTITY,
-                                        env_tex,
-                                    );
-                                    setup_wb.selected_entity = Some(ent);
-                                    setup_wb.active_tool = SetupToolKind::EditObject;
-                                    setup_wb.push_toast(
-                                        icons::BEZIER_CURVE,
-                                        format!(
-                                            "Imported SVG '{final_name}' ({curve_cnt} fit-point Bezier curve(s))"
-                                        ),
-                                        ShredderAccent::Green,
-                                    );
-                                } else {
-                                    setup_wb.push_toast(
-                                        icons::WARNING,
-                                        "SVG contained no supported vector paths",
-                                        ShredderAccent::Red,
-                                    );
-                                }
+                                spawn_imported_svg_into_scene(
+                                    &mut commands,
+                                    &mut assets,
+                                    &scene,
+                                    &mut history,
+                                    &mut setup_wb,
+                                    &stem,
+                                    &svg_txt,
+                                );
                             }
                             Err(e) => {
                                 setup_wb.push_toast(
@@ -1223,40 +1741,22 @@ fn setup_process_actions_system(
                     } else {
                         match std::fs::read(&path) {
                             Ok(bytes) => {
-                                if let Some((w, h, rgba)) = decode_image_rgba(&bytes)
-                                    && let Some(tex) =
-                                        EmbeddedTextureData::from_rgba(&stem, w, h, &rgba)
-                                {
-                                    let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(&scene);
-                                    let final_name = make_unique_copy_name(&stem, &existing_names);
-                                    if let Some(ent) = spawn_reference_image_entity(
+                                if let Some((w, h, rgba)) = decode_image_rgba(&bytes) {
+                                    spawn_imported_image_rgba_into_scene(
                                         &mut commands,
                                         &mut assets,
-                                        final_name.clone(),
-                                        Arc::new(tex),
+                                        &mut scene,
+                                        &mut history,
+                                        &mut setup_wb,
+                                        &stem,
                                         w,
                                         h,
-                                    ) {
-                                        history.queue_setup_undo(
-                                            format!("Import Image '{final_name}'"),
-                                            pre_imgs,
-                                            pre_meshes,
-                                        );
-                                        for (_, mut o, _, _, _, _) in scene.objects_q.iter_mut() {
-                                            o.selected = false;
-                                        }
-                                        setup_wb.selected_entity = Some(ent);
-                                        setup_wb.active_tool = SetupToolKind::EditObject;
-                                        setup_wb.push_toast(
-                                            icons::IMAGE,
-                                            format!("Imported reference '{final_name}' ({w}×{h}px)"),
-                                            ShredderAccent::Green,
-                                        );
-                                    }
+                                        &rgba,
+                                    );
                                 } else {
                                     setup_wb.push_toast(
                                         icons::WARNING,
-                                        "Failed to decode PNG/JPEG image",
+                                        "Failed to decode image",
                                         ShredderAccent::Red,
                                     );
                                 }
@@ -1280,59 +1780,14 @@ fn setup_process_actions_system(
                     .add_filter("3D Meshes", &["obj", "gltf", "glb"])
                     .pick_file()
                 {
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Imported Mesh")
-                        .to_owned();
-                    let existing_names: Vec<String> = scene
-                        .objects_q
-                        .iter()
-                        .map(|(_, o, _, _, _, _)| o.name.clone())
-                        .collect();
-                    match import_mesh_from_path(&path) {
-                        Ok(payload) => {
-                            let part_cnt = payload.primitives.len();
-                            let tex_cnt: usize = payload
-                                .primitives
-                                .iter()
-                                .map(|p| {
-                                    usize::from(p.base_color_texture.is_some())
-                                        + usize::from(p.normal_texture.is_some())
-                                        + usize::from(p.metallic_roughness_texture.is_some())
-                                })
-                                .sum();
-                            let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(&scene);
-                            let final_name = make_unique_copy_name(&stem, &existing_names);
-                            history.queue_setup_undo(
-                                format!("Import Mesh '{final_name}'"),
-                                pre_imgs,
-                                pre_meshes,
-                            );
-                            let ent = spawn_imported_mesh_entity(
-                                &mut commands,
-                                &mut assets,
-                                final_name.clone(),
-                                Arc::new(payload),
-                            );
-                            for (_, mut o, _, _, _, _) in scene.objects_q.iter_mut() {
-                                o.selected = false;
-                            }
-                            setup_wb.selected_entity = Some(ent);
-                            setup_wb.active_tool = SetupToolKind::EditObject;
-                            setup_wb.push_toast(
-                                icons::POLYGON,
-                                format!(
-                                    "Imported '{final_name}' ({part_cnt} part(s), {tex_cnt} texture(s))"
-                                ),
-                                ShredderAccent::Green,
-                            );
-                        }
-                        Err(e) => {
-                            setup_wb.push_toast(icons::WARNING, e, ShredderAccent::Red);
-                        }
-                    }
-                    assets.redraw.write(RequestRedraw);
+                    spawn_imported_mesh_from_path_into_scene(
+                        &mut commands,
+                        &mut assets,
+                        &mut scene,
+                        &mut history,
+                        &mut setup_wb,
+                        &path,
+                    );
                 }
             }
             SetupAction::ImportStep => {
@@ -1342,65 +1797,14 @@ fn setup_process_actions_system(
                     .add_filter("STEP CAD", &["step", "stp"])
                     .pick_file()
                 {
-                    match std::fs::read_to_string(&path) {
-                        Ok(step_txt) => match import_step_exploded_surfaces(&step_txt) {
-                            Ok(faces) => {
-                                let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(&scene);
-                                let count = faces.len();
-                                history.queue_setup_undo(
-                                    format!("Import STEP ({count} faces)"),
-                                    pre_imgs,
-                                    pre_meshes,
-                                );
-                                let mut existing_names: Vec<String> = scene
-                                    .objects_q
-                                    .iter()
-                                    .map(|(_, o, _, _, _, _)| o.name.clone())
-                                    .collect();
-                                let env_tex = assets
-                                    .hdri
-                                    .as_ref()
-                                    .map(|h| h.env_texture.clone())
-                                    .unwrap_or_default();
-                                for (fname, surf_data) in faces {
-                                    let uniq = make_unique_copy_name(&fname, &existing_names);
-                                    existing_names.push(uniq.clone());
-                                    let scene_obj = CadSceneObject::new(
-                                        uniq,
-                                        CadObjectKind::Surface,
-                                        assets.seq.next(),
-                                    );
-                                    spawn_nurbs_surface_entity(
-                                        &mut commands,
-                                        &mut assets.meshes,
-                                        &mut assets.std_materials,
-                                        &mut assets.cad_materials,
-                                        &assets.shared,
-                                        scene_obj,
-                                        surf_data,
-                                        Transform::IDENTITY,
-                                        env_tex.clone(),
-                                    );
-                                }
-                                setup_wb.push_toast(
-                                    icons::SQUARES_FOUR,
-                                    format!("Imported STEP -> {count} exploded surface(s)"),
-                                    ShredderAccent::Green,
-                                );
-                            }
-                            Err(e) => {
-                                setup_wb.push_toast(icons::WARNING, e, ShredderAccent::Red);
-                            }
-                        },
-                        Err(e) => {
-                            setup_wb.push_toast(
-                                icons::WARNING,
-                                format!("Could not read STEP file: {e}"),
-                                ShredderAccent::Red,
-                            );
-                        }
-                    }
-                    assets.redraw.write(RequestRedraw);
+                    spawn_imported_step_from_path_into_scene(
+                        &mut commands,
+                        &mut assets,
+                        &scene,
+                        &mut history,
+                        &mut setup_wb,
+                        &path,
+                    );
                 }
             }
             SetupAction::ExecuteMeshExport {
@@ -1827,7 +2231,7 @@ fn setup_viewport_interaction_system(
             if setup_wb.active_tool == SetupToolKind::CalibrateImage {
                 setup_wb.push_action(SetupAction::CancelCalibration);
             } else if setup_wb.active_tool == SetupToolKind::EditObject {
-                setup_wb.push_action(SetupAction::ExitActiveSession);
+                setup_wb.push_action(SetupAction::CancelEditSession);
             }
             return;
         }
@@ -2428,42 +2832,99 @@ pub fn render_setup_right_card(
         }
     };
 
+    let header_h = 26.0;
+    let footer_h = 44.0;
+    let header_rect = Rect::from_min_size(inner.min, vec2(inner.width(), header_h));
+    let footer_rect = Rect::from_min_max(
+        pos2(inner.left(), (inner.bottom() - footer_h).max(inner.top() + 56.0)),
+        inner.max,
+    );
+    let body_bottom = if in_session {
+        (footer_rect.top() - 8.0).max(header_rect.bottom() + 40.0)
+    } else {
+        inner.bottom()
+    };
+    let body_rect = Rect::from_min_max(
+        pos2(inner.left(), header_rect.bottom() + 8.0),
+        pos2(inner.right(), body_bottom),
+    );
+
     egui::Area::new(Id::new("shredder_setup_right_card"))
         .order(egui::Order::Middle)
-        .fixed_pos(inner.min)
-        .default_size(inner.size())
+        .fixed_pos(right_rect.min)
+        .default_size(right_rect.size())
         .constrain_to(right_rect)
         .show(ctx, |ui| {
-            let content_w = inner.width().max(110.0);
-            ui.set_min_size(vec2(content_w, inner.height()));
-            ui.set_max_size(vec2(content_w, inner.height()));
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.set_min_size(right_rect.size());
+            ui.set_max_size(right_rect.size());
 
-            // Header with identical 22x22 caret collapse button
-            ui.horizontal(|ui| {
-                ui.set_width(content_w);
-                ui.label(
-                    egui::RichText::new(header_title)
-                        .font(text_font(15.0))
-                        .strong()
-                        .color(pal.text_primary),
+            // Header matching Sketch Mode's exact card shell header & 22x22 collapse caret
+            ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+                ui.set_clip_rect(header_rect);
+                let title_g = ui.painter().layout_no_wrap(
+                    header_title.to_owned(),
+                    text_font(16.0),
+                    pal.text_primary,
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if render_shared_collapse_caret(ui, "Collapse Panel") {
-                        *right_panel_open = false;
-                    }
-                });
+                ui.painter().galley(
+                    pos2(
+                        header_rect.center().x - title_g.size().x * 0.5,
+                        header_rect.center().y - title_g.size().y * 0.5,
+                    ),
+                    title_g,
+                    pal.text_primary,
+                );
+
+                let col_rect = Rect::from_center_size(
+                    pos2(header_rect.right() - 11.0, header_rect.center().y),
+                    vec2(22.0, 22.0),
+                );
+                let col_resp = ui.interact(
+                    col_rect,
+                    Id::new(("shredder_setup_right_card", "collapse_panel_btn")),
+                    Sense::click(),
+                );
+                if col_resp.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        col_rect,
+                        CornerRadius::from(6.0),
+                        pal.surface_hover,
+                    );
+                }
+                let col_tint = if col_resp.hovered() {
+                    pal.accent_primary
+                } else {
+                    pal.text_muted
+                };
+                let col_g = ui.painter().layout_no_wrap(
+                    icons::CARET_RIGHT.to_owned(),
+                    icon_font(13.0),
+                    col_tint,
+                );
+                ui.painter()
+                    .galley(col_rect.center() - col_g.size() * 0.5, col_g, col_tint);
+                if col_resp.on_hover_text("Collapse Panel").clicked() {
+                    *right_panel_open = false;
+                }
             });
-            shredder_divider(ui);
 
-            let footer_reserve = if in_session { 52.0 } else { 0.0 };
-            let scroll_h = (ui.available_height() - footer_reserve).max(80.0);
-
-            egui::ScrollArea::vertical()
-                .id_salt("shredder_setup_right_scroll")
-                .auto_shrink([false, false])
-                .max_height(scroll_h)
-                .show(ui, |ui| {
+            let scroll_content_w = (body_rect.width() - 8.0).max(110.0);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                ui.set_clip_rect(body_rect);
+                ui.set_min_size(body_rect.size());
+                ui.set_max_size(body_rect.size());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                shredder_divider(ui);
+                let scroll_h = ui.available_height().max(80.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("shredder_setup_right_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(scroll_h)
+                    .show(ui, |ui| {
+                        ui.set_min_width(scroll_content_w);
+                        ui.set_max_width(scroll_content_w);
+                        let content_w = scroll_content_w;
                     if !in_session {
                         // ---- IDLE SETUP MENU (Matches Sketch Mode Create New) ----
                         ui.label(
@@ -2810,17 +3271,6 @@ pub fn render_setup_right_card(
                                 setup_wb.pending_ui_undo_label = Some(format!("Edit {sel_name}"));
                                 setup_wb.ui_edit_undo_recorded = true;
                             }
-                            ui.add_space(4.0);
-                            shredder_divider(ui);
-                            if ShredderPillButton::new("Delete Reference")
-                                .icon(icons::TRASH)
-                                .accent(ShredderAccent::Red)
-                                .height(28.0)
-                                .show(ui)
-                                .clicked()
-                            {
-                                setup_wb.push_action(SetupAction::DeleteSetupEntity(sel_e));
-                            }
                         } else if let Ok((_, mut im)) = mesh_q.get_mut(sel_e) {
                             let prev_im_state = (
                                 im.position,
@@ -2932,17 +3382,6 @@ pub fn render_setup_right_card(
                                 setup_wb.pending_ui_undo_label = Some(format!("Edit {sel_name}"));
                                 setup_wb.ui_edit_undo_recorded = true;
                             }
-                            ui.add_space(4.0);
-                            shredder_divider(ui);
-                            if ShredderPillButton::new("Delete Mesh")
-                                .icon(icons::TRASH)
-                                .accent(ShredderAccent::Red)
-                                .height(28.0)
-                                .show(ui)
-                                .clicked()
-                            {
-                                setup_wb.push_action(SetupAction::DeleteSetupEntity(sel_e));
-                            }
                         } else if let Some(&(_, _, CadObjectKind::Sketch, c, seg_count)) =
                             setup_scene_items.iter().find(|(e, ..)| *e == sel_e)
                         {
@@ -3024,12 +3463,10 @@ pub fn render_setup_right_card(
                         }
                     }
                 });
+            });
 
-            // ---- PINNED BOTTOM FOOTER WHEN ACTIVE (Unified Confirm/Cancel style) ----
+            // ---- PINNED BOTTOM FOOTER WHEN ACTIVE (Exact Sketch Mode Confirm/Cancel position) ----
             if in_session {
-                shredder_divider(ui);
-                let (footer_rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 44.0), egui::Sense::hover());
                 if setup_wb.active_tool == SetupToolKind::CalibrateImage {
                     let ready = setup_wb
                         .calibration
@@ -3055,19 +3492,23 @@ pub fn render_setup_right_card(
                         setup_wb.push_action(SetupAction::CancelCalibration);
                     }
                 } else {
-                    let (done_clicked, _) = crate::ui::render_right_panel_confirm_cancel_footer(
-                        ui,
-                        footer_rect,
-                        true,
-                        "Done",
-                        "Finish editing & return to Setup menu (Esc)",
-                        true,
-                        false,
-                        "Cancel",
-                        "",
-                    );
-                    if done_clicked {
+                    let (ok_clicked, cancel_clicked) =
+                        crate::ui::render_right_panel_confirm_cancel_footer(
+                            ui,
+                            footer_rect,
+                            true,
+                            "Confirm",
+                            "Confirm edits & finish",
+                            true,
+                            true,
+                            "Cancel",
+                            "Discard edits & exit (Esc)",
+                        );
+                    if ok_clicked {
                         setup_wb.push_action(SetupAction::ExitActiveSession);
+                    }
+                    if cancel_clicked {
+                        setup_wb.push_action(SetupAction::CancelEditSession);
                     }
                 }
             }
