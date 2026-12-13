@@ -370,6 +370,7 @@ pub struct ShredderPillButton<'a> {
     icon: Option<&'a str>,
     accent: ShredderAccent,
     height: f32,
+    min_width: Option<f32>,
     selected: bool,
     enabled: bool,
     outlined: bool,
@@ -382,6 +383,7 @@ impl<'a> ShredderPillButton<'a> {
             icon: None,
             accent: ShredderAccent::Blue,
             height: 34.0,
+            min_width: None,
             selected: false,
             enabled: true,
             outlined: false,
@@ -400,6 +402,11 @@ impl<'a> ShredderPillButton<'a> {
 
     pub fn height(mut self, height: f32) -> Self {
         self.height = height.max(24.0);
+        self
+    }
+
+    pub fn min_width(mut self, width: f32) -> Self {
+        self.min_width = Some(width.max(0.0));
         self
     }
 
@@ -432,7 +439,9 @@ impl<'a> ShredderPillButton<'a> {
         });
 
         let icon_w = icon_galley.as_ref().map_or(0.0, |g| g.size().x + 8.0);
-        let width = (text_galley.size().x + icon_w + 28.0).max(self.height * 1.6);
+        let width = (text_galley.size().x + icon_w + 28.0)
+            .max(self.height * 1.6)
+            .max(self.min_width.unwrap_or(0.0));
 
         let (rect, response) = ui.allocate_exact_size(
             vec2(width, self.height),

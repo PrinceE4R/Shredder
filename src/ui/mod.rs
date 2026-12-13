@@ -12,7 +12,10 @@ pub mod text_field;
 pub mod theme;
 
 pub use button::{ExpandMode, IsoFaceIcon, ShredderButton, ShredderPillButton};
-pub use card::{ShredderCard, ShredderDialog};
+pub use card::{
+    ShredderCard, ShredderDialog, modal_blur_texture, paint_frosted_modal_backdrop,
+    set_modal_blur_texture,
+};
 pub use color_picker::{
     ColorPickerOutcome, GlobalColorPickerState, ShredderColorPicker,
     show_global_color_picker_dialog,

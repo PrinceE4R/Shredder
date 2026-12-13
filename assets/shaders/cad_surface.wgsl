@@ -50,32 +50,32 @@ fn sample_hdri_linear(dir: vec3<f32>, lod: f32) -> vec3<f32> {
     return max(hdr_lin * exposure, vec3<f32>(0.0));
 }
 
-// High-contrast studio cyclorama with softboxes so metals, clearcoats & glass look sharp even without an HDRI
+// High-contrast studio cyclorama with softboxes so metals, clearcoats & glass read cleanly even without an HDRI
 fn studio_env_procedural(dir_in: vec3<f32>, roughness: f32) -> vec3<f32> {
     let d = normalize(dir_in);
     let up = d.z;
-    let horizon = smoothstep(-0.35, 0.45, up);
-    let floor_col = vec3<f32>(0.055, 0.060, 0.072);
-    let mid_col = vec3<f32>(0.18, 0.20, 0.24);
-    let zenith_col = vec3<f32>(0.42, 0.47, 0.56);
-    var col = mix(floor_col, mid_col, smoothstep(-0.55, 0.05, up));
+    let horizon = smoothstep(-0.32, 0.48, up);
+    let floor_col = vec3<f32>(0.065, 0.070, 0.084);
+    let mid_col = vec3<f32>(0.21, 0.23, 0.27);
+    let zenith_col = vec3<f32>(0.48, 0.53, 0.62);
+    var col = mix(floor_col, mid_col, smoothstep(-0.52, 0.06, up));
     col = mix(col, zenith_col, horizon);
 
-    let blur = mix(0.06, 0.48, roughness * roughness);
+    let blur = mix(0.05, 0.46, roughness * roughness);
 
     // Primary overhead studio softbox (slightly warm)
     let sb1_dir = normalize(vec3<f32>(0.42, -0.36, 0.83));
     let sb1 = smoothstep(0.84 - blur, 0.97, dot(d, sb1_dir));
-    col += vec3<f32>(1.45, 1.40, 1.32) * sb1 * (1.0 - 0.55 * roughness);
+    col += vec3<f32>(1.55, 1.50, 1.42) * sb1 * (1.0 - 0.52 * roughness);
 
     // Cool left strip light
     let sb2_dir = normalize(vec3<f32>(-0.78, 0.42, 0.46));
     let sb2 = smoothstep(0.76 - blur, 0.95, dot(d, sb2_dir));
-    col += vec3<f32>(0.68, 0.82, 1.08) * sb2 * (1.0 - 0.45 * roughness);
+    col += vec3<f32>(0.74, 0.88, 1.12) * sb2 * (1.0 - 0.42 * roughness);
 
-    // Horizon specular strip band for crisp metallic curvature reading
-    let band = exp(-pow((up - 0.14) / (0.09 + roughness * 0.35), 2.0));
-    col += vec3<f32>(0.32, 0.35, 0.40) * band * (1.0 - 0.5 * roughness);
+    // Crisp horizon reflection band for metallic curvature readability
+    let band = exp(-pow((up - 0.14) / (0.085 + roughness * 0.34), 2.0));
+    col += vec3<f32>(0.36, 0.39, 0.45) * band * (1.0 - 0.48 * roughness);
 
     return col;
 }
@@ -92,7 +92,7 @@ fn sample_env_linear(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     return proc_env;
 }
 
-// Physically-inspired GGX microfacet BRDF helpers
+// GGX microfacet BRDF helpers
 fn distribution_ggx(ndoth: f32, roughness: f32) -> f32 {
     let a = max(roughness * roughness, 0.002);
     let a2 = a * a;
@@ -128,14 +128,15 @@ fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> v
     return f0 + (max_f - f0) * p;
 }
 
-// Physical thin-film interference spectrum (phase shift across R/G/B wavelengths)
-fn thin_film_iridescence(cos_theta: f32, film_phase: f32) -> vec3<f32> {
-    let opd = film_phase * sqrt(max(1.0 - 0.56 * (1.0 - cos_theta * cos_theta), 0.05));
-    let phase = opd * TAU;
-    let r = 0.5 + 0.5 * cos(phase * 1.00);
-    let g = 0.5 + 0.5 * cos(phase * 1.18 + 2.0943951);
-    let b = 0.5 + 0.5 * cos(phase * 1.42 + 4.1887902);
-    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.02), vec3<f32>(1.0));
+// Vivid full-spectrum iridescent rainbow curve (clean multi-hue sweep across view & curvature)
+fn iridescent_rainbow(phase_in: f32) -> vec3<f32> {
+    let p = phase_in * TAU;
+    let raw = vec3<f32>(
+        0.5 + 0.5 * cos(p),
+        0.5 + 0.5 * cos(p + 2.0943951),
+        0.5 + 0.5 * cos(p + 4.1887902),
+    );
+    return pow(clamp(raw, vec3<f32>(0.02), vec3<f32>(1.0)), vec3<f32>(1.15));
 }
 
 fn make_orthonormal_basis(n: vec3<f32>) -> mat2x3<f32> {
@@ -219,7 +220,7 @@ fn eval_pbr_studio(
     let l3 = normalize(vec3<f32>(1.8, 3.6, -6.5));
 
     let c1 = vec3<f32>(2.35, 2.28, 2.18);
-    let c2 = vec3<f32>(0.85, 0.98, 1.18);
+    let c2 = vec3<f32>(0.88, 1.00, 1.20);
     let c3 = vec3<f32>(0.55, 0.60, 0.72);
 
     var lo = eval_single_light(n, v, t, b, l1, c1, albedo, metallic, roughness, aniso_y, f0, clearcoat, cc_rough);
@@ -247,11 +248,11 @@ fn eval_pbr_studio(
 
 fn heatmap_scientific_k(t_in: f32) -> vec3<f32> {
     let u = clamp(t_in * 0.5 + 0.5, 0.0, 1.0);
-    let c0 = vec3<f32>(0.05, 0.14, 0.68);
-    let c1 = vec3<f32>(0.04, 0.66, 0.82);
-    let c2 = vec3<f32>(0.12, 0.74, 0.30);
-    let c3 = vec3<f32>(0.96, 0.76, 0.10);
-    let c4 = vec3<f32>(0.88, 0.12, 0.14);
+    let c0 = vec3<f32>(0.06, 0.16, 0.78);
+    let c1 = vec3<f32>(0.02, 0.72, 0.88);
+    let c2 = vec3<f32>(0.10, 0.80, 0.30);
+    let c3 = vec3<f32>(0.98, 0.80, 0.08);
+    let c4 = vec3<f32>(0.92, 0.12, 0.14);
     if u < 0.25 {
         return mix(c0, c1, u * 4.0);
     } else if u < 0.50 {
@@ -262,17 +263,25 @@ fn heatmap_scientific_k(t_in: f32) -> vec3<f32> {
     return mix(c3, c4, (u - 0.75) * 4.0);
 }
 
+fn heatmap_scientific_h(t_in: f32) -> vec3<f32> {
+    let u = clamp(t_in * 0.5 + 0.5, 0.0, 1.0);
+    let c_neg = vec3<f32>(0.06, 0.46, 0.96);
+    let c_mid = vec3<f32>(0.14, 0.82, 0.48);
+    let c_pos = vec3<f32>(0.96, 0.16, 0.44);
+    if u < 0.5 {
+        return mix(c_neg, c_mid, u * 2.0);
+    }
+    return mix(c_mid, c_pos, (u - 0.5) * 2.0);
+}
+
 @fragment
 fn fragment(in: FragIn, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    var n = normalize(in.world_normal);
-    if !is_front {
-        n = -n;
-    }
-
     var v = normalize(-mat.cam_fwd_kind.xyz);
     var v_refl = v;
     if mat.cam_pos_ortho.w < 0.5 {
-        v = normalize(mat.cam_pos_ortho.xyz - in.world_position.xyz);
+        let to_cam = mat.cam_pos_ortho.xyz - in.world_position.xyz;
+        let to_cam_len = length(to_cam);
+        v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / to_cam_len, to_cam_len > 1e-5);
         v_refl = v;
     } else {
         let cam_dist = max(length(mat.cam_pos_ortho.xyz), 2.0);
@@ -282,15 +291,23 @@ fn fragment(in: FragIn, @builtin(front_facing) is_front: bool) -> @location(0) v
         v_refl = normalize(v - lat * spread);
     }
 
+    let n_len = length(in.world_normal);
+    var n = select(v, in.world_normal / n_len, n_len > 1e-5);
+    if !is_front {
+        n = -n;
+    }
+    // Guarantee double-sided open, mirrored, or Delaunay-trimmed surfaces never invert away from the camera
+    if dot(n, v) < -0.15 {
+        n = -n;
+    }
+
     // Compute screen-space derivatives in uniform control flow (100% WebGPU/Naga compliant)
     let r_view = normalize(reflect(-v, n));
-    let zebra_coord = (dot(r_view, mat.cam_right_sel.xyz) * 0.35 + dot(r_view, mat.cam_up_pad.xyz) * 0.92) * 10.5;
+    let zebra_coord = (dot(r_view, mat.cam_right_sel.xyz) * 0.35 + dot(r_view, mat.cam_up_pad.xyz) * 0.92) * 10.0;
     let zebra_fw = max(fwidth(zebra_coord), 0.002);
     let k_fw = max(fwidth(in.uv.x * 6.0), 0.002);
     let h_fw = max(fwidth(in.uv.y * 6.0), 0.002);
     let holo_grid_fw = max(fwidth(in.world_position.xyz * 4.0), vec3<f32>(0.002));
-    let brush_coord = dot(in.world_position.xyz, vec3<f32>(0.8, 0.6, 0.25)) * 120.0;
-    let brush_fw = max(fwidth(brush_coord), 0.01);
 
     let nv = normalize(vec3<f32>(
         dot(n, mat.cam_right_sel.xyz),
@@ -304,135 +321,152 @@ fn fragment(in: FragIn, @builtin(front_facing) is_front: bool) -> @location(0) v
     let refl_dir = normalize(reflect(-v_refl, n));
     let kind = i32(round(mat.cam_fwd_kind.w));
 
-    var lin_col = vec3<f32>(0.32, 0.33, 0.35);
+    var lin_col = vec3<f32>(0.36, 0.38, 0.41);
     var alpha = 1.0;
     var apply_tonemap = true;
 
     if kind == 0 {
-        // 0: Default Studio CAD Matte-Satin Grey (clean industrial design shading)
-        let albedo = vec3<f32>(0.34, 0.355, 0.38);
-        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, albedo, 0.0, 0.56, 0.56, vec3<f32>(0.038), 0.0, 0.2, 0.65);
+        // 0: Default (clean neutral studio CAD grey)
+        let albedo = vec3<f32>(0.40, 0.42, 0.45);
+        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, albedo, 0.0, 0.48, 0.48, vec3<f32>(0.04), 0.0, 0.2, 0.62);
     } else if kind == 1 {
-        // 1: Sculpt Clay (terracotta with warm subsurface terminator scatter & velvety clay rim)
-        let albedo = vec3<f32>(0.42, 0.115, 0.062);
-        var clay = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, albedo, 0.0, 0.68, 0.68, vec3<f32>(0.032), 0.0, 0.2, 0.42);
+        // 1: Sculpt Clay (classic warm ZBrush/Blender terracotta sculpt clay)
+        let albedo = vec3<f32>(0.56, 0.145, 0.075);
+        var clay = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, albedo, 0.0, 0.62, 0.62, vec3<f32>(0.035), 0.0, 0.2, 0.40);
         let l1 = normalize(vec3<f32>(5.5, -4.8, 7.8));
         let wrap = clamp((dot(n, l1) + 0.45) / 1.45, 0.0, 1.0);
         let sss_band = wrap * (1.0 - max(dot(n, l1), 0.0));
-        let rim = pow(1.0 - ndotv, 3.0) * 0.14;
-        clay += vec3<f32>(0.48, 0.13, 0.05) * sss_band * 0.42 + vec3<f32>(0.55, 0.25, 0.16) * rim;
+        let rim = pow(1.0 - ndotv, 2.8) * 0.16;
+        clay += vec3<f32>(0.58, 0.16, 0.06) * sss_band * 0.46 + vec3<f32>(0.62, 0.26, 0.15) * rim;
         lin_col = clay;
     } else if kind == 2 {
-        // 2: Brushed Steel (true anisotropic GGX brushed stainless with micro-grain modulation)
-        let micro_fade = clamp(1.0 - brush_fw * 0.35, 0.0, 1.0);
-        let grain = sin(brush_coord) * 0.5 + sin(brush_coord * 2.37 + 1.4) * 0.3;
-        let rough_x = clamp(0.24 + grain * 0.035 * micro_fade, 0.14, 0.42);
-        let rough_y = clamp(0.46 + grain * 0.04 * micro_fade, 0.30, 0.62);
-        let f0_steel = vec3<f32>(0.77, 0.80, 0.84) * (1.0 + grain * 0.025 * micro_fade);
-        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, f0_steel, 1.0, rough_x, rough_y, f0_steel, 0.0, 0.1, 1.05);
+        // 2: Solid Metallic / Aluminium Steel (clean machined silver-aluminium steel)
+        let f0_steel = vec3<f32>(0.85, 0.88, 0.92);
+        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, f0_steel, 1.0, 0.20, 0.26, f0_steel, 0.0, 0.1, 1.15);
     } else if kind == 3 {
-        // 3: Bronze Gold (physical satin architectural gold/bronze conductor with anisotropic sheen)
-        let micro_fade = clamp(1.0 - brush_fw * 0.35, 0.0, 1.0);
-        let grain = sin(brush_coord * 0.85) * 0.5;
-        let rough_x = clamp(0.26 + grain * 0.03 * micro_fade, 0.16, 0.42);
-        let rough_y = clamp(0.42 + grain * 0.035 * micro_fade, 0.28, 0.58);
-        let f0_gold = vec3<f32>(0.94, 0.68, 0.28);
-        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, f0_gold, 1.0, rough_x, rough_y, f0_gold, 0.0, 0.1, 1.05);
+        // 3: Bronze-Gold (rich warm architectural bronze-gold metal)
+        let f0_gold = vec3<f32>(0.96, 0.72, 0.29);
+        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, f0_gold, 1.0, 0.21, 0.27, f0_gold, 0.0, 0.1, 1.12);
     } else if kind == 4 {
-        // 4: Prism Silver (thin-film iridescent titanium/PVD over bright polished silver)
-        let irid = thin_film_iridescence(ndotv, 1.65 + nv.x * 0.22 + nv.y * 0.16);
-        let fres = pow(1.0 - ndotv, 2.2);
-        let f0_prism = mix(vec3<f32>(0.82, 0.84, 0.88), irid, 0.32 + 0.56 * fres);
-        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, f0_prism, 0.96, 0.20, 0.20, f0_prism, 0.45, 0.08, 1.12);
+        // 4: Rainbow Metal Light (Iridescent SilverMetal — gleaming silver chrome with vivid rainbow sweep)
+        let phase = (1.0 - ndotv) * 1.15 + nv.x * 0.28 + nv.y * 0.22 + 0.08;
+        let irid = iridescent_rainbow(phase);
+        let irid_mix = 0.26 + 0.56 * smoothstep(0.05, 0.85, 1.0 - ndotv);
+        let silver = vec3<f32>(0.88, 0.90, 0.94);
+        let f0_prism = mix(silver, mix(silver, irid * 1.22, 0.78), irid_mix);
+        var col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, f0_prism, 1.0, 0.16, 0.16, f0_prism, 0.45, 0.06, 1.20);
+        // Preserve vibrant pastel-prism luster through ACES tonemapping
+        col += irid * (0.07 + 0.24 * pow(1.0 - ndotv, 1.55));
+        lin_col = col;
     } else if kind == 5 {
-        // 5: Prism Obsidian (deep carbon-black metal with intense thin-film grazing iridescence)
-        let irid = thin_film_iridescence(ndotv, 1.95 + nv.y * 0.26 - nv.x * 0.18);
-        let fres = pow(1.0 - ndotv, 2.0);
-        let base_obs = vec3<f32>(0.032, 0.036, 0.045);
-        let f0_obs = mix(vec3<f32>(0.18, 0.20, 0.26), irid * 0.95, 0.28 + 0.68 * fres);
-        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, mix(base_obs, irid * 0.55, fres * 0.65), 0.92, 0.19, 0.19, f0_obs, 0.55, 0.07, 1.08);
+        // 5: Rainbow Metal Dark (Iridescent DarkSilverMetal — sleek dark silver/gunmetal with vivid oil-slick rainbow)
+        let phase = (1.0 - ndotv) * 1.25 - nv.x * 0.26 + nv.y * 0.28 + 0.42;
+        let irid = iridescent_rainbow(phase);
+        let irid_strength = 0.24 + 0.68 * smoothstep(0.06, 0.86, 1.0 - ndotv);
+        let dark_silver = vec3<f32>(0.15, 0.17, 0.21);
+        let base_dark = mix(dark_silver, irid * 0.62, irid_strength * 0.72);
+        let f0_dark = mix(vec3<f32>(0.24, 0.27, 0.33), irid * 1.12, irid_strength);
+        var col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, base_dark, 0.96, 0.17, 0.17, f0_dark, 0.58, 0.06, 1.14);
+        col += irid * (0.045 + 0.24 * pow(1.0 - ndotv, 1.65));
+        lin_col = col;
     } else if kind == 6 {
-        // 6: Emerald Gloss (deep emerald polymer with sharp IOR 1.52 dielectric clearcoat)
-        let emerald = vec3<f32>(0.012, 0.26, 0.075);
-        var col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, emerald, 0.0, 0.36, 0.36, vec3<f32>(0.042), 1.0, 0.065, 0.85);
-        // Subtle subsurface emerald internal depth lift
-        col += vec3<f32>(0.01, 0.14, 0.045) * (1.0 - ndotv) * 0.28;
+        // 6: Green Plastic (vibrant glossy CAD green polymer with sharp white clearcoat)
+        let green_alb = vec3<f32>(0.028, 0.40, 0.11);
+        var col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, green_alb, 0.0, 0.30, 0.30, vec3<f32>(0.044), 0.95, 0.055, 0.85);
+        col += vec3<f32>(0.015, 0.14, 0.04) * (1.0 - ndotv) * 0.22;
         lin_col = col;
     } else if kind == 7 {
-        // 7: Matte Rubber (high-roughness vulcanized elastomer with velvet grazing sheen)
-        let rubber = vec3<f32>(0.022, 0.024, 0.027);
-        var col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, rubber, 0.0, 0.86, 0.86, vec3<f32>(0.028), 0.0, 0.4, 0.32);
-        let sheen = pow(1.0 - ndotv, 3.6) * 0.09;
-        col += vec3<f32>(0.18, 0.19, 0.21) * sheen;
+        // 7: Dark Rubber (readable charcoal-graphite vulcanized rubber with soft matte sheen)
+        let rubber = vec3<f32>(0.052, 0.055, 0.062);
+        var col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, rubber, 0.0, 0.78, 0.78, vec3<f32>(0.028), 0.0, 0.4, 0.34);
+        let sheen = pow(1.0 - ndotv, 3.2) * 0.12;
+        col += vec3<f32>(0.20, 0.21, 0.24) * sheen;
         lin_col = col;
     } else if kind == 8 {
-        // 8: Prism Glass (chromatic Snell R/G/B refraction + optical Fresnel reflection + caustics)
-        let f_glass = fresnel_schlick(ndotv, vec3<f32>(0.045));
-        let r_r = refract(-v_refl, n, 1.0 / 1.48);
+        // 8: Rainbow Glass (crystal-clear optical glass with chromatic dispersion ONLY at prism/grazing angles)
+        let f_glass = fresnel_schlick(ndotv, vec3<f32>(0.04));
+        let r_r = refract(-v_refl, n, 1.0 / 1.44);
         let r_g = refract(-v_refl, n, 1.0 / 1.52);
-        let r_b = refract(-v_refl, n, 1.0 / 1.56);
-        let env_r = sample_env_linear(select(refl_dir, r_r, length(r_r) > 0.01), 0.06).r;
-        let env_g = sample_env_linear(select(refl_dir, r_g, length(r_g) > 0.01), 0.06).g;
-        let env_b = sample_env_linear(select(refl_dir, r_b, length(r_b) > 0.01), 0.06).b;
+        let r_b = refract(-v_refl, n, 1.0 / 1.62);
+        let env_r = sample_env_linear(select(refl_dir, r_r, length(r_r) > 0.01), 0.04).r;
+        let env_g = sample_env_linear(select(refl_dir, r_g, length(r_g) > 0.01), 0.04).g;
+        let env_b = sample_env_linear(select(refl_dir, r_b, length(r_b) > 0.01), 0.04).b;
         let refr_col = vec3<f32>(env_r, env_g, env_b);
-        let irid = thin_film_iridescence(ndotv, 1.45 + nv.x * 0.24 - nv.y * 0.20);
-        let env_refl = sample_env_linear(refl_dir, 0.04);
+        let env_refl = sample_env_linear(refl_dir, 0.025);
 
+        // Dispersion spectrum shows at oblique/grazing prism angles, keeping center crystal clear
+        let disp_phase = (1.0 - ndotv) * 1.85 + nv.x * 0.45 - nv.y * 0.35;
+        let disp_spec = iridescent_rainbow(disp_phase);
+        let prism_angle = smoothstep(0.30, 0.78, 1.0 - ndotv);
+        let caustic_band = 0.45 + 0.55 * abs(sin((nv.x * 1.5 + nv.y * 1.2) * PI));
+        let prism_mask = prism_angle * caustic_band;
+
+        // Razor-sharp white optical reflections from key & fill softboxes
         let l1 = normalize(vec3<f32>(5.5, -4.8, 7.8));
+        let l2 = normalize(vec3<f32>(-6.8, 5.4, 3.8));
         let h1 = normalize(l1 + v);
-        let spec_caustic = distribution_ggx(max(dot(n, h1), 0.0), 0.06) * 0.12;
-        let edge_abs = mix(vec3<f32>(0.88, 0.96, 1.0), vec3<f32>(0.52, 0.78, 0.94), pow(1.0 - ndotv, 1.6));
-        let disp_tint = mix(refr_col * edge_abs, irid * 0.95, 0.24 + 0.42 * pow(1.0 - ndotv, 2.0));
+        let h2 = normalize(l2 + v);
+        let spec1 = distribution_ggx(max(dot(n, h1), 0.0), 0.038) * 0.095;
+        let spec2 = distribution_ggx(max(dot(n, h2), 0.0), 0.060) * 0.045;
 
-        lin_col = mix(disp_tint, env_refl * 1.25, clamp(f_glass.x * 1.35 + 0.10, 0.0, 0.95))
-            + vec3<f32>(1.0, 0.99, 0.97) * spec_caustic;
-        alpha = clamp(0.20 + 0.68 * pow(1.0 - ndotv, 2.2) + clamp(spec_caustic * 0.45, 0.0, 0.35), 0.18, 0.94);
+        let clear_body = refr_col * vec3<f32>(0.94, 0.985, 1.0);
+        let glass_mix = mix(clear_body, env_refl * 1.22, clamp(f_glass.x * 1.45 + 0.06, 0.0, 0.92));
+        lin_col = glass_mix
+            + disp_spec * prism_mask * 0.88
+            + vec3<f32>(1.0, 0.995, 0.985) * (spec1 + spec2);
+        alpha = clamp(
+            0.11 + 0.62 * pow(1.0 - ndotv, 2.3) + prism_mask * 0.18 + clamp((spec1 + spec2) * 0.55, 0.0, 0.50),
+            0.10,
+            0.92,
+        );
     } else if kind == 9 {
-        // 9: Zebra Iso (Class-A derivative-antialiased reflection lines for G0/G1/G2 inspection)
-        let frac_z = fract(zebra_coord);
-        let w = clamp(zebra_fw * 1.15, 0.005, 0.48);
-        let edge1 = smoothstep(0.5 - w, 0.5 + w, frac_z);
-        let edge2 = smoothstep(1.0 - w, 1.0, frac_z) + (1.0 - smoothstep(0.0, w, frac_z));
-        let zebra = clamp(edge1 - edge2 * 0.5, 0.0, 1.0);
-        let soft_shade = 0.78 + 0.22 * max(dot(n, normalize(vec3<f32>(3.0, -3.0, 6.0))), 0.0);
-        let srgb_z = mix(vec3<f32>(0.045, 0.048, 0.055), vec3<f32>(0.96, 0.97, 0.99), zebra) * soft_shade;
+        // 9: Zebra Stripes / Surface Analyser (seamless derivative-AA reflection stripes)
+        let s = sin(zebra_coord * TAU);
+        let aa = max(zebra_fw * TAU * 0.65, 0.015);
+        let zebra = smoothstep(-aa, aa, s);
+        let soft_shade = 0.84 + 0.16 * max(dot(n, normalize(vec3<f32>(3.0, -3.0, 6.0))), 0.0);
+        let srgb_z = mix(vec3<f32>(0.035, 0.038, 0.044), vec3<f32>(0.97, 0.98, 1.0), zebra) * soft_shade;
         lin_col = srgb_to_linear_rgb(srgb_z);
         apply_tonemap = false;
     } else if kind == 10 {
-        // 10: Normal Map (calibrated view-space normal inspection matcap)
+        // 10: Check Normal Matcap (Blender check_normal+y view-space normal matcap)
         let v_right = clamp(dot(n, mat.cam_right_sel.xyz), -1.0, 1.0);
         let v_up = clamp(dot(n, mat.cam_up_pad.xyz), -1.0, 1.0);
-        let v_front = max(dot(n, -mat.cam_fwd_kind.xyz), 0.0);
+        let v_front = clamp(dot(n, -mat.cam_fwd_kind.xyz), 0.0, 1.0);
         let srgb_n = vec3<f32>(0.5 + 0.5 * v_right, 0.5 + 0.5 * v_up, 0.5 + 0.5 * v_front);
         lin_col = srgb_to_linear_rgb(srgb_n);
         apply_tonemap = false;
     } else if kind == 11 {
-        // 11: Gaussian K (scientific curvature heatmap with derivative-antialiased iso-contours)
+        // 11: Gaussian K (pure scientific curvature heatmap with AA iso-contours, no ACES hue shift)
         let k_norm = clamp(in.uv.x, -1.0, 1.0);
-        let base_lin = srgb_to_linear_rgb(heatmap_scientific_k(k_norm));
+        let base_srgb = heatmap_scientific_k(k_norm);
         let iso = abs(fract(in.uv.x * 6.0 + 0.5) - 0.5);
-        let contour = 1.0 - smoothstep(0.0, k_fw * 1.4, iso);
-        let shaded = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, base_lin, 0.0, 0.52, 0.52, vec3<f32>(0.03), 0.0, 0.2, 0.45);
-        lin_col = mix(shaded, shaded * 0.52, contour * 0.45);
+        let contour = 1.0 - smoothstep(0.0, k_fw * 1.35, iso);
+        let l1 = normalize(vec3<f32>(5.5, -4.8, 7.8));
+        let l2 = normalize(vec3<f32>(-6.8, 5.4, 3.8));
+        let diff = 0.62 + 0.30 * max(dot(n, l1), 0.0) + 0.10 * max(dot(n, l2), 0.0);
+        let spec = pow(max(dot(n, normalize(l1 + v)), 0.0), 36.0) * 0.14;
+        let shaded_srgb = clamp(base_srgb * diff + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
+        lin_col = srgb_to_linear_rgb(mix(shaded_srgb, shaded_srgb * 0.45, contour * 0.42));
+        apply_tonemap = false;
     } else if kind == 12 {
-        // 12: Mean H (scientific mean-curvature diverging colormap + iso-contours)
+        // 12: Mean H (pure scientific mean-curvature diverging colormap + AA iso-contours)
         let h_norm = clamp(in.uv.y, -1.0, 1.0);
-        let u = clamp(h_norm * 0.5 + 0.5, 0.0, 1.0);
-        let mean_srgb = mix(
-            vec3<f32>(0.06, 0.52, 0.94),
-            mix(vec3<f32>(0.16, 0.80, 0.48), vec3<f32>(0.94, 0.18, 0.48), clamp((u - 0.5) * 2.0, 0.0, 1.0)),
-            clamp(u * 2.0, 0.0, 1.0),
-        );
-        let base_lin = srgb_to_linear_rgb(mean_srgb);
+        let base_srgb = heatmap_scientific_h(h_norm);
         let iso = abs(fract(in.uv.y * 6.0 + 0.5) - 0.5);
-        let contour = 1.0 - smoothstep(0.0, h_fw * 1.4, iso);
-        let shaded = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, base_lin, 0.0, 0.52, 0.52, vec3<f32>(0.03), 0.0, 0.2, 0.45);
-        lin_col = mix(shaded, shaded * 0.52, contour * 0.45);
+        let contour = 1.0 - smoothstep(0.0, h_fw * 1.35, iso);
+        let l1 = normalize(vec3<f32>(5.5, -4.8, 7.8));
+        let l2 = normalize(vec3<f32>(-6.8, 5.4, 3.8));
+        let diff = 0.62 + 0.30 * max(dot(n, l1), 0.0) + 0.10 * max(dot(n, l2), 0.0);
+        let spec = pow(max(dot(n, normalize(l1 + v)), 0.0), 36.0) * 0.14;
+        let shaded_srgb = clamp(base_srgb * diff + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
+        lin_col = srgb_to_linear_rgb(mix(shaded_srgb, shaded_srgb * 0.45, contour * 0.42));
+        apply_tonemap = false;
     } else if kind == 13 {
         // 13: Reflective Polycarbonate (smoked metallic slate core + IOR 1.58 optical mirror clearcoat)
-        let poly_core = vec3<f32>(0.045, 0.052, 0.066);
-        let f0_poly = vec3<f32>(0.22, 0.25, 0.30);
-        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, poly_core, 0.58, 0.24, 0.24, f0_poly, 1.0, 0.045, 1.25);
+        let poly_core = vec3<f32>(0.055, 0.062, 0.078);
+        let f0_poly = vec3<f32>(0.24, 0.27, 0.32);
+        lin_col = eval_pbr_studio(n, v, v_refl, t_dir, b_dir, poly_core, 0.58, 0.22, 0.22, f0_poly, 1.0, 0.045, 1.25);
     } else {
         // 14: Hologram (anti-aliased 3D lattice, volumetric scan sweep, chromatic Fresnel rim)
         let t = mat.time_params.x;
@@ -447,7 +481,7 @@ fn fragment(in: FragIn, @builtin(front_facing) is_front: bool) -> @location(0) v
         let g_edge = vec3<f32>(1.0) - smoothstep(vec3<f32>(0.0), holo_grid_fw * 1.35, g_dist);
         let grid_line = max(max(g_edge.x, g_edge.y), g_edge.z);
 
-        let irid = thin_film_iridescence(ndotv, 1.25 + t * 0.08 + nv.x * 0.14);
+        let irid = iridescent_rainbow((1.0 - ndotv) * 0.85 + t * 0.12 + nv.x * 0.14);
         let rim_base = mix(
             vec3<f32>(0.10, 0.88, 1.0),
             vec3<f32>(0.68, 0.20, 1.0),

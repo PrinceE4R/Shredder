@@ -3,7 +3,66 @@ use bevy_egui::egui::{
     Rect, Sense, Shape, TextureId, Vec2, epaint::RectShape, pos2,
 };
 
-use super::theme::{active_palette, metrics, text_font, vertical_gradient_shape};
+use super::theme::{ShredderPalette, active_palette, metrics, text_font, vertical_gradient_shape};
+
+const MODAL_BLUR_TEX_KEY: &str = "shredder_global_modal_blur_tex";
+
+/// Publishes the current frame's blurred viewport backdrop texture so modal dialogs
+/// (`ShredderDialog`, History Tree, etc.) render a frosted blur backdrop instead of dark dimming.
+pub fn set_modal_blur_texture(ctx: &egui::Context, tex: Option<TextureId>) {
+    ctx.data_mut(|d| {
+        let id = Id::new(MODAL_BLUR_TEX_KEY);
+        if let Some(t) = tex {
+            d.insert_temp(id, t);
+        } else {
+            d.remove_temp::<TextureId>(id);
+        }
+    });
+}
+
+/// Retrieves the current frame's blurred viewport backdrop texture, if available.
+pub fn modal_blur_texture(ctx: &egui::Context) -> Option<TextureId> {
+    ctx.data(|d| d.get_temp::<TextureId>(Id::new(MODAL_BLUR_TEX_KEY)))
+}
+
+/// Paints an airy frosted-blur backdrop over `rect` using the live blurred viewport texture
+/// plus a very light translucent tint (never heavy dark dimming).
+pub fn paint_frosted_modal_backdrop(ui: &egui::Ui, rect: Rect, pal: &ShredderPalette) {
+    let vp = ui.ctx().viewport_rect();
+    let is_light = pal.canvas_bg.r() > 128;
+    if let Some(blur_tex) = modal_blur_texture(ui.ctx()) {
+        let vw = vp.width().max(1.0);
+        let vh = vp.height().max(1.0);
+        let uv = Rect::from_min_max(
+            pos2(
+                ((rect.left() - vp.left()) / vw).clamp(0.0, 1.0),
+                ((rect.top() - vp.top()) / vh).clamp(0.0, 1.0),
+            ),
+            pos2(
+                ((rect.right() - vp.left()) / vw).clamp(0.0, 1.0),
+                ((rect.bottom() - vp.top()) / vh).clamp(0.0, 1.0),
+            ),
+        );
+        ui.painter().add(Shape::Rect(
+            RectShape::filled(rect, CornerRadius::ZERO, Color32::WHITE).with_texture(blur_tex, uv),
+        ));
+        // Very light frosted tint veil for legibility without dark dimming
+        let tint = if is_light {
+            Color32::from_rgba_unmultiplied(245, 247, 252, 54)
+        } else {
+            Color32::from_rgba_unmultiplied(20, 22, 26, 46)
+        };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, tint);
+    } else {
+        let fallback_tint = if is_light {
+            Color32::from_rgba_unmultiplied(238, 241, 246, 92)
+        } else {
+            Color32::from_rgba_unmultiplied(18, 20, 24, 72)
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, fallback_tint);
+    }
+}
 
 /// Borderless gradient container panel (`#151515` -> `#101010`), optionally frosted with
 /// a blurred backdrop texture and configurable opacity (`0.75` for viewport bars).
@@ -214,7 +273,7 @@ impl ShredderDialog {
                 .fixed_pos(screen.min)
                 .show(ctx, |ui| {
                     let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                    ui.painter().rect_filled(rect, 0.0, pal.modal_backdrop);
+                    paint_frosted_modal_backdrop(ui, rect, &pal);
                     resp
                 })
                 .inner;

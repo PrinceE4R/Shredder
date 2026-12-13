@@ -37,6 +37,7 @@ fn main() {
                 resolution: WindowResolution::new(1440, 900),
                 ..default()
             }),
+            close_when_requested: false,
             ..default()
         }))
         .insert_resource(WinitSettings {
@@ -74,6 +75,8 @@ fn main() {
         .add_plugins(BackdropBlurPlugin)
         .add_plugins(ShredderViewportPlugin)
         .add_plugins(ShredderAppUiPlugin)
+        .add_plugins(shredder::surface_tools::ShredderSurfacePlugin)
+        .add_plugins(shredder::setup_tools::ShredderSetupPlugin)
         .insert_resource(ClearColor(init_bg))
         .add_systems(Startup, configure_egui_system)
         .add_systems(EguiPrimaryContextPass, viewport_ui_system)

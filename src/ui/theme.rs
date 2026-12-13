@@ -28,6 +28,13 @@ impl Default for ShredderThemeState {
     }
 }
 
+impl ShredderThemeState {
+    #[inline]
+    pub fn is_dark(&self) -> bool {
+        !self.light_mode
+    }
+}
+
 /// Core Shredder UI palette constants derived from `UI_DESIGN_SPEC.txt`.
 pub mod palette {
     use super::Color32;

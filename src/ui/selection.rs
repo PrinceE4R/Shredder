@@ -322,6 +322,7 @@ pub struct ShredderSegmentedControl<'a> {
     options: &'a [&'a str],
     accent: ShredderAccent,
     height: f32,
+    width: Option<f32>,
 }
 
 impl<'a> ShredderSegmentedControl<'a> {
@@ -331,6 +332,7 @@ impl<'a> ShredderSegmentedControl<'a> {
             options,
             accent: ShredderAccent::Blue,
             height: 32.0,
+            width: None,
         }
     }
 
@@ -341,6 +343,11 @@ impl<'a> ShredderSegmentedControl<'a> {
 
     pub fn height(mut self, height: f32) -> Self {
         self.height = height.max(24.0);
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width.max(40.0));
         self
     }
 
@@ -359,8 +366,13 @@ impl<'a> ShredderSegmentedControl<'a> {
         }
 
         let inset = 3.0;
-        let seg_w = max_lbl_w;
-        let total_w = seg_w * count as f32 + inset * 2.0;
+        let (total_w, seg_w) = if let Some(w) = self.width {
+            let tw = w.max(inset * 2.0 + count as f32 * 24.0);
+            (tw, (tw - inset * 2.0) / count as f32)
+        } else {
+            let sw = max_lbl_w;
+            (sw * count as f32 + inset * 2.0, sw)
+        };
 
         let (outer_rect, mut response) =
             ui.allocate_exact_size(vec2(total_w, self.height), Sense::hover());

@@ -92,6 +92,7 @@ impl Plugin for ShredderViewportPlugin {
                     (
                         handle_viewport_navigation,
                         crate::cad_tools::handle_cad_gizmo_box_sketch_plane_interaction,
+                        crate::cad_tools::handle_sketch_text_and_wrap_system,
                         crate::cad_tools::sync_dependent_sketches_to_planes,
                         handle_cad_viewport_picking,
                         animate_viewport_camera,
@@ -235,6 +236,10 @@ pub struct ViewportInputGate {
     pub pointer_over_ui: bool,
     pub is_dragging_view_cube: bool,
     pub context_menu_open: bool,
+    /// Suppresses whole-object picking while Surface Mode edge/rail/point or Freedom CV picking is active.
+    pub suppress_object_picking: bool,
+    /// Suppresses the whole-object 3D transform gizmo while Freedom NURBS CV edit mode is active.
+    pub suppress_object_gizmo: bool,
 }
 
 /// Viewport object picking state produced in 3D picking and consumed by UI Chrome.
@@ -273,7 +278,9 @@ pub fn effective_view_modes(
         show_surfaces: display.show_surfaces,
         show_wireframe_edges: display.show_wireframe_edges,
         show_boundary_edges: display.show_boundary_edges,
-        show_vertices: display.show_vertices,
+        // Never flood surfaces with tessellated mesh vertices when global show_vertices is
+        // toggled on (e.g. entering Sketch Mode); users can still override per-object.
+        show_vertices: display.show_vertices && obj.kind != CadObjectKind::Surface,
     })
 }
 
@@ -1945,7 +1952,11 @@ fn handle_cad_viewport_picking(
     mut obj_query: Query<(Entity, &mut CadSceneObject, &GlobalTransform, &CadTopology)>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if gate.pointer_over_ui || gate.is_dragging_view_cube || drag_session.kind.is_some() {
+    if gate.pointer_over_ui
+        || gate.is_dragging_view_cube
+        || gate.suppress_object_picking
+        || drag_session.kind.is_some()
+    {
         return;
     }
 
@@ -1984,10 +1995,17 @@ fn handle_cad_viewport_picking(
         return;
     };
 
+    if tool
+        .as_ref()
+        .is_some_and(|t| t.wrap_session.active || t.workspace_mode == crate::view_cube::WORKSPACE_MODE_SETUP)
+    {
+        return;
+    }
+
     let in_edit = tool.as_ref().is_some_and(|t| t.in_edit_workspace());
     let candidates: Vec<(Entity, &CadSceneObject, &GlobalTransform, &CadTopology)> = obj_query
         .iter()
-        .filter(|(_, o, _, _)| o.kind != CadObjectKind::Plane || in_edit)
+        .filter(|(_, o, _, _)| (o.kind != CadObjectKind::Plane || in_edit) && !o.kind.is_setup_only())
         .map(|(e, o, g, t)| (e, o, g, t))
         .collect();
     let hit = pick_cad_object(ray, window.height(), &cam_state, &display, &candidates);

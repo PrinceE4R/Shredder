@@ -18,11 +18,15 @@ use crate::{
         CurvePrimitiveKind, DistanceAxisFilter, EdgeFixTarget, EdgeTargetRef, EvaluatedCurveEntry,
         ExternalEdgeRef, HandleTarget, OffsetCornerStyle, PointConstraintStatus, SketchConstraint,
         SketchConstraintKind, SketchData, SketchPlaneSupport, SketchSolverDiagnostics,
-        SketchSolverState, WorkplaneKind, evaluate_nurbs_knot_points, resolved_handles_for_curve,
+        WorkplaneKind, evaluate_nurbs_knot_points, resolved_handles_for_curve,
     },
+    cad_surface::CadSurfaceData,
     constraint_solver::analyze_sketch_dof,
     materials::{CadMatUniform, CadSurfaceMaterial},
-    project_file::{SerializedDatumPlane, SerializedSketch},
+    project_file::{
+        SerializedDatumPlane, SerializedHistoryNode, SerializedHistoryTree, SerializedSketch,
+        SerializedSurface, material_from_key,
+    },
     scene_objects::{
         CadObjectAction, CadObjectActionQueue, CadObjectKind, CadObjectOverlays,
         CadObjectSequence, CadSceneObject, DEFAULT_EDGE_WIDTH_PX, DEFAULT_VERTEX_RADIUS_PX,
@@ -143,7 +147,7 @@ impl DrawToolKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Points => "Points",
-            Self::Polyline => "Polyline",
+            Self::Polyline => "Curviline",
             Self::TangentArc => "Tangent Arc",
             Self::CircleEllipse => "Circle / Ellipse",
             Self::Polygon => "Polygon",
@@ -225,6 +229,84 @@ pub enum SketchSubtool {
     Draw,
     Select,
     Ruler,
+    Text,
+}
+
+/// Interactive Sketch Text session: converts user text in any installed OS font
+/// (with adjustable size, letter spacing, and line height) into SVG and then
+/// native fit-point cubic Bezier curves directly inside the active sketch.
+#[derive(Clone, Debug)]
+pub struct SketchTextSession {
+    pub text: String,
+    pub font_search: String,
+    pub selected_font_idx: usize,
+    pub font_size: f32,
+    pub letter_spacing: f32,
+    pub line_height: f32,
+    pub offset_uv: [f32; 2],
+    pub fonts_loaded: bool,
+    pub fonts: Vec<crate::cad_io::SystemFontEntry>,
+    pub cached_sig: u64,
+    pub preview_polylines: Vec<Vec<Vec3>>,
+    pub last_svg: String,
+    pub last_subpath_count: usize,
+    pub pending_commit: bool,
+}
+
+impl Default for SketchTextSession {
+    fn default() -> Self {
+        Self {
+            text: "SHREDDER".to_owned(),
+            font_search: String::new(),
+            selected_font_idx: 0,
+            font_size: 1.0,
+            letter_spacing: 0.0,
+            line_height: 1.25,
+            offset_uv: [0.0, 0.0],
+            fonts_loaded: false,
+            fonts: Vec::new(),
+            cached_sig: 0,
+            preview_polylines: Vec::new(),
+            last_svg: String::new(),
+            last_subpath_count: 0,
+            pending_commit: false,
+        }
+    }
+}
+
+/// SolidWorks-style Wrap-Project session: smoothly wraps an entire Datum Plane
+/// and all sketches hosted on it onto a target CAD surface with an inward/outward normal offset.
+#[derive(Clone, Debug)]
+pub struct WrapProjectSession {
+    pub active: bool,
+    pub source_plane_entity: Option<Entity>,
+    pub source_plane_name: String,
+    pub target_surface_entity: Option<Entity>,
+    pub target_surface_name: String,
+    pub offset: f32,
+    pub hosted_sketch_count: usize,
+    pub preview: crate::cad_io::WrappedDatumPreview,
+    pub preview_dirty: bool,
+    pub pending_confirm: bool,
+    pub pending_cancel: bool,
+}
+
+impl Default for WrapProjectSession {
+    fn default() -> Self {
+        Self {
+            active: false,
+            source_plane_entity: None,
+            source_plane_name: String::new(),
+            target_surface_entity: None,
+            target_surface_name: String::new(),
+            offset: 0.0,
+            hosted_sketch_count: 0,
+            preview: crate::cad_io::WrappedDatumPreview::default(),
+            preview_dirty: true,
+            pending_confirm: false,
+            pending_cancel: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +402,7 @@ impl TransformOpKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapKind {
     Vertex,
+    MeshVertex,
     Midpoint,
     Intersect,
     Grid,
@@ -333,6 +416,7 @@ impl SnapKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Vertex => "Vertex",
+            Self::MeshVertex => "Mesh Vertex",
             Self::Midpoint => "Midpoint",
             Self::Intersect => "Intersect",
             Self::Grid => "Grid",
@@ -349,6 +433,7 @@ impl SnapKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapMasks {
     pub vertex: bool,
+    pub mesh_vertex: bool,
     pub midpoint: bool,
     pub intersect: bool,
     pub edge: bool,
@@ -361,6 +446,7 @@ impl Default for SnapMasks {
     fn default() -> Self {
         Self {
             vertex: true,
+            mesh_vertex: false,
             midpoint: true,
             intersect: true,
             edge: true,
@@ -374,6 +460,7 @@ impl Default for SnapMasks {
 impl SnapMasks {
     pub fn any_active(self) -> bool {
         self.vertex
+            || self.mesh_vertex
             || self.midpoint
             || self.intersect
             || self.edge
@@ -460,6 +547,12 @@ pub struct SketchDraftSession {
     pub offset_thickness: bool,
     pub mirror_plane_idx: usize,
     pub mirror_dependent: bool,
+    pub array_linear_count: i32,
+    pub array_linear_step: [f32; 3],
+    pub array_polar_count: i32,
+    pub array_polar_angle_deg: f32,
+    pub array_polar_axis_idx: usize,
+    pub array_polar_center: [f32; 3],
     pub last_view_normal: Vec3,
     pub active_workplane: WorkplaneKind,
     pub pending_distance_axis: AxisDir,
@@ -500,6 +593,8 @@ pub struct SketchDraftSession {
     pub hovered_split_piece: Option<(u64, usize)>,
     /// Cached live DOF, status, and per-point solver diagnostics (FreeCAD Sketcher style).
     pub solver_diagnostics: SketchSolverDiagnostics,
+    /// Interactive Sketch Text (Font -> SVG -> Fit-Point Bezier) subtool state.
+    pub text_tool: SketchTextSession,
 }
 
 /// FreeCAD Sketcher Workbench-style live auto-constraint hint while drawing segments.
@@ -589,6 +684,12 @@ impl Default for SketchDraftSession {
             offset_thickness: false,
             mirror_plane_idx: 0,
             mirror_dependent: true,
+            array_linear_count: 3,
+            array_linear_step: [1.5, 0.0, 0.0],
+            array_polar_count: 6,
+            array_polar_angle_deg: 360.0,
+            array_polar_axis_idx: 2,
+            array_polar_center: [0.0, 0.0, 0.0],
             last_view_normal: Vec3::Z,
             active_workplane: WorkplaneKind::Free3D,
             pending_distance_axis: AxisDir::X,
@@ -613,6 +714,7 @@ impl Default for SketchDraftSession {
             hovered_split_cut: None,
             hovered_split_piece: None,
             solver_diagnostics: SketchSolverDiagnostics::default(),
+            text_tool: SketchTextSession::default(),
         }
     }
 }
@@ -1021,12 +1123,18 @@ impl SketchDraftSession {
             }
         }
         for &gid in &self.selected_group_ids {
+            // If specific sub-edge(s) of this group were explicitly picked (including Bezier/NURBS/FitPoint construction edges),
+            // keep only those exact SegmentEdges so constraints operate cleanly on the picked segment(s)!
+            let has_sub_edge = out.iter().any(|t| {
+                matches!(t, EdgeFixTarget::SegmentEdge { seg_id, .. } if *seg_id == gid)
+            });
+            if has_sub_edge {
+                continue;
+            }
             if let Some(seg) = self.data.segments.iter().find(|s| s.id == gid) {
                 let is_straight = matches!(
                     seg.effective_kind(),
-                    CurvePrimitiveKind::Line
-                        | CurvePrimitiveKind::Polyline
-                        | CurvePrimitiveKind::None
+                    CurvePrimitiveKind::Line | CurvePrimitiveKind::Polyline | CurvePrimitiveKind::None
                 );
                 if is_straight && seg.point_indices.len() == 2 {
                     push_unique(
@@ -1039,19 +1147,13 @@ impl SketchDraftSession {
                 } else if !is_straight && seg.point_indices.len() >= 2 {
                     push_unique(&mut out, EdgeFixTarget::CurveSegment(gid));
                 } else if is_straight && seg.point_indices.len() > 2 {
-                    // Only fallback to first edge if no specific sub-edge of this group was picked
-                    let has_sub = out.iter().any(|t| {
-                        matches!(t, EdgeFixTarget::SegmentEdge { seg_id, .. } if *seg_id == gid)
-                    });
-                    if !has_sub {
-                        push_unique(
-                            &mut out,
-                            EdgeFixTarget::SegmentEdge {
-                                seg_id: gid,
-                                edge_idx: 0,
-                            },
-                        );
-                    }
+                    push_unique(
+                        &mut out,
+                        EdgeFixTarget::SegmentEdge {
+                            seg_id: gid,
+                            edge_idx: 0,
+                        },
+                    );
                 }
             }
         }
@@ -1904,10 +2006,7 @@ impl SketchDraftSession {
         let t_b = targets[1];
         let pts_a = self.data.resolve_edge_fix_target_points(t_a);
         let pts_b = self.data.resolve_edge_fix_target_points(t_b);
-        let shared = pts_a
-            .iter()
-            .copied()
-            .find(|p| pts_b.contains(p));
+        let shared = pts_a.iter().copied().find(|p| pts_b.contains(p));
         let Some((cid, was_created)) = self.data.get_or_create_tangent_constraint(t_a, t_b, shared)
         else {
             return Err("Cannot apply Tangent to selected pair");
@@ -2854,6 +2953,7 @@ pub enum CapturedPayload {
     Mesh(Arc<Mesh>),
     Sketch(SketchData),
     Plane(DatumPlaneData),
+    NurbsSurface(CadSurfaceData),
 }
 
 #[derive(Clone, Debug)]
@@ -2950,7 +3050,11 @@ fn estimate_captured_object(co: &CapturedObject) -> HistoryObjectEntry {
             ("3D Mesh".to_string(), 512 + vbytes + ibytes)
         }
         CapturedPayload::Sketch(sk) => ("Sketch".to_string(), estimate_sketch_bytes(sk)),
-        CapturedPayload::Plane(pl) => ("Datum Plane".to_string(), 384 + pl.references.len() * 64),
+        CapturedPayload::Plane(pl) => ("Datum Plane".to_string(), 384 + pl.references.len() * 48),
+        CapturedPayload::NurbsSurface(sd) => {
+            let cv_bytes = sd.nurbs.control_points.len() * 24 + sd.nurbs.knots_u.len() * 4 + sd.nurbs.knots_v.len() * 4;
+            ("NURBS Surface".to_string(), 512 + cv_bytes)
+        }
     };
     HistoryObjectEntry {
         name: co.obj.name.clone(),
@@ -2997,7 +3101,7 @@ fn analyze_undo_record(
                 );
                 (lbl, HistoryNodeCategory::Sketch)
             } else if let Some(pd) = plane_draft {
-                let sz = 384 + pd.name.len() + pd.data.references.len() * 64;
+                let sz = 384 + pd.name.len() + pd.data.references.len() * 48;
                 total_bytes += sz;
                 entries.push(HistoryObjectEntry {
                     name: format!("Plane: {}", pd.name),
@@ -3019,7 +3123,7 @@ fn analyze_undo_record(
             let mut n_plane = 0usize;
             for co in &snap.objects {
                 match &co.payload {
-                    CapturedPayload::Mesh(_) => n_mesh += 1,
+                    CapturedPayload::Mesh(_) | CapturedPayload::NurbsSurface(_) => n_mesh += 1,
                     CapturedPayload::Sketch(_) => n_sketch += 1,
                     CapturedPayload::Plane(_) => n_plane += 1,
                 }
@@ -3112,6 +3216,9 @@ pub struct SceneHistory {
     pub pending_checkpoint: bool,
     /// Cumulative bytes reclaimed by user purges during this session.
     pub total_bytes_reclaimed: usize,
+    /// Monotonically incremented whenever Undo / Redo / History Node Restore replaces scene state
+    /// so external workbenches (e.g. Surfacing) can invalidate stale handles/edit sessions.
+    pub generation: u64,
 }
 
 impl SceneHistory {
@@ -3124,6 +3231,77 @@ impl SceneHistory {
 
     pub fn node_mut(&mut self, id: u64) -> Option<&mut HistoryNode> {
         self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// Exports the session History Tree metadata/graph for `.shred` persistence.
+    pub fn to_serialized(&self) -> SerializedHistoryTree {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|n| SerializedHistoryNode {
+                id: n.id,
+                parent_id: n.parent_id,
+                children: n.children.clone(),
+                preferred_child: n.preferred_child,
+                label: n.label.clone(),
+                category: match n.category {
+                    HistoryNodeCategory::Root => "Root",
+                    HistoryNodeCategory::Scene => "Scene",
+                    HistoryNodeCategory::Sketch => "Sketch",
+                    HistoryNodeCategory::DatumPlane => "DatumPlane",
+                    HistoryNodeCategory::Purged => "Purged",
+                }
+                .to_owned(),
+                seq_index: n.seq_index,
+                purged: n.purged,
+                estimated_bytes: n.estimated_bytes,
+                purged_names: n.purged_names.clone(),
+            })
+            .collect();
+        SerializedHistoryTree {
+            nodes,
+            root_id: self.root_id,
+            current_id: self.current_id,
+            next_id: self.next_id,
+            seq_counter: self.seq_counter,
+            total_bytes_reclaimed: self.total_bytes_reclaimed,
+        }
+    }
+
+    /// Restores persisted History Tree nodes from a `.shred` archive.
+    pub fn restore_serialized(&mut self, tree: SerializedHistoryTree) {
+        self.nodes = tree
+            .nodes
+            .into_iter()
+            .map(|sn| HistoryNode {
+                id: sn.id,
+                parent_id: sn.parent_id,
+                children: sn.children,
+                preferred_child: sn.preferred_child,
+                label: sn.label,
+                category: match sn.category.as_str() {
+                    "Root" => HistoryNodeCategory::Root,
+                    "Sketch" => HistoryNodeCategory::Sketch,
+                    "DatumPlane" => HistoryNodeCategory::DatumPlane,
+                    "Purged" => HistoryNodeCategory::Purged,
+                    _ => HistoryNodeCategory::Scene,
+                },
+                seq_index: sn.seq_index,
+                payload: None,
+                purged: sn.purged,
+                estimated_bytes: sn.estimated_bytes,
+                object_entries: Vec::new(),
+                purged_names: sn.purged_names,
+            })
+            .collect();
+        self.root_id = tree.root_id;
+        self.current_id = tree.current_id;
+        self.next_id = tree.next_id;
+        self.seq_counter = tree.seq_counter;
+        self.total_bytes_reclaimed = tree.total_bytes_reclaimed;
+        self.live_matches_current = false;
+        self.pending_restore_node = None;
+        self.pending_checkpoint = false;
     }
 
     fn append_node(&mut self, parent_id: Option<u64>, rec: UndoRecord, custom_label: Option<&str>) -> u64 {
@@ -3194,6 +3372,10 @@ impl SceneHistory {
         self.push_record(UndoRecord::Full(snapshot));
     }
 
+    pub fn push_undo_labeled(&mut self, snapshot: SceneSnapshot, label: &str) {
+        self.push_record_labeled(UndoRecord::Full(snapshot), Some(label));
+    }
+
     pub fn push_draft_undo(
         &mut self,
         tool: &ActiveToolState,
@@ -3254,6 +3436,7 @@ impl SceneHistory {
                 cur_mut.preferred_child = Some(tip_id);
             }
             self.live_matches_current = true;
+            self.generation = self.generation.wrapping_add(1);
             let rec = self
                 .node(cur_id)
                 .and_then(|n| n.payload.clone())
@@ -3273,6 +3456,7 @@ impl SceneHistory {
         }
         self.current_id = Some(parent_id);
         self.live_matches_current = true;
+        self.generation = self.generation.wrapping_add(1);
         Ok((parent_id, parent_rec))
     }
 
@@ -3298,6 +3482,7 @@ impl SceneHistory {
             .ok_or("Cannot redo — branch snapshot data was purged")?;
         self.current_id = Some(next_id);
         self.live_matches_current = true;
+        self.generation = self.generation.wrapping_add(1);
         Ok((next_id, rec))
     }
 
@@ -3329,6 +3514,7 @@ impl SceneHistory {
         }
         self.current_id = Some(target_id);
         self.live_matches_current = true;
+        self.generation = self.generation.wrapping_add(1);
         let node = self.node(target_id).ok_or("History node not found")?;
         let label = node.label.clone();
         let rec = node.payload.clone().ok_or("History payload missing")?;
@@ -3498,12 +3684,15 @@ pub struct SceneClipboard {
     pub contents: Option<ClipboardContents>,
 }
 
-/// Requests queued from the `.shred` project opener to spawn loaded lines & planes into ECS.
+/// Requests queued from the `.shred` project opener to spawn loaded lines, planes, surfaces, and history into ECS.
 #[derive(Resource, Default)]
 pub struct PendingProjectLoad {
     pub replace_scene: bool,
     pub lines: Vec<SerializedSketch>,
     pub planes: Vec<SerializedDatumPlane>,
+    pub surfaces: Vec<SerializedSurface>,
+    pub history: Option<SerializedHistoryTree>,
+    pub solid_visibility: std::collections::BTreeMap<String, bool>,
 }
 
 /// Per-frame / per-revision cache of evaluated curves, NURBS knots, split marks, and snap edges
@@ -3696,12 +3885,14 @@ pub struct ActiveToolState {
     pub pending_blend_requested: bool,
     pub edit_entity_requested: Option<Entity>,
     pub switch_mode_requested: Option<BottomToolMode>,
+    pub force_new_sketch: bool,
     pub requested_sketch_subtool: Option<SketchSubtool>,
     pub status_toasts: Vec<(String, ShredderAccent)>,
     pub pending_ui_undo_diff: Vec<(Option<SketchData>, Option<DatumPlaneData>)>,
     pub ui_drag_checkpoint: Option<(Option<SketchData>, Option<DatumPlaneData>)>,
     pub pending_cad_actions: Vec<CadObjectAction>,
     pub collapse_panel_requested: bool,
+    pub wrap_session: WrapProjectSession,
 }
 
 impl Default for ActiveToolState {
@@ -3733,12 +3924,14 @@ impl Default for ActiveToolState {
             pending_blend_requested: false,
             edit_entity_requested: None,
             switch_mode_requested: None,
+            force_new_sketch: false,
             requested_sketch_subtool: None,
             status_toasts: Vec::new(),
             pending_ui_undo_diff: Vec::new(),
             ui_drag_checkpoint: None,
             pending_cad_actions: Vec::new(),
             collapse_panel_requested: false,
+            wrap_session: WrapProjectSession::default(),
         }
     }
 }
@@ -3805,6 +3998,12 @@ pub fn spawn_sketch_entity(
     });
     let overlays = spawn_cad_overlays(commands, meshes, std_materials, shared, &topo, transform);
 
+    let init_vis = if scene_obj.visible {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+
     commands
         .spawn((
             CadGeometry,
@@ -3815,7 +4014,7 @@ pub fn spawn_sketch_entity(
             Mesh3d(surface_mesh_h),
             MeshMaterial3d(cad_mat_h),
             transform,
-            Visibility::Visible,
+            init_vis,
         ))
         .id()
 }
@@ -3855,13 +4054,18 @@ pub fn spawn_plane_entity(
         cull_mode: None,
         ..default()
     });
+    let init_fill_vis = if scene_obj.visible {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
     let fill_entity = commands
         .spawn((
             DatumPlaneFillTag,
             Mesh3d(meshes.add(quad_mesh)),
             MeshMaterial3d(fill_mat_h),
             transform,
-            Visibility::Visible,
+            init_fill_vis,
             NoFrustumCulling,
         ))
         .id();
@@ -3899,7 +4103,7 @@ pub fn despawn_cad_entity_and_links(
     commands.entity(entity).despawn();
 }
 
-type SceneSnapshotQueryItem<'a> = (
+pub type SceneSnapshotQueryItem<'a> = (
     Entity,
     &'a CadSceneObject,
     &'a Transform,
@@ -3908,6 +4112,7 @@ type SceneSnapshotQueryItem<'a> = (
     Option<&'a SketchData>,
     Option<&'a DatumPlaneData>,
     Option<&'a DatumPlaneFillLink>,
+    Option<&'a crate::cad_surface::CadSurfaceData>,
 );
 
 type MutSceneQuery<'a> = (
@@ -3919,17 +4124,21 @@ type MutSceneQuery<'a> = (
     Option<&'a mut SketchData>,
     Option<&'a mut DatumPlaneData>,
     Option<&'a DatumPlaneFillLink>,
+    Option<&'a crate::cad_surface::CadSurfaceData>,
 );
 
 fn capture_payload_from_components(
     topo: &CadTopology,
     sk: Option<&SketchData>,
     pl: Option<&DatumPlaneData>,
+    surf: Option<&crate::cad_surface::CadSurfaceData>,
 ) -> CapturedPayload {
     if let Some(p) = pl {
         CapturedPayload::Plane(p.clone())
     } else if let Some(s) = sk {
         CapturedPayload::Sketch(s.clone())
+    } else if let Some(sf) = surf {
+        CapturedPayload::NurbsSurface(sf.clone())
     } else {
         CapturedPayload::Mesh(Arc::new(
             topo.source_mesh
@@ -3945,7 +4154,7 @@ pub fn capture_draft_undo_record(
 ) -> UndoRecord {
     let editing_created_order = tool
         .editing_entity()
-        .and_then(|e| items.get(e).ok().map(|(_, obj, _, _, _, _, _, _)| obj.created_order));
+        .and_then(|e| items.get(e).ok().map(|(_, obj, _, _, _, _, _, _, _)| obj.created_order));
     UndoRecord::Draft {
         mode: tool.mode,
         sketch_draft: tool.sketch_draft.clone(),
@@ -3960,8 +4169,8 @@ pub fn capture_scene_snapshot_from_query(
 ) -> SceneSnapshot {
     let mut rows: Vec<(u64, CapturedObject)> = items
         .iter()
-        .map(|(_, obj, tf, topo, _, sk, pl, _)| {
-            let payload = capture_payload_from_components(topo, sk, pl);
+        .map(|(_, obj, tf, topo, _, sk, pl, _, surf)| {
+            let payload = capture_payload_from_components(topo, sk, pl, surf);
             (
                 obj.created_order,
                 CapturedObject {
@@ -3975,7 +4184,7 @@ pub fn capture_scene_snapshot_from_query(
     rows.sort_by_key(|(ord, _)| *ord);
     let editing_created_order = tool
         .editing_entity()
-        .and_then(|e| items.get(e).ok().map(|(_, obj, _, _, _, _, _, _)| obj.created_order));
+        .and_then(|e| items.get(e).ok().map(|(_, obj, _, _, _, _, _, _, _)| obj.created_order));
     SceneSnapshot {
         objects: rows.into_iter().map(|(_, c)| c).collect(),
         mode: tool.mode,
@@ -4029,6 +4238,17 @@ fn spawn_captured_object(
             cap.transform,
             env_texture,
         ),
+        CapturedPayload::NurbsSurface(surf) => crate::surface_tools::spawn_nurbs_surface_entity(
+            commands,
+            meshes,
+            std_materials,
+            cad_materials,
+            shared,
+            cap.obj,
+            surf,
+            cap.transform,
+            env_texture,
+        ),
     }
 }
 
@@ -4055,8 +4275,8 @@ pub fn restore_undo_record(
             let live_edit_e = editing_created_order.and_then(|ord| {
                 items
                     .iter()
-                    .find(|(_, obj, _, _, _, _, _, _)| obj.created_order == ord)
-                    .map(|(e, _, _, _, _, _, _, _)| e)
+                    .find(|(_, obj, _, _, _, _, _, _, _)| obj.created_order == ord)
+                    .map(|(e, _, _, _, _, _, _, _, _)| e)
             });
             tool.mode = mode;
             tool.sketch_draft = sketch_draft;
@@ -4107,19 +4327,23 @@ pub fn restore_scene_snapshot(
 ) {
     let mut live_map: std::collections::HashMap<u64, Entity> = items
         .iter()
-        .map(|(e, obj, _, _, _, _, _, _)| (obj.created_order, e))
+        .map(|(e, obj, _, _, _, _, _, _, _)| (obj.created_order, e))
         .collect();
     let mut remapped_edit_entity: Option<Entity> = None;
     for cap in snapshot.objects {
         let ord = cap.obj.created_order;
         let reused_e = live_map.get(&ord).copied().filter(|&e| {
-            let Ok((_, live_obj, live_tf, _, _, live_sk, live_pl, _)) = items.get(e) else {
+            let Ok((_, live_obj, live_tf, _, _, live_sk, live_pl, _, live_surf)) = items.get(e) else {
                 return false;
             };
             match &cap.payload {
                 CapturedPayload::Mesh(_) => {
-                    live_obj.kind == cap.obj.kind && live_sk.is_none() && live_pl.is_none()
+                    live_obj.kind == cap.obj.kind
+                        && live_sk.is_none()
+                        && live_pl.is_none()
+                        && live_surf.is_none()
                 }
+                CapturedPayload::NurbsSurface(_) => false,
                 CapturedPayload::Sketch(s) => live_sk == Some(s) && *live_tf == cap.transform,
                 CapturedPayload::Plane(p) => live_pl == Some(p) && *live_tf == cap.transform,
             }
@@ -4130,7 +4354,7 @@ pub fn restore_scene_snapshot(
             e
         } else {
             if let Some(old_e) = live_map.remove(&ord)
-                && let Ok((_, _, _, _, overlays, _, _, link)) = items.get(old_e)
+                && let Ok((_, _, _, _, overlays, _, _, link, _)) = items.get(old_e)
             {
                 despawn_cad_entity_and_links(commands, old_e, overlays, link);
             }
@@ -4149,7 +4373,7 @@ pub fn restore_scene_snapshot(
         }
     }
     for (_, e) in live_map {
-        if let Ok((_, _, _, _, overlays, _, _, link)) = items.get(e) {
+        if let Ok((_, _, _, _, overlays, _, _, link, _)) = items.get(e) {
             despawn_cad_entity_and_links(commands, e, overlays, link);
         }
     }
@@ -4210,9 +4434,19 @@ pub fn handle_project_load_queue(
     let snap = capture_scene_snapshot_from_query(&items, &tool);
     history.push_undo(snap);
 
-    for (e, obj, _, _, overlays, _, _, link) in items.iter() {
-        if matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane) {
+    let solid_vis_map = std::mem::take(&mut load_q.solid_visibility);
+    for (e, obj, _, _, overlays, _, _, link, _) in items.iter() {
+        if matches!(
+            obj.kind,
+            CadObjectKind::Sketch | CadObjectKind::Plane | CadObjectKind::Surface
+        ) {
             despawn_cad_entity_and_links(&mut commands, e, overlays, link);
+        } else if let Some(&vis) = solid_vis_map.get(&obj.name) {
+            if obj.visible != vis {
+                let mut updated = obj.clone();
+                updated.visible = vis;
+                commands.entity(e).insert(updated);
+            }
         }
     }
 
@@ -4239,7 +4473,13 @@ pub fn handle_project_load_queue(
 
     let lines = std::mem::take(&mut load_q.lines);
     for sl in lines {
-        let mut obj = CadSceneObject::new(sl.name, CadObjectKind::Sketch, seq.next());
+        let order = if sl.created_order > 0 {
+            seq.ensure_above(sl.created_order);
+            sl.created_order
+        } else {
+            seq.next()
+        };
+        let mut obj = CadSceneObject::new(sl.name, CadObjectKind::Sketch, order);
         obj.visible = sl.visible;
         obj.selectable = sl.selectable;
         obj.selected = sl.selected;
@@ -4260,6 +4500,38 @@ pub fn handle_project_load_queue(
         );
     }
 
+    let surfaces = std::mem::take(&mut load_q.surfaces);
+    for ss in surfaces {
+        let order = if ss.created_order > 0 {
+            seq.ensure_above(ss.created_order);
+            ss.created_order
+        } else {
+            seq.next()
+        };
+        let mut obj = CadSceneObject::new(ss.name, CadObjectKind::Surface, order);
+        obj.visible = ss.visible;
+        obj.selectable = ss.selectable;
+        obj.selected = ss.selected;
+        obj.material_override = ss.material_override.as_deref().map(material_from_key);
+        obj.edge_color_override = ss.edge_color;
+        obj.edge_width_override = ss.edge_width;
+        crate::surface_tools::spawn_nurbs_surface_entity(
+            &mut commands,
+            &mut meshes,
+            &mut std_materials,
+            &mut cad_materials,
+            shared,
+            obj,
+            ss.data,
+            Transform::IDENTITY,
+            env_tex.clone(),
+        );
+    }
+
+    if let Some(hist) = load_q.history.take() {
+        history.restore_serialized(hist);
+    }
+
     tool.sketch_draft = None;
     tool.plane_draft = None;
     tool.mode = BottomToolMode::Select;
@@ -4269,7 +4541,7 @@ pub fn handle_project_load_queue(
 
 /// Hides all scene Datum Planes cleanly (toggling their visibility eye off without deleting them).
 fn hide_all_datum_planes(items: &mut Query<MutSceneQuery<'_>>) {
-    for (_, mut obj, _, _, _, _, pl, _) in items.iter_mut() {
+    for (_, mut obj, _, _, _, _, pl, _, _) in items.iter_mut() {
         if pl.is_some() && obj.visible {
             obj.visible = false;
         }
@@ -4291,7 +4563,7 @@ fn plane_has_dependent_sketch(
     };
     items
         .iter()
-        .any(|(e, _, _, _, _, sk_opt, _, _)| e != target && sk_opt.is_some_and(|sk| matches_support(&sk.support)))
+        .any(|(e, _, _, _, _, sk_opt, _, _, _)| e != target && sk_opt.is_some_and(|sk| matches_support(&sk.support)))
         || tool
             .sketch_draft
             .as_ref()
@@ -4317,7 +4589,7 @@ fn commit_or_discard_sketch_draft(
     if !save {
         if draft.data.is_empty()
             && let Some(edit_e) = draft.editing_entity
-            && let Ok((_, _, _, _, overlays, _, _, link)) = items.get(edit_e)
+            && let Ok((_, _, _, _, overlays, _, _, link, _)) = items.get(edit_e)
         {
             despawn_cad_entity_and_links(commands, edit_e, overlays, link);
             cache_reset.0 = true;
@@ -4327,7 +4599,7 @@ fn commit_or_discard_sketch_draft(
 
     if draft.data.is_empty() {
         if let Some(edit_e) = draft.editing_entity
-            && let Ok((_, _, _, _, overlays, _, _, link)) = items.get(edit_e)
+            && let Ok((_, _, _, _, overlays, _, _, link, _)) = items.get(edit_e)
         {
             let mut undo_snap = capture_scene_snapshot_from_query(&items.as_readonly(), tool);
             undo_snap.mode = BottomToolMode::Select;
@@ -4347,17 +4619,17 @@ fn commit_or_discard_sketch_draft(
 
     let existing_names: Vec<String> = items
         .iter()
-        .map(|(_, o, _, _, _, _, _, _)| o.name.clone())
+        .map(|(_, o, _, _, _, _, _, _, _)| o.name.clone())
         .collect();
     let edit_old = draft.editing_entity.and_then(|edit_e| {
         items
             .get(edit_e)
             .ok()
-            .map(|(_, old_obj, _, _, overlays, _, _, link)| {
+            .map(|(_, old_obj, _, _, overlays, _, _, link, _)| {
                 (edit_e, old_obj.clone(), overlays.clone(), link.copied())
             })
     });
-    for (_, mut o, _, _, _, _, _, _) in items.iter_mut() {
+    for (_, mut o, _, _, _, _, _, _, _) in items.iter_mut() {
         o.selected = false;
     }
 
@@ -4426,17 +4698,17 @@ fn commit_or_discard_plane_draft(
 
     let existing_names: Vec<String> = items
         .iter()
-        .map(|(_, o, _, _, _, _, _, _)| o.name.clone())
+        .map(|(_, o, _, _, _, _, _, _, _)| o.name.clone())
         .collect();
     let edit_old = draft.editing_entity.and_then(|edit_e| {
         items
             .get(edit_e)
             .ok()
-            .map(|(_, old_obj, _, _, overlays, _, _, link)| {
+            .map(|(_, old_obj, _, _, overlays, _, _, link, _)| {
                 (edit_e, old_obj.clone(), overlays.clone(), link.copied())
             })
     });
-    for (_, mut o, _, _, _, _, _, _) in items.iter_mut() {
+    for (_, mut o, _, _, _, _, _, _, _) in items.iter_mut() {
         o.selected = false;
     }
 
@@ -4639,7 +4911,7 @@ pub fn handle_tool_mode_and_draft_requests(
             );
         }
 
-        let target_info = items.get(target_e).ok().map(|(_, obj, _, _, _, sk, pl, _)| {
+        let target_info = items.get(target_e).ok().map(|(_, obj, _, _, _, sk, pl, _, _)| {
             (obj.name.clone(), sk.cloned(), pl.cloned())
         });
         if let Some((obj_name, sk_opt, pl_opt)) = target_info {
@@ -4743,15 +5015,27 @@ pub fn handle_tool_mode_and_draft_requests(
             BottomToolMode::Select => {}
             BottomToolMode::Sketch => {
                 let desired_subtool = tool.requested_sketch_subtool.take();
+                let force_new = std::mem::take(&mut tool.force_new_sketch);
                 if tool.sketch_draft.is_none() {
+                    if force_new {
+                        for (_, mut o, _, _, _, sk, _, _, _) in items.iter_mut() {
+                            if sk.is_some() && o.selected {
+                                o.selected = false;
+                            }
+                        }
+                    }
                     let existing_names: Vec<String> = items
                         .iter()
-                        .map(|(_, o, _, _, _, _, _, _)| o.name.clone())
+                        .map(|(_, o, _, _, _, _, _, _, _)| o.name.clone())
                         .collect();
-                    let selected_sketch = items
-                        .iter()
-                        .find(|(_, o, _, _, _, sk, _, _)| o.selected && sk.is_some())
-                        .map(|(e, o, _, _, _, sk, _, _)| (e, o.name.clone(), sk.unwrap().clone()));
+                    let selected_sketch = if force_new {
+                        None
+                    } else {
+                        items
+                            .iter()
+                            .find(|(_, o, _, _, _, sk, _, _, _)| o.selected && sk.is_some())
+                            .map(|(e, o, _, _, _, sk, _, _, _)| (e, o.name.clone(), sk.unwrap().clone()))
+                    };
                     if let Some((e, name, mut s)) = selected_sketch {
                         s.sync_pinned_points(Vec3::Z);
                         let sub = desired_subtool.unwrap_or(if s.is_empty() {
@@ -4775,8 +5059,8 @@ pub fn handle_tool_mode_and_draft_requests(
                     } else {
                         let selected_plane = items
                             .iter()
-                            .find(|(_, o, _, _, _, _, pl, _)| o.selected && pl.is_some())
-                            .map(|(_, o, _, _, _, _, pl, _)| {
+                            .find(|(_, o, _, _, _, _, pl, _, _)| o.selected && pl.is_some())
+                            .map(|(_, o, _, _, _, _, pl, _, _)| {
                                 let p = pl.unwrap();
                                 let (origin, u, v, n) = p.world_axes();
                                 SketchPlaneSupport::CustomPlane {
@@ -4823,8 +5107,8 @@ pub fn handle_tool_mode_and_draft_requests(
                 if tool.plane_draft.is_none() {
                     let selected_plane = items
                         .iter()
-                        .find(|(_, o, _, _, _, _, pl, _)| o.selected && pl.is_some())
-                        .map(|(e, o, _, _, _, _, pl, _)| (e, o.name.clone(), pl.unwrap().clone()));
+                        .find(|(_, o, _, _, _, _, pl, _, _)| o.selected && pl.is_some())
+                        .map(|(e, o, _, _, _, _, pl, _, _)| (e, o.name.clone(), pl.unwrap().clone()));
                     if let Some((e, name, p)) = selected_plane {
                         tool.plane_draft = Some(PlaneDraftSession {
                             editing_entity: Some(e),
@@ -4835,7 +5119,7 @@ pub fn handle_tool_mode_and_draft_requests(
                     } else {
                         let existing_names: Vec<String> = items
                             .iter()
-                            .map(|(_, o, _, _, _, _, _, _)| o.name.clone())
+                            .map(|(_, o, _, _, _, _, _, _, _)| o.name.clone())
                             .collect();
                         let base_name = if existing_names.iter().any(|n| n == "Datum Plane") {
                             make_unique_copy_name("Datum Plane", &existing_names)
@@ -4982,7 +5266,9 @@ pub fn handle_tool_hotkeys_and_clipboard(
             | CadObjectAction::Delete(_)
             | CadObjectAction::Duplicate(_)
             | CadObjectAction::SpawnPrimitive(_)
-            | CadObjectAction::CreateMirrorSketch { .. } => action_requests.push(act),
+            | CadObjectAction::CreateMirrorSketch { .. }
+            | CadObjectAction::CreateLinearArray { .. }
+            | CadObjectAction::CreatePolarArray { .. } => action_requests.push(act),
             other => keep_actions.push(other),
         }
     }
@@ -5460,7 +5746,9 @@ pub fn handle_tool_hotkeys_and_clipboard(
                         sk.finish_draw_stroke();
                         let sub = match sk.subtool {
                             SketchSubtool::Draw => SketchSubtool::Select,
-                            SketchSubtool::Select | SketchSubtool::Ruler => SketchSubtool::Draw,
+                            SketchSubtool::Select | SketchSubtool::Ruler | SketchSubtool::Text => {
+                                SketchSubtool::Draw
+                            }
                         };
                         sk.subtool = sub;
                     }
@@ -5582,13 +5870,18 @@ pub fn handle_tool_hotkeys_and_clipboard(
                         s.finish_draw_stroke();
                         s.clear_selection();
                         handled_esc = true;
-                    } else if s.subtool == SketchSubtool::Draw {
+                    } else if s.subtool == SketchSubtool::Draw || s.subtool == SketchSubtool::Text {
                         s.subtool = SketchSubtool::Select;
                         handled_esc = true;
                     }
                     if handled_esc {
                         redraw.write(RequestRedraw);
                     }
+                }
+                if !handled_esc && tool.wrap_session.active {
+                    tool.wrap_session.pending_cancel = true;
+                    redraw.write(RequestRedraw);
+                    handled_esc = true;
                 }
                 if !handled_esc
                     && let Some(ref mut p) = tool.plane_draft
@@ -5723,7 +6016,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 {
                     sk.select_all_points();
                 } else {
-                    for (_, mut obj, _, _, _, _, _, _) in items.iter_mut() {
+                    for (_, mut obj, _, _, _, _, _, _, _) in items.iter_mut() {
                         if obj.visible && obj.selectable {
                             obj.selected = true;
                         }
@@ -5744,9 +6037,9 @@ pub fn handle_tool_hotkeys_and_clipboard(
                     );
                 } else {
                     let mut copied = Vec::new();
-                    for (_, obj, tf, topo, _, sk, pl, _) in items.iter() {
+                    for (_, obj, tf, topo, _, sk, pl, _, surf) in items.iter() {
                         if obj.selected {
-                            let payload = capture_payload_from_components(topo, sk, pl);
+                            let payload = capture_payload_from_components(topo, sk, pl, surf);
                             copied.push(CapturedObject {
                                 obj: obj.clone(),
                                 transform: *tf,
@@ -5783,18 +6076,18 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 } else if tool.plane_draft.is_none() {
                     let selected_entities: Vec<Entity> = items
                         .iter()
-                        .filter(|(_, o, _, _, _, _, _, _)| {
+                        .filter(|(_, o, _, _, _, _, _, _, _)| {
                             o.selected && !matches!(o.kind, CadObjectKind::Sketch | CadObjectKind::Plane)
                         })
-                        .map(|(e, _, _, _, _, _, _, _)| e)
+                        .map(|(e, _, _, _, _, _, _, _, _)| e)
                         .collect();
                     if !selected_entities.is_empty() {
                         let mut copied = Vec::new();
-                        for (_, obj, tf, topo, _, sk, pl, _) in items.iter() {
+                        for (_, obj, tf, topo, _, sk, pl, _, surf) in items.iter() {
                             if obj.selected
                                 && !matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane)
                             {
-                                let payload = capture_payload_from_components(topo, sk, pl);
+                                let payload = capture_payload_from_components(topo, sk, pl, surf);
                                 copied.push(CapturedObject {
                                     obj: obj.clone(),
                                     transform: *tf,
@@ -5808,7 +6101,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                         let count = copied.len();
                         clipboard.contents = Some(ClipboardContents::Objects(copied));
                         for e in selected_entities {
-                            if let Ok((_, _, _, _, overlays, _, _, link)) = items.get(e) {
+                            if let Ok((_, _, _, _, overlays, _, _, link, _)) = items.get(e) {
                                 despawn_cad_entity_and_links(&mut commands, e, overlays, link);
                             }
                         }
@@ -5867,8 +6160,8 @@ pub fn handle_tool_hotkeys_and_clipboard(
                         let items_ro = items.as_readonly();
                         history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
                         let mut existing_names: Vec<String> =
-                            items.iter().map(|(_, o, _, _, _, _, _, _)| o.name.clone()).collect();
-                        for (_, mut o, _, _, _, _, _, _) in items.iter_mut() {
+                            items.iter().map(|(_, o, _, _, _, _, _, _, _)| o.name.clone()).collect();
+                        for (_, mut o, _, _, _, _, _, _, _) in items.iter_mut() {
                             o.selected = false;
                         }
                         let count = objs.len();
@@ -5893,7 +6186,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                                     let (o, r) = pl.effective_frame();
                                     cap.transform = Transform::from_translation(o).with_rotation(r);
                                 }
-                                CapturedPayload::Mesh(_) => {
+                                CapturedPayload::Mesh(_) | CapturedPayload::NurbsSurface(_) => {
                                     cap.transform.translation += Vec3::new(1.2, 0.0, 0.0);
                                 }
                             }
@@ -5934,7 +6227,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 } else if tool.plane_draft.is_none() {
                     let mut selected_entities: Vec<Entity> = Vec::new();
                     let mut blocked_planes: Vec<String> = Vec::new();
-                    for (e, o, _, _, _, _, pl_opt, _) in items.iter() {
+                    for (e, o, _, _, _, _, pl_opt, _, _) in items.iter() {
                         if !o.selected {
                             continue;
                         }
@@ -5951,7 +6244,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                         history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
                         let n = selected_entities.len();
                         for e in selected_entities {
-                            if let Ok((_, _, _, _, overlays, _, _, link)) = items.get(e) {
+                            if let Ok((_, _, _, _, overlays, _, _, link, _)) = items.get(e) {
                                 despawn_cad_entity_and_links(&mut commands, e, overlays, link);
                             }
                         }
@@ -5966,7 +6259,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 }
             }
             CadObjectAction::Delete(target) => {
-                if let Ok((_, o, _, _, overlays, _, pl_opt, link)) = items.get(target) {
+                if let Ok((_, o, _, _, overlays, _, pl_opt, link, _)) = items.get(target) {
                     if let Some(pl) = pl_opt
                         && plane_has_dependent_sketch(target, pl.uid, &o.name, &items, &tool)
                     {
@@ -5989,7 +6282,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
             }
             CadObjectAction::Duplicate(source) => {
                 let dup_source = items.get(source).ok().map(
-                    |(_, src_obj, src_tf, src_topo, _, sk, pl, _)| {
+                    |(_, src_obj, src_tf, src_topo, _, sk, pl, _, surf)| {
                         (
                             src_obj.clone(),
                             *src_tf,
@@ -5997,14 +6290,15 @@ pub fn handle_tool_hotkeys_and_clipboard(
                             src_topo.bounds_radius,
                             sk.cloned(),
                             pl.cloned(),
+                            surf.cloned(),
                         )
                     },
                 );
-                if let Some((src_obj, src_tf, src_mesh, bounds_radius, sk, pl)) = dup_source {
+                if let Some((src_obj, src_tf, src_mesh, bounds_radius, sk, pl, surf)) = dup_source {
                     let items_ro = items.as_readonly();
                     history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
                     let existing_names: Vec<String> =
-                        items.iter().map(|(_, o, _, _, _, _, _, _)| o.name.clone()).collect();
+                        items.iter().map(|(_, o, _, _, _, _, _, _, _)| o.name.clone()).collect();
                     let new_name = make_unique_copy_name(&src_obj.name, &existing_names);
                     let mut dup = CadSceneObject::new(new_name, src_obj.kind, seq.next());
                     dup.selectable = src_obj.selectable;
@@ -6027,20 +6321,22 @@ pub fn handle_tool_hotkeys_and_clipboard(
                             pt[0] += 1.0;
                         }
                         CapturedPayload::Sketch(s2)
+                    } else if let Some(sf) = surf {
+                        CapturedPayload::NurbsSurface(sf)
                     } else {
                         CapturedPayload::Mesh(Arc::new(
                             src_mesh.unwrap_or_else(crate::cad_sketch::build_empty_sketch_mesh),
                         ))
                     };
                     let mut new_tf = src_tf;
-                    if matches!(payload, CapturedPayload::Mesh(_)) {
+                    if matches!(payload, CapturedPayload::Mesh(_) | CapturedPayload::NurbsSurface(_)) {
                         new_tf.translation.x += (bounds_radius * 1.45).max(2.2);
                     } else if let CapturedPayload::Plane(ref p) = payload {
                         let (o, r) = p.effective_frame();
                         new_tf = Transform::from_translation(o).with_rotation(r);
                     }
 
-                    for (_, mut existing_obj, _, _, _, _, _, _) in items.iter_mut() {
+                    for (_, mut existing_obj, _, _, _, _, _, _, _) in items.iter_mut() {
                         existing_obj.selected = false;
                     }
                     spawn_captured_object(
@@ -6065,7 +6361,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
                 let existing_names: Vec<String> = items
                     .iter()
-                    .map(|(_, o, _, _, _, _, _, _)| o.name.clone())
+                    .map(|(_, o, _, _, _, _, _, _, _)| o.name.clone())
                     .collect();
                 let base_name = preset.default_name();
                 let new_name = if existing_names.iter().any(|n| n == base_name) {
@@ -6077,7 +6373,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 let mut obj = CadSceneObject::new(new_name, preset.kind(), seq.next());
                 obj.selected = true;
 
-                for (_, mut existing_obj, _, _, _, _, _, _) in items.iter_mut() {
+                for (_, mut existing_obj, _, _, _, _, _, _, _) in items.iter_mut() {
                     existing_obj.selected = false;
                 }
 
@@ -6115,7 +6411,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                 dependent,
             } => {
                 let resolved_src = if let Some(src_e) = source {
-                    items.get(src_e).ok().map(|(e, src_obj, src_tf, _, _, sk, _, _)| {
+                    items.get(src_e).ok().map(|(e, src_obj, src_tf, _, _, sk, _, _, _)| {
                         let live_sk = if let Some(ref draft) = tool.sketch_draft
                             && draft.editing_entity == Some(e)
                         {
@@ -6147,7 +6443,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                     history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
                     let existing_names: Vec<String> = items
                         .iter()
-                        .map(|(_, o, _, _, _, _, _, _)| o.name.clone())
+                        .map(|(_, o, _, _, _, _, _, _, _)| o.name.clone())
                         .collect();
                     let base_mirror_name =
                         format!("{} (Mirror {})", src_obj.name, plane.short_label());
@@ -6168,7 +6464,7 @@ pub fn handle_tool_hotkeys_and_clipboard(
                     dup.edge_width_override = src_obj.edge_width_override;
                     dup.vertex_color_override = src_obj.vertex_color_override;
                     dup.vertex_radius_override = src_obj.vertex_radius_override;
-                    for (_, mut existing_obj, _, _, _, _, _, _) in items.iter_mut() {
+                    for (_, mut existing_obj, _, _, _, _, _, _, _) in items.iter_mut() {
                         existing_obj.selected = false;
                     }
                     spawn_captured_object(
@@ -6196,6 +6492,227 @@ pub fn handle_tool_hotkeys_and_clipboard(
                     );
                 } else {
                     tool.push_toast("Select a Sketch to mirror", ShredderAccent::Blue);
+                }
+            }
+            CadObjectAction::CreateLinearArray {
+                source,
+                count,
+                step,
+            } => {
+                let total_count = count.clamp(2, 64);
+                let resolved_src = if let Some(src_e) = source {
+                    items.get(src_e).ok().map(|(e, src_obj, src_tf, _, _, sk, _, _, _)| {
+                        let live_sk = if let Some(ref draft) = tool.sketch_draft
+                            && draft.editing_entity == Some(e)
+                        {
+                            Some(draft.data.clone())
+                        } else {
+                            sk.cloned()
+                        };
+                        (src_obj.clone(), *src_tf, live_sk)
+                    })
+                } else {
+                    tool.sketch_draft.as_ref().map(|draft| {
+                        let stub = CadSceneObject::new(
+                            draft.name.clone(),
+                            CadObjectKind::Sketch,
+                            seq.next(),
+                        );
+                        (stub, Transform::IDENTITY, Some(draft.data.clone()))
+                    })
+                };
+                if let Some((src_obj, src_tf, Some(mut base_sk))) = resolved_src {
+                    if src_tf != Transform::IDENTITY {
+                        let m = src_tf.to_matrix();
+                        for p in &mut base_sk.points {
+                            *p = m.transform_point3(Vec3::from_array(*p)).to_array();
+                        }
+                    }
+                    let items_ro = items.as_readonly();
+                    history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
+                    let mut existing_names: Vec<String> = items
+                        .iter()
+                        .map(|(_, o, _, _, _, _, _, _, _)| o.name.clone())
+                        .collect();
+                    for (_, mut existing_obj, _, _, _, _, _, _, _) in items.iter_mut() {
+                        existing_obj.selected = false;
+                    }
+                    for k in 1..total_count {
+                        let offset = step * (k as f32);
+                        let mut copy_sk = base_sk.clone();
+                        copy_sk.mirror_source = None;
+                        for p in &mut copy_sk.points {
+                            *p = (Vec3::from_array(*p) + offset).to_array();
+                        }
+                        if let SketchPlaneSupport::CustomPlane {
+                            ref mut origin,
+                            ref mut dependent,
+                            ..
+                        } = copy_sk.support
+                        {
+                            *origin = (Vec3::from_array(*origin) + offset).to_array();
+                            *dependent = false;
+                        }
+                        let base_name = format!("{} (Linear #{})", src_obj.name, k + 1);
+                        let new_name = if existing_names.contains(&base_name) {
+                            make_unique_copy_name(&base_name, &existing_names)
+                        } else {
+                            base_name
+                        };
+                        existing_names.push(new_name.clone());
+                        let mut dup = CadSceneObject::new(new_name, CadObjectKind::Sketch, seq.next());
+                        dup.selectable = src_obj.selectable;
+                        dup.visible = src_obj.visible;
+                        dup.selected = true;
+                        dup.material_override = src_obj.material_override;
+                        dup.view_mode_override = src_obj.view_mode_override;
+                        dup.edge_color_override = src_obj.edge_color_override;
+                        dup.edge_width_override = src_obj.edge_width_override;
+                        dup.vertex_color_override = src_obj.vertex_color_override;
+                        dup.vertex_radius_override = src_obj.vertex_radius_override;
+                        spawn_captured_object(
+                            &mut commands,
+                            &mut assets.meshes,
+                            &mut assets.std_materials,
+                            &mut assets.cad_materials,
+                            shared,
+                            env_tex.clone(),
+                            CapturedObject {
+                                obj: dup,
+                                transform: Transform::IDENTITY,
+                                payload: CapturedPayload::Sketch(copy_sk),
+                            },
+                        );
+                    }
+                    cache_reset.0 = true;
+                    redraw.write(RequestRedraw);
+                    tool.push_toast(
+                        format!("Created Linear Array ({total_count} instances)"),
+                        ShredderAccent::Green,
+                    );
+                } else {
+                    tool.push_toast("Select a Sketch to create a Linear Array", ShredderAccent::Blue);
+                }
+            }
+            CadObjectAction::CreatePolarArray {
+                source,
+                count,
+                total_angle_deg,
+                axis,
+                center,
+            } => {
+                let total_count = count.clamp(2, 64);
+                let axis_dir = axis.normalize_or_zero();
+                let axis_dir = if axis_dir.length_squared() < 1e-6 {
+                    Vec3::Z
+                } else {
+                    axis_dir
+                };
+                let resolved_src = if let Some(src_e) = source {
+                    items.get(src_e).ok().map(|(e, src_obj, src_tf, _, _, sk, _, _, _)| {
+                        let live_sk = if let Some(ref draft) = tool.sketch_draft
+                            && draft.editing_entity == Some(e)
+                        {
+                            Some(draft.data.clone())
+                        } else {
+                            sk.cloned()
+                        };
+                        (src_obj.clone(), *src_tf, live_sk)
+                    })
+                } else {
+                    tool.sketch_draft.as_ref().map(|draft| {
+                        let stub = CadSceneObject::new(
+                            draft.name.clone(),
+                            CadObjectKind::Sketch,
+                            seq.next(),
+                        );
+                        (stub, Transform::IDENTITY, Some(draft.data.clone()))
+                    })
+                };
+                if let Some((src_obj, src_tf, Some(mut base_sk))) = resolved_src {
+                    if src_tf != Transform::IDENTITY {
+                        let m = src_tf.to_matrix();
+                        for p in &mut base_sk.points {
+                            *p = m.transform_point3(Vec3::from_array(*p)).to_array();
+                        }
+                    }
+                    let items_ro = items.as_readonly();
+                    history.push_undo(capture_scene_snapshot_from_query(&items_ro, &tool));
+                    let mut existing_names: Vec<String> = items
+                        .iter()
+                        .map(|(_, o, _, _, _, _, _, _, _)| o.name.clone())
+                        .collect();
+                    for (_, mut existing_obj, _, _, _, _, _, _, _) in items.iter_mut() {
+                        existing_obj.selected = false;
+                    }
+                    let full_circle = (total_angle_deg.abs() - 360.0).abs() < 0.05;
+                    let step_rad = if full_circle {
+                        total_angle_deg.to_radians() / (total_count as f32)
+                    } else {
+                        total_angle_deg.to_radians() / ((total_count - 1).max(1) as f32)
+                    };
+                    for k in 1..total_count {
+                        let q = Quat::from_axis_angle(axis_dir, step_rad * (k as f32));
+                        let rot_pt = |p: Vec3| center + q * (p - center);
+                        let mut copy_sk = base_sk.clone();
+                        copy_sk.mirror_source = None;
+                        for p in &mut copy_sk.points {
+                            *p = rot_pt(Vec3::from_array(*p)).to_array();
+                        }
+                        if let SketchPlaneSupport::CustomPlane {
+                            ref mut origin,
+                            ref mut u_axis,
+                            ref mut v_axis,
+                            ref mut normal,
+                            ref mut dependent,
+                            ..
+                        } = copy_sk.support
+                        {
+                            *origin = rot_pt(Vec3::from_array(*origin)).to_array();
+                            *u_axis = (q * Vec3::from_array(*u_axis)).normalize_or_zero().to_array();
+                            *v_axis = (q * Vec3::from_array(*v_axis)).normalize_or_zero().to_array();
+                            *normal = (q * Vec3::from_array(*normal)).normalize_or_zero().to_array();
+                            *dependent = false;
+                        }
+                        let base_name = format!("{} (Polar #{})", src_obj.name, k + 1);
+                        let new_name = if existing_names.contains(&base_name) {
+                            make_unique_copy_name(&base_name, &existing_names)
+                        } else {
+                            base_name
+                        };
+                        existing_names.push(new_name.clone());
+                        let mut dup = CadSceneObject::new(new_name, CadObjectKind::Sketch, seq.next());
+                        dup.selectable = src_obj.selectable;
+                        dup.visible = src_obj.visible;
+                        dup.selected = true;
+                        dup.material_override = src_obj.material_override;
+                        dup.view_mode_override = src_obj.view_mode_override;
+                        dup.edge_color_override = src_obj.edge_color_override;
+                        dup.edge_width_override = src_obj.edge_width_override;
+                        dup.vertex_color_override = src_obj.vertex_color_override;
+                        dup.vertex_radius_override = src_obj.vertex_radius_override;
+                        spawn_captured_object(
+                            &mut commands,
+                            &mut assets.meshes,
+                            &mut assets.std_materials,
+                            &mut assets.cad_materials,
+                            shared,
+                            env_tex.clone(),
+                            CapturedObject {
+                                obj: dup,
+                                transform: Transform::IDENTITY,
+                                payload: CapturedPayload::Sketch(copy_sk),
+                            },
+                        );
+                    }
+                    cache_reset.0 = true;
+                    redraw.write(RequestRedraw);
+                    tool.push_toast(
+                        format!("Created Polar Array ({total_count} instances, {total_angle_deg:.0}°)"),
+                        ShredderAccent::Green,
+                    );
+                } else {
+                    tool.push_toast("Select a Sketch to create a Polar Array", ShredderAccent::Blue);
                 }
             }
             CadObjectAction::Undo => {
@@ -6349,7 +6866,7 @@ fn compute_active_transform_baseline(
     // Outside active Sketch/Plane edit mode, lock Sketches & Datum Planes against accidental move/scale/rotate.
     let mut initial = Vec::new();
     let mut sum = Vec3::ZERO;
-    for (e, obj, tf, topo, _, _sk, pl, _) in items.iter() {
+    for (e, obj, tf, topo, _, _sk, pl, _, _) in items.iter() {
         if obj.selected && !matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane) {
             let center = tf.transform_point(topo.bounds_center);
             sum += center;
@@ -6392,7 +6909,7 @@ fn active_gizmo_origin(
     }
     let mut sum = Vec3::ZERO;
     let mut count = 0usize;
-    for (_, obj, tf, topo, _, _, _, _) in items.iter() {
+    for (_, obj, tf, topo, _, _, _, _, _) in items.iter() {
         if obj.selected && !matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane) {
             let c = tf.transform_point(topo.bounds_center);
             sum += c;
@@ -6490,7 +7007,7 @@ fn apply_delta_to_baseline(
         }
         ModalBaseline::SceneObjects { initial } => {
             for &(entity, tf0, ref pl0) in initial {
-                if let Ok((_, _, mut tf, _, _, _, pl_opt, _)) = items.get_mut(entity) {
+                if let Ok((_, _, mut tf, _, _, _, pl_opt, _, _)) = items.get_mut(entity) {
                     if let (Some(base_pl), Some(mut pl)) = (pl0.as_ref(), pl_opt) {
                         *pl = base_pl.clone();
                         let (_, base_q) = pl.base_frame();
@@ -6742,6 +7259,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                                     && matches!(
                                         sh.kind,
                                         SnapKind::Vertex
+                                            | SnapKind::MeshVertex
                                             | SnapKind::Midpoint
                                             | SnapKind::Intersect
                                             | SnapKind::Grid
@@ -7134,6 +7652,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                         if matches!(
                             snap.kind,
                             SnapKind::Vertex
+                                | SnapKind::MeshVertex
                                 | SnapKind::Midpoint
                                 | SnapKind::Intersect
                                 | SnapKind::Grid
@@ -7259,7 +7778,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                         sk.selection_focus = SketchSelectionFocus::Points;
                     }
                 } else {
-                    for (_, mut obj, tf, topo, _, _, _, _) in items.iter_mut() {
+                    for (_, mut obj, tf, topo, _, _, _, _, _) in items.iter_mut() {
                         if !obj.visible || !obj.selectable {
                             continue;
                         }
@@ -7288,7 +7807,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                 {
                     sk.clear_selection();
                 } else if tool.mode == BottomToolMode::Select {
-                    for (_, mut obj, _, _, _, _, _, _) in items.iter_mut() {
+                    for (_, mut obj, _, _, _, _, _, _, _) in items.iter_mut() {
                         obj.selected = false;
                     }
                 }
@@ -7420,6 +7939,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                         let wp = if matches!(
                             snap.kind,
                             SnapKind::Vertex
+                                | SnapKind::MeshVertex
                                 | SnapKind::Midpoint
                                 | SnapKind::Intersect
                                 | SnapKind::Edge
@@ -7554,7 +8074,9 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         }
     }
 
-    let gizmo_origin_opt = active_gizmo_origin(&tool, &items.as_readonly());
+    let gizmo_origin_opt = (!gate.suppress_object_gizmo)
+        .then(|| active_gizmo_origin(&tool, &items.as_readonly()))
+        .flatten();
     let next_gizmo_hover = gizmo_origin_opt.and_then(|origin| {
         let px_w = world_per_pixel_at(
             origin,
@@ -8356,7 +8878,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                             }
                         } else {
                             tool.push_toast(
-                                "Hover a polyline corner to apply 3D Fillet",
+                                "Hover a curviline corner to apply 3D Fillet",
                                 ShredderAccent::Blue,
                             );
                         }
@@ -8390,7 +8912,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                             }
                         } else {
                             tool.push_toast(
-                                "Hover a polyline corner to apply 3D Chamfer",
+                                "Hover a curviline corner to apply 3D Chamfer",
                                 ShredderAccent::Blue,
                             );
                         }
@@ -8639,6 +9161,8 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                                 fallback_n,
                                 px_w,
                                 grid_params,
+                                true,
+                                shift,
                             )
                         });
                         if let Some((edge_target, _)) = hit_edge {
@@ -8653,6 +9177,25 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                                 additive: shift,
                             });
                         }
+                    }
+                }
+            }
+            SketchSubtool::Text => {
+                // Click on the active sketch plane to reposition the Text origin interactively
+                if let Some(ref mut sk) = tool.sketch_draft {
+                    let (base_o, base_u, base_v, base_n) = sk
+                        .data
+                        .support
+                        .frame()
+                        .unwrap_or_else(|| {
+                            let (u, v, n) = sk.free_3d_plane.axes();
+                            (Vec3::ZERO, u, v, n)
+                        });
+                    if let Some(hit) = ray_plane_intersection(ray.origin, *ray.direction, base_o, base_n) {
+                        let rel = hit - base_o;
+                        sk.text_tool.offset_uv = [rel.dot(base_u), rel.dot(base_v)];
+                        sk.text_tool.cached_sig = 0;
+                        redraw.write(RequestRedraw);
                     }
                 }
             }
@@ -8723,6 +9266,8 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                             cam_state.distance,
                             win_h,
                         );
+                        // In Select mode: bare click picks only sketch geometry/construction edges (NEVER random gridlines or axes!).
+                        // Hold Shift to add a Local/Global Principal Axis to your constraint selection; gridlines are reserved for Ruler + Shift.
                         pick_sketch_edge_fix_target(
                             sk,
                             cursor,
@@ -8732,19 +9277,24 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                             fallback_n,
                             px_w,
                             grid_params,
+                            shift,
+                            false,
                         )
                     });
                     if let Some((edge_target, target_opt)) = hit_edge_and_target {
                         if let Some(ref mut sk) = tool.sketch_draft {
                             if let Some(target) = target_opt {
+                                let additive_edge_pick = shift
+                                    && (!sk.selected_anchors.is_empty()
+                                        || !sk.selected_edge_targets.is_empty());
                                 if !shift {
                                     sk.selected_external_blends.clear();
                                     sk.selected_edge_targets.clear();
                                     sk.selected_anchors.clear();
                                 }
-                                let mixed_point_and_edge = shift && !sk.selected_anchors.is_empty();
-                                if mixed_point_and_edge {
-                                    // Mixed Shift-click (Point + Edge): preserve explicit point selection & toggle edge target!
+                                if additive_edge_pick {
+                                    // Shift-clicking a point + edge, or multiple construction/curviline sub-edges:
+                                    // preserve existing selection and toggle the exact clicked EdgeFixTarget!
                                     sk.toggle_edge_target_selection(edge_target, true);
                                 } else {
                                     match target {
@@ -8766,7 +9316,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
                                     }
                                 }
                             } else {
-                                // Clicked a Local Datum Axis, Global World Axis, or visible Gridline!
+                                // Shift-clicked a Local Datum Axis or Global World Axis!
                                 if !shift {
                                     sk.selected_external_blends.clear();
                                 }
@@ -8888,7 +9438,7 @@ pub fn handle_cad_gizmo_box_sketch_plane_interaction(
         let mut hit_any = false;
         let gtf_list: Vec<(Entity, &CadSceneObject, Transform, &CadTopology)> = items
             .iter()
-            .map(|(e, o, tf, topo, _, _, _, _)| (e, o, *tf, topo))
+            .map(|(e, o, tf, topo, _, _, _, _, _)| (e, o, *tf, topo))
             .collect();
         for &(_, obj, tf, topo) in &gtf_list {
             if !obj.visible || !obj.selectable {
@@ -9041,10 +9591,11 @@ fn compute_scene_snap(
     };
 
     let mut scene_verts = Vec::new();
+    let mut scene_mesh_verts = Vec::new();
     let mut scene_edges = Vec::new();
     let mut scene_tris = Vec::new();
 
-    for (e, obj, tf, topo, _, _, pl, _) in items.iter() {
+    for (e, obj, tf, topo, _, sk_opt, pl, _, _) in items.iter() {
         if !obj.visible || Some(e) == ignore_entity {
             continue;
         }
@@ -9053,8 +9604,16 @@ fn compute_scene_snap(
         if let Some(p) = pl {
             scene_verts.push(p.effective_frame().0);
         }
-        for &(vp, _) in &topo.vertices {
-            scene_verts.push(m.transform_point3(vp));
+        let is_sketch_or_plane =
+            sk_opt.is_some() || pl.is_some() || matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane);
+        if is_sketch_or_plane {
+            for &(vp, _) in &topo.vertices {
+                scene_verts.push(m.transform_point3(vp));
+            }
+        } else if masks.mesh_vertex {
+            for &(vp, _) in &topo.vertices {
+                scene_mesh_verts.push(m.transform_point3(vp));
+            }
         }
         for &(a, b, _) in &topo.boundary_edges {
             scene_edges.push((m.transform_point3(a), m.transform_point3(b)));
@@ -9092,7 +9651,7 @@ fn compute_scene_snap(
         .unwrap_or(SketchPlaneSupport::None3D);
     let eff_masks = effective_snap_masks_for_sketch(masks, sketch_draft);
 
-    resolve_priority_snap_with_masks(
+    resolve_priority_snap_full(
         cursor,
         ray,
         camera,
@@ -9104,6 +9663,7 @@ fn compute_scene_snap(
         ignore_sketch_pts,
         sketch_segs,
         &scene_verts,
+        &scene_mesh_verts,
         &scene_edges,
         &scene_tris,
         &support,
@@ -9130,7 +9690,7 @@ fn pick_plane_or_surface_support(
     items: &Query<SceneSnapshotQueryItem<'_>>,
 ) -> Option<(SketchPlaneSupport, String)> {
     let mut best: Option<(f32, SketchPlaneSupport, String)> = None;
-    for (_, obj, tf, topo, _, _, pl, _) in items.iter() {
+    for (_, obj, tf, topo, _, _, pl, _, _) in items.iter() {
         if !obj.visible {
             continue;
         }
@@ -9200,7 +9760,7 @@ fn pick_plane_reference(
 ) -> Option<PlaneReference> {
     // 1. Vertices (highest priority)
     let mut best_v: Option<(f32, Vec3, String)> = None;
-    for (_, obj, tf, topo, _, _, _, _) in items.iter() {
+    for (_, obj, tf, topo, _, _, _, _, _) in items.iter() {
         if !obj.visible {
             continue;
         }
@@ -9224,7 +9784,7 @@ fn pick_plane_reference(
 
     // 2. Edges
     let mut best_e: Option<(f32, Vec3, Vec3, String)> = None;
-    for (_, obj, tf, topo, _, _, _, _) in items.iter() {
+    for (_, obj, tf, topo, _, _, _, _, _) in items.iter() {
         if !obj.visible {
             continue;
         }
@@ -9258,7 +9818,7 @@ fn pick_plane_reference(
 
     // 3. Surface / Plane
     let mut best_s: Option<(f32, Vec3, Vec3, String)> = None;
-    for (_, obj, tf, topo, _, _, pl, _) in items.iter() {
+    for (_, obj, tf, topo, _, _, pl, _, _) in items.iter() {
         if !obj.visible {
             continue;
         }
@@ -9466,6 +10026,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
     cam_state: Res<ViewportCameraState>,
     theme: Res<ShredderThemeState>,
     display: Res<ViewportDisplayState>,
+    gate: Res<ViewportInputGate>,
     tool: Res<ActiveToolState>,
     mut sketch_cache: ResMut<SketchEvalCache>,
     items: Query<SceneSnapshotQueryItem<'_>>,
@@ -9494,7 +10055,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
 
     let edit_obj: Option<&CadSceneObject> = tool
         .editing_entity()
-        .and_then(|e| items.get(e).ok().map(|(_, obj, _, _, _, _, _, _)| obj));
+        .and_then(|e| items.get(e).ok().map(|(_, obj, _, _, _, _, _, _, _)| obj));
 
     let active_edge_col = edit_obj
         .and_then(|o| o.edge_color_override)
@@ -9549,7 +10110,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
 
     // 1b. Committed Datum Planes: local X, Y axes & centre point when visible in Sketch workspace
     if tool.in_edit_workspace() {
-        for (e, obj, _, _, _, _, pl_opt, _) in &items {
+        for (e, obj, _, _, _, _, pl_opt, _, _) in &items {
             if !obj.visible || tool.is_editing_entity(e) {
                 continue;
             }
@@ -9763,8 +10324,8 @@ pub fn draw_active_tool_overlays_and_gizmos(
                 }
             }
 
-            // Highlight individually picked straight sub-edges in `selected_edge_targets` (for Edge Fix / H / V / Parallel / Perp)
-            let edge_pick_col = Color::srgb(0.20, 0.92, 0.98);
+            // Highlight individually picked straight/construction edges in `selected_edge_targets` (for Edge Fix / H / V / Parallel / Perp)
+            let edge_pick_col = Color::srgb(0.24, 0.78, 0.96);
             for &target in &sk.selected_edge_targets {
                 if let Some((ia, ib)) = sk.data.resolve_edge_fix_target_endpoints(target)
                     && let (Some(&pa), Some(&pb)) = (pts.get(ia), pts.get(ib))
@@ -9774,24 +10335,56 @@ pub fn draw_active_tool_overlays_and_gizmos(
             }
         }
 
-        // Control cage wireframe when global/local Wireframe toggle is enabled
-        if active_modes.show_wireframe_edges {
-            for seg in &sk.data.segments {
-                let ek = seg.effective_kind();
-                if !matches!(
-                    ek,
-                    CurvePrimitiveKind::None
-                        | CurvePrimitiveKind::Line
-                        | CurvePrimitiveKind::Polyline
-                ) {
-                    let ctrl: Vec<Vec3> = seg
-                        .point_indices
-                        .iter()
-                        .filter_map(|&i| pts.get(i).copied())
-                        .collect();
-                    for w in ctrl.windows(2) {
-                        gizmos.line(w[0], w[1], soft_wire_c);
-                    }
+        // Dotted CAD construction lines connecting points inside ANY non-Curviline group
+        // (Bezier, Control-Pt NURBS, Fit Point Spline, Arc, Circle/Ellipse, and even None point groups)
+        // so group connectivity is always visible AND each segment can be clicked directly for constraints!
+        for seg in &sk.data.segments {
+            if seg.point_indices.len() < 2 {
+                continue;
+            }
+            let ek = seg.effective_kind();
+            if matches!(ek, CurvePrimitiveKind::Line | CurvePrimitiveKind::Polyline) {
+                continue;
+            }
+            let grp_sel = sk.selected_group_ids.contains(&seg.id)
+                || sk.selection_focus == SketchSelectionFocus::Group(seg.id);
+            let base_c = if theme.is_dark() {
+                if grp_sel {
+                    Color::srgba(0.68, 0.78, 0.94, 0.68)
+                } else {
+                    Color::srgba(0.56, 0.64, 0.78, 0.44)
+                }
+            } else if grp_sel {
+                Color::srgba(0.22, 0.36, 0.56, 0.68)
+            } else {
+                Color::srgba(0.32, 0.40, 0.52, 0.44)
+            };
+            let n = seg.point_indices.len();
+            let edge_pairs: Vec<(usize, usize)> =
+                if matches!(ek, CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse) && n == 3 {
+                    vec![
+                        (seg.point_indices[0], seg.point_indices[1]),
+                        (seg.point_indices[0], seg.point_indices[2]),
+                    ]
+                } else {
+                    let count = if seg.closed { n } else { n - 1 };
+                    (0..count)
+                        .map(|ei| (seg.point_indices[ei], seg.point_indices[(ei + 1) % n]))
+                        .collect()
+                };
+            for (ei, (ia, ib)) in edge_pairs.into_iter().enumerate() {
+                let (Some(&pa), Some(&pb)) = (pts.get(ia), pts.get(ib)) else {
+                    continue;
+                };
+                let is_edge_sel = sk.selected_edge_targets.iter().any(|t| {
+                    matches!(
+                        t,
+                        EdgeFixTarget::SegmentEdge { seg_id, edge_idx }
+                            if *seg_id == seg.id && *edge_idx == ei
+                    )
+                });
+                if !is_edge_sel {
+                    draw_dotted_construction_line(&mut gizmos, pa, pb, base_c, sketch_px_w);
                 }
             }
         }
@@ -9888,7 +10481,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
             || tool.modal.is_some();
         if moving_with_mouse {
             let other_pt_col = Color::srgb(0.38, 0.86, 1.0).with_alpha(0.85);
-            for (e, obj, tf, _, _, sk_opt, _, _) in &items {
+            for (e, obj, tf, _, _, sk_opt, _, _, _) in &items {
                 if !obj.visible || Some(e) == tool.editing_entity() {
                     continue;
                 }
@@ -10073,12 +10666,12 @@ pub fn draw_active_tool_overlays_and_gizmos(
                 let fc_v = ((focus_proj - po).dot(pv) / step).round() as i32;
                 let half_cells = 16_i32;
                 let span = half_cells as f32 * step;
-                let minor_col = if !theme.light_mode {
+                let minor_col = if theme.is_dark() {
                     Color::srgba(0.68, 0.78, 0.94, 0.14)
                 } else {
                     Color::srgba(0.18, 0.28, 0.44, 0.14)
                 };
-                let major_col = if !theme.light_mode {
+                let major_col = if theme.is_dark() {
                     Color::srgba(0.76, 0.86, 1.0, 0.29)
                 } else {
                     Color::srgba(0.14, 0.24, 0.42, 0.28)
@@ -10151,7 +10744,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
             draw_screen_circle_3d(&mut gizmos, Vec3::ZERO, cam_right, cam_up, r * 1.5, c);
         }
 
-        // Highlight any selected Local Datum Axis, Global Axis, or Gridline so constraint picking has clear feedback
+        // Subtle, eye-friendly dashed accent highlight for any explicitly selected Local/Global Axis or Gridline
         for &et in &sk.selected_edge_targets {
             if matches!(
                 et,
@@ -10169,25 +10762,22 @@ pub fn draw_active_tool_overlays_and_gizmos(
                     cam_state.distance,
                     win_h,
                 );
-                let span = (px_w * 320.0).max(sk.last_grid_step * 18.0);
-                let hi_col = Color::srgba(0.24, 0.92, 1.0, 0.96);
-                let glow_col = Color::srgba(0.24, 0.92, 1.0, 0.42);
-                let perp = line_d
-                    .cross(-cam_fwd)
-                    .try_normalize()
-                    .unwrap_or(cam_up)
-                    * (px_w * 1.6);
-                gizmos.line(anchor_pt - line_d * span, anchor_pt + line_d * span, hi_col);
-                gizmos.line(
-                    anchor_pt - line_d * span + perp,
-                    anchor_pt + line_d * span + perp,
-                    glow_col,
-                );
-                gizmos.line(
-                    anchor_pt - line_d * span - perp,
-                    anchor_pt + line_d * span - perp,
-                    glow_col,
-                );
+                let span = (px_w * 200.0).max(sk.last_grid_step * 10.0);
+                let hi_col = if theme.is_dark() {
+                    Color::srgba(0.36, 0.72, 0.96, 0.64)
+                } else {
+                    Color::srgba(0.14, 0.48, 0.84, 0.68)
+                };
+                let start = anchor_pt - line_d * span;
+                let total = span * 2.0;
+                let dash_step = (px_w * 14.0).max(total * 0.018).max(1e-4);
+                let dash_len = (px_w * 7.5).min(dash_step * 0.58).max(1e-5);
+                let mut s = 0.0_f32;
+                while s < total {
+                    let s1 = (s + dash_len).min(total);
+                    gizmos.line(start + line_d * s, start + line_d * s1, hi_col);
+                    s += dash_step;
+                }
             }
         }
 
@@ -10700,6 +11290,7 @@ pub fn draw_active_tool_overlays_and_gizmos(
         } else {
             match snap.kind {
                 SnapKind::Vertex => Color::srgb(0.22, 0.92, 0.45),
+                SnapKind::MeshVertex => Color::srgb(0.98, 0.72, 0.24),
                 SnapKind::Midpoint => Color::srgb(0.24, 0.90, 0.98),
                 SnapKind::Intersect => Color::srgb(0.95, 0.35, 0.95),
                 SnapKind::Grid => Color::srgb(0.20, 0.90, 0.62),
@@ -10722,7 +11313,9 @@ pub fn draw_active_tool_overlays_and_gizmos(
     }
 
     // 4. 3D XYZ Translation Gizmo on active selection / Plane / Sketch points
-    if let Some(origin) = active_gizmo_origin(&tool, &items) {
+    if !gate.suppress_object_gizmo
+        && let Some(origin) = active_gizmo_origin(&tool, &items)
+    {
         let px_w = world_per_pixel_at(
             origin,
             cam_pos,
@@ -10757,6 +11350,80 @@ pub fn draw_active_tool_overlays_and_gizmos(
     {
         let u = dir.unit();
         gizmos.line(m.centroid - u * 100.0, m.centroid + u * 100.0, dir.color());
+    }
+
+    // 6. Live Sketch Text 3D Vector Outline Preview
+    if let Some(ref sk) = tool.sketch_draft
+        && sk.subtool == SketchSubtool::Text
+    {
+        let text_col = Color::srgb(0.18, 0.78, 0.98);
+        for poly in &sk.text_tool.preview_polylines {
+            for w in poly.windows(2) {
+                draft_gizmos.line(w[0], w[1], text_col);
+            }
+        }
+        let (base_o, base_u, base_v, _) = sk.data.support.frame().unwrap_or_else(|| {
+            let (u, v, n) = sk.free_3d_plane.axes();
+            (Vec3::ZERO, u, v, n)
+        });
+        let text_origin =
+            base_o + base_u * sk.text_tool.offset_uv[0] + base_v * sk.text_tool.offset_uv[1];
+        let px_w = world_per_pixel_at(
+            text_origin,
+            cam_pos,
+            cam_fwd,
+            cam_state.orthographic,
+            cam_state.distance,
+            win_h,
+        );
+        let tick = (px_w * 10.0).max(0.03);
+        draft_gizmos.line(
+            text_origin - base_u * tick,
+            text_origin + base_u * tick,
+            Color::srgb(1.0, 0.78, 0.20),
+        );
+        draft_gizmos.line(
+            text_origin - base_v * tick,
+            text_origin + base_v * tick,
+            Color::srgb(1.0, 0.78, 0.20),
+        );
+    }
+
+    // 7. Live SolidWorks-Style Wrap-Project 3D Preview (Wrapped Datum Plane + Hosted Sketches)
+    if tool.wrap_session.active {
+        let grid_col = Color::srgba(0.24, 0.68, 0.98, 0.45);
+        for poly in &tool.wrap_session.preview.plane_grid_curves {
+            for w in poly.windows(2) {
+                gizmos.line(w[0], w[1], grid_col);
+            }
+        }
+        let curve_col = Color::srgb(0.14, 0.92, 0.58);
+        for (pts, _, closed) in &tool.wrap_session.preview.sketch_curves {
+            for w in pts.windows(2) {
+                draft_gizmos.line(w[0], w[1], curve_col);
+            }
+            if *closed && pts.len() >= 2 {
+                draft_gizmos.line(*pts.last().unwrap(), pts[0], curve_col);
+            }
+        }
+        if let Some(anchor) = tool.wrap_session.preview.anchor_world {
+            let px_w = world_per_pixel_at(
+                anchor,
+                cam_pos,
+                cam_fwd,
+                cam_state.orthographic,
+                cam_state.distance,
+                win_h,
+            );
+            draw_screen_circle_3d(
+                &mut gizmos,
+                anchor,
+                cam_right,
+                cam_up,
+                (px_w * 8.0).max(0.02),
+                Color::srgb(1.0, 0.80, 0.22),
+            );
+        }
     }
 }
 
@@ -10869,6 +11536,7 @@ pub fn resolve_priority_snap_with_grid(
     let masks = if snap_enabled {
         SnapMasks {
             vertex: true,
+            mesh_vertex: false,
             midpoint: true,
             intersect: true,
             edge: true,
@@ -10879,6 +11547,7 @@ pub fn resolve_priority_snap_with_grid(
     } else {
         SnapMasks {
             vertex: false,
+            mesh_vertex: false,
             midpoint: false,
             intersect: false,
             edge: false,
@@ -10887,7 +11556,7 @@ pub fn resolve_priority_snap_with_grid(
             axes: false,
         }
     };
-    resolve_priority_snap_with_masks(
+    resolve_priority_snap_full(
         cursor,
         ray,
         camera,
@@ -10899,6 +11568,7 @@ pub fn resolve_priority_snap_with_grid(
         ignore_sketch_pts,
         sketch_segments,
         scene_vertices,
+        &[],
         scene_edges,
         scene_triangles,
         support,
@@ -10919,6 +11589,45 @@ pub fn resolve_priority_snap_with_masks(
     ignore_sketch_pts: &[usize],
     sketch_segments: &[[Vec3; 2]],
     scene_vertices: &[Vec3],
+    scene_edges: &[(Vec3, Vec3)],
+    scene_triangles: &[[Vec3; 3]],
+    support: &SketchPlaneSupport,
+    fallback_plane_origin: Vec3,
+) -> SnapHit {
+    resolve_priority_snap_full(
+        cursor,
+        ray,
+        camera,
+        cam_gtf,
+        cam_fwd,
+        masks,
+        grid_params,
+        sketch_points,
+        ignore_sketch_pts,
+        sketch_segments,
+        scene_vertices,
+        &[],
+        scene_edges,
+        scene_triangles,
+        support,
+        fallback_plane_origin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_priority_snap_full(
+    cursor: Pos2,
+    ray: Ray3d,
+    camera: &Camera,
+    cam_gtf: &GlobalTransform,
+    cam_fwd: Vec3,
+    masks: SnapMasks,
+    grid_params: (u8, f32),
+    sketch_points: &[Vec3],
+    ignore_sketch_pts: &[usize],
+    sketch_segments: &[[Vec3; 2]],
+    scene_vertices: &[Vec3],
+    scene_mesh_vertices: &[Vec3],
     scene_edges: &[(Vec3, Vec3)],
     scene_triangles: &[[Vec3; 3]],
     support: &SketchPlaneSupport,
@@ -10999,6 +11708,23 @@ pub fn resolve_priority_snap_with_masks(
         }
         if let Some((_, wp, sp, is_orig)) = best_v {
             return finalize_snap(SnapKind::Vertex, wp, sp, is_orig);
+        }
+    }
+
+    // Separate optional Mesh Vertex snap (surface & solid tessellation vertices)
+    if masks.mesh_vertex && !scene_mesh_vertices.is_empty() {
+        let mesh_v_thresh_px = 13.0_f32;
+        let mut best_mv: Option<(f32, Vec3, Pos2)> = None;
+        for &vp in scene_mesh_vertices {
+            if let Some(sp) = project_world_to_screen(camera, cam_gtf, vp) {
+                let d_px = sp.distance(cursor);
+                if d_px <= mesh_v_thresh_px && best_mv.is_none_or(|(bd, _, _)| d_px < bd) {
+                    best_mv = Some((d_px, vp, sp));
+                }
+            }
+        }
+        if let Some((_, wp, sp)) = best_mv {
+            return finalize_snap(SnapKind::MeshVertex, wp, sp, false);
         }
     }
 
@@ -11430,6 +12156,7 @@ pub fn resolve_priority_snap_with_masks(
 fn snap_kind_enabled(kind: SnapKind, masks: SnapMasks) -> bool {
     match kind {
         SnapKind::Vertex => masks.vertex,
+        SnapKind::MeshVertex => masks.mesh_vertex,
         SnapKind::Midpoint => masks.midpoint,
         SnapKind::Intersect => masks.intersect,
         SnapKind::Grid => masks.grid,
@@ -11443,7 +12170,7 @@ fn snap_kind_enabled(kind: SnapKind, masks: SnapMasks) -> bool {
 fn snap_priority_tier(kind: SnapKind) -> u8 {
     match kind {
         SnapKind::Vertex => 6,
-        SnapKind::Intersect => 5,
+        SnapKind::MeshVertex | SnapKind::Intersect => 5,
         SnapKind::Midpoint => 4,
         SnapKind::Grid => 3,
         SnapKind::Edge => 2,
@@ -12532,6 +13259,7 @@ fn resolve_draw_stage_point(
             || matches!(
                 s.kind,
                 SnapKind::Vertex
+                    | SnapKind::MeshVertex
                     | SnapKind::Midpoint
                     | SnapKind::Intersect
                     | SnapKind::Grid
@@ -12583,6 +13311,7 @@ fn resolve_circle_p2_point(
             && matches!(
                 s.kind,
                 SnapKind::Vertex
+                    | SnapKind::MeshVertex
                     | SnapKind::Midpoint
                     | SnapKind::Intersect
                     | SnapKind::Grid
@@ -12608,6 +13337,7 @@ fn resolve_circle_p2_point(
             matches!(
                 s.kind,
                 SnapKind::Vertex
+                    | SnapKind::MeshVertex
                     | SnapKind::Midpoint
                     | SnapKind::Intersect
                     | SnapKind::Grid
@@ -13019,8 +13749,32 @@ fn hit_test_sketch_constraint_in_view(
     best.map(|(_, id)| id)
 }
 
-/// Picks the closest sketch edge, curve, Local/Global Axis, or visible Gridline under the cursor,
-/// returning BOTH its exact `EdgeFixTarget` and its optional `HandleTarget` (`None` for axes & gridlines).
+/// Draws a crisp screen-space dotted construction line connecting grouped vertices (Bezier/NURBS/FitPoint/None/Circle).
+fn draw_dotted_construction_line(
+    gizmos: &mut Gizmos,
+    a: Vec3,
+    b: Vec3,
+    color: Color,
+    px_w: f32,
+) {
+    let ab = b - a;
+    let total = ab.length();
+    if total <= 1e-5 {
+        return;
+    }
+    let dir = ab / total;
+    let dot_step = (px_w * 7.5).max(total / 120.0).max(1e-4);
+    let dot_len = (px_w * 2.4).min(dot_step * 0.42).max(1e-5);
+    let mut s = dot_step * 0.35;
+    while s < total {
+        let s1 = (s + dot_len).min(total);
+        gizmos.line(a + dir * s, a + dir * s1, color);
+        s += dot_step;
+    }
+}
+
+/// Picks the closest sketch edge, construction segment (Bezier/NURBS/FitPoint/None/Circle), curve,
+/// or (when explicitly enabled) Local/Global Axis or visible Gridline under the cursor.
 #[allow(clippy::too_many_arguments)]
 fn pick_sketch_edge_fix_target(
     sk: &SketchDraftSession,
@@ -13031,31 +13785,39 @@ fn pick_sketch_edge_fix_target(
     fallback_n: Vec3,
     px_w: f32,
     grid_params: (u8, f32),
+    allow_axes: bool,
+    allow_gridlines: bool,
 ) -> Option<(EdgeFixTarget, Option<HandleTarget>)> {
     let pts = sk.data.vec3_points();
     let mut best: Option<(f32, EdgeFixTarget, Option<HandleTarget>)> = None;
 
-    // 1) Check exact straight edges on Line / Polyline / None / Polygon segments
+    // 1) Check exact straight & dotted construction edges across ALL groups (Curviline, None, Bezier, NURBS, FitPoint, Arc, Circle/Ellipse)
     for seg in &sk.data.segments {
-        let ek = seg.effective_kind();
-        let is_straight = matches!(
-            ek,
-            CurvePrimitiveKind::Line
-                | CurvePrimitiveKind::Polyline
-                | CurvePrimitiveKind::None
-        );
-        if !is_straight || seg.point_indices.len() < 2 {
+        let n = seg.point_indices.len();
+        if n < 2 {
             continue;
         }
-        let n = seg.point_indices.len();
-        let edge_count = if seg.closed {
-            n
-        } else {
-            n - 1
-        };
-        for ei in 0..edge_count {
-            let ia = seg.point_indices[ei];
-            let ib = seg.point_indices[(ei + 1) % n];
+        let ek = seg.effective_kind();
+        let is_curviline = matches!(
+            ek,
+            CurvePrimitiveKind::Line | CurvePrimitiveKind::Polyline | CurvePrimitiveKind::None
+        );
+        let edge_pairs: Vec<(usize, usize)> =
+            if matches!(ek, CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse) && n == 3 {
+                vec![
+                    (seg.point_indices[0], seg.point_indices[1]),
+                    (seg.point_indices[0], seg.point_indices[2]),
+                ]
+            } else {
+                let count = if seg.closed { n } else { n - 1 };
+                (0..count)
+                    .map(|ei| (seg.point_indices[ei], seg.point_indices[(ei + 1) % n]))
+                    .collect()
+            };
+        let hit_thresh = if is_curviline { 11.0 } else { 9.5 };
+        // Slight +1.2px preference for smooth evaluated curve when directly overlapping its construction segment
+        let tie_bias = if is_curviline { 0.0 } else { 1.2 };
+        for (ei, (ia, ib)) in edge_pairs.into_iter().enumerate() {
             let (Some(&pa), Some(&pb)) = (pts.get(ia), pts.get(ib)) else {
                 continue;
             };
@@ -13064,9 +13826,10 @@ fn pick_sketch_edge_fix_target(
                 project_world_to_screen(camera, cam_gtf, pb),
             ) {
                 let d = screen_distance_to_segment(cursor, sa, sb);
-                if d <= 11.0 && best.is_none_or(|(bd, _, _)| d < bd) {
+                let score = d + tie_bias;
+                if d <= hit_thresh && best.is_none_or(|(bd, _, _)| score < bd) {
                     best = Some((
-                        d,
+                        score,
                         EdgeFixTarget::SegmentEdge {
                             seg_id: seg.id,
                             edge_idx: ei,
@@ -13123,168 +13886,181 @@ fn pick_sketch_edge_fix_target(
                 project_world_to_screen(camera, cam_gtf, w[1]),
             ) {
                 let d = screen_distance_to_segment(cursor, sa, sb);
-                if d <= 11.0 && best.is_none_or(|(bd, _, _)| d < bd) {
+                if d <= 10.5 && best.is_none_or(|(bd, _, _)| d < bd) {
                     best = Some((d, edge_target, Some(entry.target)));
                 }
             }
         }
     }
 
-    // 3) Check Local Datum Axes & visible Local Gridlines (Datum/Planar mode) OR Global Axes & World Gridlines (3D mode)
-    //    Uses a slight +2.0px tie-breaker so sketch edges lying directly on an axis still win when hovered!
-    let (grid_plane_mode, grid_step_raw) = grid_params;
-    let step = grid_step_raw.max(1e-4);
-    let mut consider_ref_line = |d_px: f32, max_px: f32, target: EdgeFixTarget| {
-        let score = d_px + 2.0;
-        if d_px <= max_px && best.is_none_or(|(bd, _, _)| score < bd) {
-            best = Some((score, target, None));
-        }
-    };
-
-    if let Some((po, pu, pv, pn)) = sk.data.support.frame() {
-        let is_custom = matches!(sk.data.support, SketchPlaneSupport::CustomPlane { .. });
-        if let Some(hit) = ray_plane_intersection(ray.origin, *ray.direction, po, pn) {
-            let rel = hit - po;
-            let u = rel.dot(pu).clamp(-500.0, 500.0);
-            let v = rel.dot(pv).clamp(-500.0, 500.0);
-
-            // Local U Axis (v = 0)
-            if let Some(sp) = project_world_to_screen(camera, cam_gtf, po + pu * u) {
-                consider_ref_line(
-                    sp.distance(cursor),
-                    10.5,
-                    EdgeFixTarget::LocalDatumAxis(ConstraintAxisRef::X),
-                );
+    // 3) Optional Reference Line Picking (strictly gated so bare Select clicks NEVER randomly hit gridlines or block box-select!)
+    if (allow_axes || allow_gridlines) && best.is_none() {
+        let (grid_plane_mode, grid_step_raw) = grid_params;
+        let step = grid_step_raw.max(1e-4);
+        let mut consider_ref_line = |d_px: f32, max_px: f32, bias: f32, target: EdgeFixTarget| {
+            let score = d_px + bias;
+            if d_px <= max_px && best.is_none_or(|(bd, _, _)| score < bd) {
+                best = Some((score, target, None));
             }
-            // Local V Axis (u = 0)
-            if let Some(sp) = project_world_to_screen(camera, cam_gtf, po + pv * v) {
-                consider_ref_line(
-                    sp.distance(cursor),
-                    10.5,
-                    EdgeFixTarget::LocalDatumAxis(ConstraintAxisRef::Y),
-                );
-            }
-
-            // Visible Local Datum Gridlines (ONLY selectable when Datum Grid is turned ON!)
-            if is_custom && sk.plane_grid_visible {
-                let iu = (u / step).round() * step;
-                let iv = (v / step).round() * step;
-                if iv.abs() > step * 0.25
-                    && let Some(sp) =
-                        project_world_to_screen(camera, cam_gtf, po + pu * u + pv * iv)
-                {
-                    consider_ref_line(
-                        sp.distance(cursor),
-                        8.5,
-                        EdgeFixTarget::GridLine {
-                            is_local: true,
-                            slide_axis: ConstraintAxisRef::X,
-                            offset_a: iv,
-                            offset_b: 0.0,
-                        },
-                    );
-                }
-                if iu.abs() > step * 0.25
-                    && let Some(sp) =
-                        project_world_to_screen(camera, cam_gtf, po + pu * iu + pv * v)
-                {
-                    consider_ref_line(
-                        sp.distance(cursor),
-                        8.5,
-                        EdgeFixTarget::GridLine {
-                            is_local: true,
-                            slide_axis: ConstraintAxisRef::Y,
-                            offset_a: iu,
-                            offset_b: 0.0,
-                        },
-                    );
-                }
-            }
-        }
-    } else {
-        // Free 3D Mode: Global World X, Y, Z principal axes
-        for (ax_ref, ax_v) in [
-            (ConstraintAxisRef::X, Vec3::X),
-            (ConstraintAxisRef::Y, Vec3::Y),
-            (ConstraintAxisRef::Z, Vec3::Z),
-        ] {
-            let (t_ray, t_ax) = closest_params_lines(ray.origin, *ray.direction, Vec3::ZERO, ax_v);
-            if t_ray > 0.05 {
-                let wp = ax_v * t_ax.clamp(-500.0, 500.0);
-                if let Some(sp) = project_world_to_screen(camera, cam_gtf, wp) {
-                    consider_ref_line(
-                        sp.distance(cursor),
-                        10.5,
-                        EdgeFixTarget::GlobalAxis(ax_ref),
-                    );
-                }
-            }
-        }
-        // Visible Global World Gridlines on the active viewport grid plane
-        let (u_ax, v_ax, grid_n) = match grid_plane_mode {
-            1 => (Vec3::X, Vec3::Z, Vec3::Y),
-            2 => (Vec3::Y, Vec3::Z, Vec3::X),
-            _ => (Vec3::X, Vec3::Y, Vec3::Z),
         };
-        if let Some(hit) = ray_plane_intersection(ray.origin, *ray.direction, Vec3::ZERO, grid_n) {
-            let u = hit.dot(u_ax).clamp(-500.0, 500.0);
-            let v = hit.dot(v_ax).clamp(-500.0, 500.0);
-            let iu = (u / step).round() * step;
-            let iv = (v / step).round() * step;
 
-            // Gridline sliding along u_ax (at v = iv)
-            if iv.abs() > step * 0.25
-                && let Some(sp) =
-                    project_world_to_screen(camera, cam_gtf, u_ax * u + v_ax * iv)
-            {
-                let target = match grid_plane_mode {
-                    1 => EdgeFixTarget::GridLine {
-                        is_local: false,
-                        slide_axis: ConstraintAxisRef::X,
-                        offset_a: 0.0,
-                        offset_b: iv,
-                    },
-                    2 => EdgeFixTarget::GridLine {
-                        is_local: false,
-                        slide_axis: ConstraintAxisRef::Y,
-                        offset_a: 0.0,
-                        offset_b: iv,
-                    },
-                    _ => EdgeFixTarget::GridLine {
-                        is_local: false,
-                        slide_axis: ConstraintAxisRef::X,
-                        offset_a: iv,
-                        offset_b: 0.0,
-                    },
-                };
-                consider_ref_line(sp.distance(cursor), 8.5, target);
+        if let Some((po, pu, pv, pn)) = sk.data.support.frame() {
+            let is_custom = matches!(sk.data.support, SketchPlaneSupport::CustomPlane { .. });
+            if let Some(hit) = ray_plane_intersection(ray.origin, *ray.direction, po, pn) {
+                let rel = hit - po;
+                let u = rel.dot(pu).clamp(-500.0, 500.0);
+                let v = rel.dot(pv).clamp(-500.0, 500.0);
+
+                if allow_axes {
+                    // Local U Axis (v = 0)
+                    if let Some(sp) = project_world_to_screen(camera, cam_gtf, po + pu * u) {
+                        consider_ref_line(
+                            sp.distance(cursor),
+                            6.5,
+                            0.0,
+                            EdgeFixTarget::LocalDatumAxis(ConstraintAxisRef::X),
+                        );
+                    }
+                    // Local V Axis (u = 0)
+                    if let Some(sp) = project_world_to_screen(camera, cam_gtf, po + pv * v) {
+                        consider_ref_line(
+                            sp.distance(cursor),
+                            6.5,
+                            0.0,
+                            EdgeFixTarget::LocalDatumAxis(ConstraintAxisRef::Y),
+                        );
+                    }
+                }
+
+                // Visible Local Datum Gridlines (ONLY when Datum Grid is ON and explicitly requested!)
+                if allow_gridlines && is_custom && sk.plane_grid_visible {
+                    let iu = (u / step).round() * step;
+                    let iv = (v / step).round() * step;
+                    if iv.abs() > step * 0.25
+                        && let Some(sp) =
+                            project_world_to_screen(camera, cam_gtf, po + pu * u + pv * iv)
+                    {
+                        consider_ref_line(
+                            sp.distance(cursor),
+                            6.0,
+                            2.5,
+                            EdgeFixTarget::GridLine {
+                                is_local: true,
+                                slide_axis: ConstraintAxisRef::X,
+                                offset_a: iv,
+                                offset_b: 0.0,
+                            },
+                        );
+                    }
+                    if iu.abs() > step * 0.25
+                        && let Some(sp) =
+                            project_world_to_screen(camera, cam_gtf, po + pu * iu + pv * v)
+                    {
+                        consider_ref_line(
+                            sp.distance(cursor),
+                            6.0,
+                            2.5,
+                            EdgeFixTarget::GridLine {
+                                is_local: true,
+                                slide_axis: ConstraintAxisRef::Y,
+                                offset_a: iu,
+                                offset_b: 0.0,
+                            },
+                        );
+                    }
+                }
             }
-            // Gridline sliding along v_ax (at u = iu)
-            if iu.abs() > step * 0.25
-                && let Some(sp) =
-                    project_world_to_screen(camera, cam_gtf, u_ax * iu + v_ax * v)
-            {
-                let target = match grid_plane_mode {
-                    1 => EdgeFixTarget::GridLine {
-                        is_local: false,
-                        slide_axis: ConstraintAxisRef::Z,
-                        offset_a: iu,
-                        offset_b: 0.0,
-                    },
-                    2 => EdgeFixTarget::GridLine {
-                        is_local: false,
-                        slide_axis: ConstraintAxisRef::Z,
-                        offset_a: 0.0,
-                        offset_b: iu,
-                    },
-                    _ => EdgeFixTarget::GridLine {
-                        is_local: false,
-                        slide_axis: ConstraintAxisRef::Y,
-                        offset_a: iu,
-                        offset_b: 0.0,
-                    },
+        } else {
+            if allow_axes {
+                // Free 3D Mode: Global World X, Y, Z principal axes
+                for (ax_ref, ax_v) in [
+                    (ConstraintAxisRef::X, Vec3::X),
+                    (ConstraintAxisRef::Y, Vec3::Y),
+                    (ConstraintAxisRef::Z, Vec3::Z),
+                ] {
+                    let (t_ray, t_ax) =
+                        closest_params_lines(ray.origin, *ray.direction, Vec3::ZERO, ax_v);
+                    if t_ray > 0.05 {
+                        let wp = ax_v * t_ax.clamp(-500.0, 500.0);
+                        if let Some(sp) = project_world_to_screen(camera, cam_gtf, wp) {
+                            consider_ref_line(
+                                sp.distance(cursor),
+                                6.5,
+                                0.0,
+                                EdgeFixTarget::GlobalAxis(ax_ref),
+                            );
+                        }
+                    }
+                }
+            }
+            if allow_gridlines {
+                // Visible Global World Gridlines on the active viewport grid plane (Ruler + Shift only!)
+                let (u_ax, v_ax, grid_n) = match grid_plane_mode {
+                    1 => (Vec3::X, Vec3::Z, Vec3::Y),
+                    2 => (Vec3::Y, Vec3::Z, Vec3::X),
+                    _ => (Vec3::X, Vec3::Y, Vec3::Z),
                 };
-                consider_ref_line(sp.distance(cursor), 8.5, target);
+                if let Some(hit) =
+                    ray_plane_intersection(ray.origin, *ray.direction, Vec3::ZERO, grid_n)
+                {
+                    let u = hit.dot(u_ax).clamp(-500.0, 500.0);
+                    let v = hit.dot(v_ax).clamp(-500.0, 500.0);
+                    let iu = (u / step).round() * step;
+                    let iv = (v / step).round() * step;
+
+                    if iv.abs() > step * 0.25
+                        && let Some(sp) =
+                            project_world_to_screen(camera, cam_gtf, u_ax * u + v_ax * iv)
+                    {
+                        let target = match grid_plane_mode {
+                            1 => EdgeFixTarget::GridLine {
+                                is_local: false,
+                                slide_axis: ConstraintAxisRef::X,
+                                offset_a: 0.0,
+                                offset_b: iv,
+                            },
+                            2 => EdgeFixTarget::GridLine {
+                                is_local: false,
+                                slide_axis: ConstraintAxisRef::Y,
+                                offset_a: 0.0,
+                                offset_b: iv,
+                            },
+                            _ => EdgeFixTarget::GridLine {
+                                is_local: false,
+                                slide_axis: ConstraintAxisRef::X,
+                                offset_a: iv,
+                                offset_b: 0.0,
+                            },
+                        };
+                        consider_ref_line(sp.distance(cursor), 6.0, 2.5, target);
+                    }
+                    if iu.abs() > step * 0.25
+                        && let Some(sp) =
+                            project_world_to_screen(camera, cam_gtf, u_ax * iu + v_ax * v)
+                    {
+                        let target = match grid_plane_mode {
+                            1 => EdgeFixTarget::GridLine {
+                                is_local: false,
+                                slide_axis: ConstraintAxisRef::Z,
+                                offset_a: iu,
+                                offset_b: 0.0,
+                            },
+                            2 => EdgeFixTarget::GridLine {
+                                is_local: false,
+                                slide_axis: ConstraintAxisRef::Z,
+                                offset_a: 0.0,
+                                offset_b: iu,
+                            },
+                            _ => EdgeFixTarget::GridLine {
+                                is_local: false,
+                                slide_axis: ConstraintAxisRef::Y,
+                                offset_a: iu,
+                                offset_b: 0.0,
+                            },
+                        };
+                        consider_ref_line(sp.distance(cursor), 6.0, 2.5, target);
+                    }
+                }
             }
         }
     }
@@ -13316,17 +14092,11 @@ fn pick_sketch_edge_targets_near_point(
         let ek = seg.effective_kind();
         let is_straight = matches!(
             ek,
-            CurvePrimitiveKind::Line
-                | CurvePrimitiveKind::Polyline
-                | CurvePrimitiveKind::None
+            CurvePrimitiveKind::Line | CurvePrimitiveKind::Polyline | CurvePrimitiveKind::None
         );
         if is_straight && seg.point_indices.len() >= 2 {
             let n = seg.point_indices.len();
-            let edge_count = if seg.closed {
-                n
-            } else {
-                n - 1
-            };
+            let edge_count = if seg.closed { n } else { n - 1 };
             for ei in 0..edge_count {
                 let ia = seg.point_indices[ei];
                 let ib = seg.point_indices[(ei + 1) % n];
@@ -13353,7 +14123,7 @@ fn pick_sketch_edge_targets_near_point(
             }
         } else if !is_straight && seg.point_indices.len() >= 2 {
             let poly = data.evaluate_target_raw_polyline(
-                EdgeTargetRef::Segment(seg.id),
+                crate::cad_sketch::EdgeTargetRef::Segment(seg.id),
                 fallback_n,
                 px_w.min(0.015),
             );
@@ -13593,22 +14363,11 @@ fn apply_draw_snap_auto_constraints(
                         if seg.point_indices.contains(&idx) {
                             continue;
                         }
-                        let ek = seg.effective_kind();
-                        if !matches!(
-                            ek,
-                            CurvePrimitiveKind::Line
-                                | CurvePrimitiveKind::Polyline
-                                | CurvePrimitiveKind::None
-                        ) || seg.point_indices.len() < 2
-                        {
+                        if seg.point_indices.len() < 2 {
                             continue;
                         }
                         let n = seg.point_indices.len();
-                        let ec = if seg.closed {
-                            n
-                        } else {
-                            n - 1
-                        };
+                        let ec = if seg.closed { n } else { n - 1 };
                         for ei in 0..ec {
                             let ia = seg.point_indices[ei];
                             let ib = seg.point_indices[(ei + 1) % n];
@@ -13911,7 +14670,7 @@ fn find_external_edge_near_world_point(
     exclude: Option<(Entity, EdgeTargetRef)>,
 ) -> Option<ExternalEdgePick> {
     let mut best: Option<(f32, ExternalEdgePick)> = None;
-    for (e, obj, tf, _, _, sk_opt, _, _) in items.iter() {
+    for (e, obj, tf, _, _, sk_opt, _, _, _) in items.iter() {
         if !obj.visible || Some(e) == editing_e {
             continue;
         }
@@ -13967,7 +14726,7 @@ fn pick_external_sketch_blend_target(
     items: &Query<SceneSnapshotQueryItem<'_>>,
 ) -> Option<ExternalEdgePick> {
     let mut best_pt: Option<(f32, Vec3, Entity, &CadSceneObject, &Transform, &SketchData)> = None;
-    for (e, obj, tf, _, _, sk_opt, _, _) in items.iter() {
+    for (e, obj, tf, _, _, sk_opt, _, _, _) in items.iter() {
         if !obj.visible || Some(e) == editing_e {
             continue;
         }
@@ -14026,7 +14785,7 @@ fn pick_external_sketch_blend_target(
     }
 
     let mut best_curve: Option<(f32, ExternalEdgePick)> = None;
-    for (e, obj, tf, _, _, sk_opt, _, _) in items.iter() {
+    for (e, obj, tf, _, _, sk_opt, _, _, _) in items.iter() {
         if !obj.visible || Some(e) == editing_e {
             continue;
         }
@@ -14445,6 +15204,366 @@ pub fn sync_dependent_sketches_to_planes(
     if any_changed {
         cache_reset.0 = true;
         redraw.write(RequestRedraw);
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct WrapViewportPickParams<'w, 's> {
+    pub mouse: Res<'w, ButtonInput<MouseButton>>,
+    pub windows: Query<'w, 's, &'static Window>,
+    pub cam_q: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<MainViewportCamera>>,
+    pub gate: Res<'w, ViewportInputGate>,
+}
+
+/// Computes a lightweight signature hash for `SketchTextSession` live preview invalidation.
+fn sketch_text_signature(t: &SketchTextSession, frame_origin: Vec3, frame_u: Vec3, frame_v: Vec3) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.text.hash(&mut h);
+    t.selected_font_idx.hash(&mut h);
+    t.font_size.to_bits().hash(&mut h);
+    t.letter_spacing.to_bits().hash(&mut h);
+    t.line_height.to_bits().hash(&mut h);
+    t.offset_uv[0].to_bits().hash(&mut h);
+    t.offset_uv[1].to_bits().hash(&mut h);
+    for c in [
+        frame_origin.x,
+        frame_origin.y,
+        frame_origin.z,
+        frame_u.x,
+        frame_u.y,
+        frame_u.z,
+        frame_v.x,
+        frame_v.y,
+        frame_v.z,
+    ] {
+        c.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Drives both Sketch Text (system fonts -> SVG -> native fit-point cubic Bezier curves)
+/// and SolidWorks-style Wrap-Project (wraps an entire Datum Plane & its sketches onto a surface).
+#[allow(clippy::too_many_arguments)]
+pub fn handle_sketch_text_and_wrap_system(
+    mut commands: Commands,
+    mut tool: ResMut<ActiveToolState>,
+    mut history: ResMut<SceneHistory>,
+    mut seq: ResMut<CadObjectSequence>,
+    shared: Option<Res<CadSharedPrimitives>>,
+    hdri: Option<Res<crate::hdri::GlobalHdriState>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut std_materials: ResMut<Assets<StandardMaterial>>,
+    mut cad_materials: ResMut<Assets<CadSurfaceMaterial>>,
+    items: Query<SceneSnapshotQueryItem<'_>>,
+    mut cache_reset: ResMut<OverlaySyncCacheReset>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    pick: WrapViewportPickParams<'_, '_>,
+) {
+    // ── A. Sketch Text: lazy OS font discovery, live 3D SVG preview, & instant fit-point conversion ──
+    let text_active = tool
+        .sketch_draft
+        .as_ref()
+        .is_some_and(|sk| sk.subtool == SketchSubtool::Text);
+    if text_active {
+        let mut commit_toast: Option<(String, ShredderAccent)> = None;
+        let mut need_undo_commit = false;
+        if let Some(ref mut sk) = tool.sketch_draft {
+            if !sk.text_tool.fonts_loaded {
+                sk.text_tool.fonts = crate::cad_io::discover_system_fonts();
+                sk.text_tool.fonts_loaded = true;
+                sk.text_tool.cached_sig = 0;
+            }
+            let (base_o, base_u, base_v, _) = sk.data.support.frame().unwrap_or_else(|| {
+                let (u, v, n) = sk.free_3d_plane.axes();
+                (Vec3::ZERO, u, v, n)
+            });
+            let sig = sketch_text_signature(&sk.text_tool, base_o, base_u, base_v);
+            if sig != sk.text_tool.cached_sig {
+                let font_ref = sk.text_tool.fonts.get(sk.text_tool.selected_font_idx);
+                let (svg, subpaths) = crate::cad_io::build_text_svg_and_subpaths(
+                    &sk.text_tool.text,
+                    font_ref,
+                    sk.text_tool.font_size,
+                    sk.text_tool.letter_spacing,
+                    sk.text_tool.line_height,
+                );
+                let text_o = base_o
+                    + base_u * sk.text_tool.offset_uv[0]
+                    + base_v * sk.text_tool.offset_uv[1];
+                sk.text_tool.preview_polylines =
+                    crate::cad_io::sample_subpaths_preview_3d(&subpaths, text_o, base_u, base_v);
+                sk.text_tool.last_svg = svg;
+                sk.text_tool.last_subpath_count = subpaths.len();
+                sk.text_tool.cached_sig = sig;
+                redraw.write(RequestRedraw);
+            }
+            if sk.text_tool.pending_commit {
+                sk.text_tool.pending_commit = false;
+                need_undo_commit = true;
+            }
+        }
+        if need_undo_commit {
+            let undo_rec = capture_draft_undo_record(&tool, &items);
+            if let Some(ref mut sk) = tool.sketch_draft {
+                let font_ref = sk.text_tool.fonts.get(sk.text_tool.selected_font_idx);
+                let (svg, subpaths) = crate::cad_io::build_text_svg_and_subpaths(
+                    &sk.text_tool.text,
+                    font_ref,
+                    sk.text_tool.font_size,
+                    sk.text_tool.letter_spacing,
+                    sk.text_tool.line_height,
+                );
+                sk.text_tool.last_svg = svg;
+                let (base_o, base_u, base_v, _) = sk.data.support.frame().unwrap_or_else(|| {
+                    let (u, v, n) = sk.free_3d_plane.axes();
+                    (Vec3::ZERO, u, v, n)
+                });
+                let text_o = base_o
+                    + base_u * sk.text_tool.offset_uv[0]
+                    + base_v * sk.text_tool.offset_uv[1];
+                let before_segs = sk.data.segments.len();
+                let added = crate::cad_io::append_bezier_subpaths_to_sketch(
+                    &mut sk.data,
+                    &subpaths,
+                    text_o,
+                    base_u,
+                    base_v,
+                    1.0,
+                    false,
+                );
+                if added > 0 {
+                    history.push_record(undo_rec);
+                    sk.clear_selection();
+                    let new_ids: Vec<u64> = sk
+                        .data
+                        .segments
+                        .iter()
+                        .skip(before_segs)
+                        .map(|g| g.id)
+                        .collect();
+                    for gid in new_ids {
+                        sk.select_group(gid, true);
+                    }
+                    sk.subtool = SketchSubtool::Select;
+                    sk.panel_tab = SketchPanelTab::Geometry;
+                    commit_toast = Some((
+                        format!("Converted text via SVG → {added} fit-point curve(s)"),
+                        ShredderAccent::Green,
+                    ));
+                } else {
+                    commit_toast = Some((
+                        "Enter visible text before converting to sketch".to_owned(),
+                        ShredderAccent::Blue,
+                    ));
+                }
+            }
+            if let Some((msg, acc)) = commit_toast {
+                tool.push_toast(msg, acc);
+            }
+            redraw.write(RequestRedraw);
+        }
+    }
+
+    // ── B. SolidWorks-Style Wrap-Project (Datum Plane + Hosted Sketches onto Surface) ──
+    if !tool.wrap_session.active {
+        return;
+    }
+
+    // Auto-cancel if user switches out of Sketch Mode or enters a sketch/plane draft
+    if !tool.in_edit_workspace() || tool.sketch_draft.is_some() || tool.plane_draft.is_some() {
+        tool.wrap_session = WrapProjectSession::default();
+        return;
+    }
+
+    if tool.wrap_session.pending_cancel {
+        tool.wrap_session = WrapProjectSession::default();
+        redraw.write(RequestRedraw);
+        return;
+    }
+
+    // Auto-select first/selected Datum Plane and first/selected Surface if none chosen yet
+    if tool.wrap_session.source_plane_entity.is_none() {
+        let mut fallback: Option<(Entity, String)> = None;
+        for (e, obj, _, _, _, _, pl_opt, _, _) in items.iter() {
+            if pl_opt.is_some() && obj.visible {
+                if obj.selected {
+                    tool.wrap_session.source_plane_entity = Some(e);
+                    tool.wrap_session.source_plane_name = obj.name.clone();
+                    tool.wrap_session.preview_dirty = true;
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some((e, obj.name.clone()));
+                }
+            }
+        }
+        if tool.wrap_session.source_plane_entity.is_none()
+            && let Some((e, name)) = fallback
+        {
+            tool.wrap_session.source_plane_entity = Some(e);
+            tool.wrap_session.source_plane_name = name;
+            tool.wrap_session.preview_dirty = true;
+        }
+    }
+    if tool.wrap_session.target_surface_entity.is_none() {
+        let mut fallback: Option<(Entity, String)> = None;
+        for (e, obj, _, _, _, _, _, _, surf_opt) in items.iter() {
+            if surf_opt.is_some() && obj.visible {
+                if obj.selected {
+                    tool.wrap_session.target_surface_entity = Some(e);
+                    tool.wrap_session.target_surface_name = obj.name.clone();
+                    tool.wrap_session.preview_dirty = true;
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some((e, obj.name.clone()));
+                }
+            }
+        }
+        if tool.wrap_session.target_surface_entity.is_none()
+            && let Some((e, name)) = fallback
+        {
+            tool.wrap_session.target_surface_entity = Some(e);
+            tool.wrap_session.target_surface_name = name;
+            tool.wrap_session.preview_dirty = true;
+        }
+    }
+
+    // Allow clicking any visible Surface in the 3D viewport to pick it as the Wrap target
+    if pick.mouse.just_pressed(MouseButton::Left)
+        && !pick.gate.pointer_over_ui
+        && let Ok(win) = pick.windows.single()
+        && let Some(cursor) = win.cursor_position()
+        && let Ok((cam, cam_gtf)) = pick.cam_q.single()
+        && let Ok(ray) = cam.viewport_to_world(cam_gtf, cursor)
+    {
+        let mut best_hit: Option<(f32, Entity, String)> = None;
+        for (e, obj, tf, topo, _, _, _, _, surf_opt) in items.iter() {
+            if !obj.visible || surf_opt.is_none() {
+                continue;
+            }
+            let mat = tf.to_matrix();
+            for tri in &topo.triangles {
+                let a = mat.transform_point3(tri[0]);
+                let b = mat.transform_point3(tri[1]);
+                let c = mat.transform_point3(tri[2]);
+                if let Some(t) = ray_triangle_intersect(ray.origin, *ray.direction, a, b, c)
+                    && best_hit.as_ref().is_none_or(|(bt, _, _)| t < *bt)
+                {
+                    best_hit = Some((t, e, obj.name.clone()));
+                }
+            }
+        }
+        if let Some((_, surf_e, surf_name)) = best_hit {
+            tool.wrap_session.target_surface_entity = Some(surf_e);
+            tool.wrap_session.target_surface_name = surf_name.clone();
+            tool.wrap_session.preview_dirty = true;
+            tool.push_toast(format!("Wrap Target: {surf_name}"), ShredderAccent::Blue);
+            redraw.write(RequestRedraw);
+        }
+    }
+
+    // Recompute wrapped preview whenever dirty
+    if tool.wrap_session.preview_dirty {
+        tool.wrap_session.preview_dirty = false;
+        let mut next_preview = crate::cad_io::WrappedDatumPreview::default();
+        let mut hosted_count = 0usize;
+
+        if let Some(plane_e) = tool.wrap_session.source_plane_entity
+            && let Ok((_, p_obj, _, _, _, _, Some(plane_data), _, _)) = items.get(plane_e)
+            && let Some(surf_e) = tool.wrap_session.target_surface_entity
+            && let Ok((_, _, s_tf, _, _, _, _, _, Some(surf_data))) = items.get(surf_e)
+        {
+            let target_uid = plane_data.uid.max(p_obj.created_order);
+            let plane_disp = format!("Plane · {}", p_obj.name);
+            let (p_origin, _, _, p_n) = plane_data.world_axes();
+
+            let mut hosted_sketches: Vec<&SketchData> = Vec::new();
+            for (_, s_obj, _, _, _, sk_opt, _, _, _) in items.iter() {
+                let Some(sk) = sk_opt else {
+                    continue;
+                };
+                if !s_obj.visible {
+                    continue;
+                }
+                let matches_uid = sk
+                    .support
+                    .plane_uid()
+                    .is_some_and(|u| u != 0 && u == target_uid);
+                let matches_name = sk.support.display_name() == plane_disp;
+                let matches_coplanar = sk.support.frame().is_some_and(|(so, _, _, sn)| {
+                    sn.dot(p_n).abs() > 0.995 && (so - p_origin).dot(p_n).abs() < 0.02
+                });
+                if matches_uid || matches_name || matches_coplanar {
+                    hosted_sketches.push(sk);
+                }
+            }
+            hosted_count = hosted_sketches.len();
+            next_preview = crate::cad_io::compute_wrap_datum_plane_to_surface(
+                plane_data,
+                &hosted_sketches,
+                surf_data,
+                s_tf,
+                tool.wrap_session.offset,
+            );
+        }
+        tool.wrap_session.hosted_sketch_count = hosted_count;
+        tool.wrap_session.preview = next_preview;
+        redraw.write(RequestRedraw);
+    }
+
+    // Confirm Wrap-Project -> spawn native editable 3D Fit-Point Sketch
+    if tool.wrap_session.pending_confirm {
+        tool.wrap_session.pending_confirm = false;
+        let Some(shared) = shared.as_ref() else {
+            return;
+        };
+        let env_tex = hdri
+            .as_ref()
+            .map(|h| h.env_texture.clone())
+            .unwrap_or_default();
+        if let Some(wrapped_sk) =
+            crate::cad_io::build_sketch_from_wrapped_datum(&tool.wrap_session.preview)
+        {
+            let undo_snap = capture_scene_snapshot_from_query(&items, &tool);
+            history.push_undo(undo_snap);
+
+            let existing_names: Vec<String> =
+                items.iter().map(|(_, o, ..)| o.name.clone()).collect();
+            let base_name = if tool.wrap_session.source_plane_name.is_empty() {
+                "Wrapped Sketch".to_owned()
+            } else {
+                format!("{} · Wrapped", tool.wrap_session.source_plane_name)
+            };
+            let final_name = if existing_names.iter().any(|n| n == &base_name) {
+                make_unique_copy_name(&base_name, &existing_names)
+            } else {
+                base_name
+            };
+            let mut new_obj = CadSceneObject::new(final_name.clone(), CadObjectKind::Sketch, seq.next());
+            new_obj.selected = true;
+            spawn_sketch_entity(
+                &mut commands,
+                &mut meshes,
+                &mut std_materials,
+                &mut cad_materials,
+                shared,
+                new_obj,
+                wrapped_sk,
+                Transform::IDENTITY,
+                env_tex,
+            );
+            cache_reset.0 = true;
+            tool.wrap_session = WrapProjectSession::default();
+            tool.push_toast(format!("Wrapped Datum Plane → {final_name}"), ShredderAccent::Green);
+            redraw.write(RequestRedraw);
+        } else {
+            tool.push_toast(
+                "Select a Datum Plane with sketches and a target Surface to wrap",
+                ShredderAccent::Blue,
+            );
+        }
     }
 }
 

@@ -50,7 +50,7 @@ impl CurvePrimitiveKind {
 
     pub const GROUP_DROPDOWN_LABELS: &'static [&'static str] = &[
         "None",
-        "Polyline",
+        "Curviline",
         "Rational Bezier",
         "Control Pt NURBS",
         "Fit Point Spline",
@@ -68,8 +68,8 @@ impl CurvePrimitiveKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "None",
-            Self::Line => "Polyline",
-            Self::Polyline => "Polyline",
+            Self::Line => "Curviline",
+            Self::Polyline => "Curviline",
             Self::BezierNurbs => "Rational Bezier",
             Self::BSplineNurbs => "Control Pt NURBS",
             Self::BezierHandles => "Fit Point Spline",
@@ -86,7 +86,7 @@ impl CurvePrimitiveKind {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::None => "None",
-            Self::Line | Self::Polyline => "Polyline",
+            Self::Line | Self::Polyline => "Curviline",
             Self::BezierNurbs => "Rat Bezier",
             Self::BSplineNurbs => "NURBS",
             Self::BezierHandles => "Fit Spline",
@@ -5730,6 +5730,16 @@ impl SketchData {
                 if n < 2 {
                     return Option::None;
                 }
+                if matches!(seg.effective_kind(), CurvePrimitiveKind::Circle | CurvePrimitiveKind::Ellipse)
+                    && n == 3
+                {
+                    let (a, b) = match edge_idx {
+                        0 => (seg.point_indices[0], seg.point_indices[1]),
+                        1 => (seg.point_indices[0], seg.point_indices[2]),
+                        _ => return Option::None,
+                    };
+                    return (a != b).then_some((a, b));
+                }
                 let a = seg.point_indices.get(edge_idx).copied()?;
                 let b = if edge_idx + 1 < n {
                     seg.point_indices[edge_idx + 1]
@@ -5857,23 +5867,7 @@ impl SketchData {
             }
             EdgeFixTarget::CurveSegment(seg_id) => {
                 if let Some(seg) = self.segments.iter().find(|s| s.id == seg_id) {
-                    let kind_s = match seg.kind {
-                        CurvePrimitiveKind::Circle => "Circle",
-                        CurvePrimitiveKind::Ellipse => "Ellipse",
-                        CurvePrimitiveKind::ArcThreePoint
-                        | CurvePrimitiveKind::CenterArc
-                        | CurvePrimitiveKind::ArcTwoAndMidPoint => "Arc",
-                        CurvePrimitiveKind::BezierNurbs | CurvePrimitiveKind::BezierHandles => {
-                            "Bezier"
-                        }
-                        CurvePrimitiveKind::BSplineNurbs | CurvePrimitiveKind::FitPointSpline => {
-                            "Spline"
-                        }
-                        CurvePrimitiveKind::Parabola => "Parabola",
-                        CurvePrimitiveKind::Line => "Line",
-                        CurvePrimitiveKind::Polyline | CurvePrimitiveKind::None => "Polyline",
-                    };
-                    format!("{kind_s} #{seg_id}")
+                    format!("{} #{seg_id}", seg.effective_kind().short_label())
                 } else {
                     format!("Curve #{seg_id}")
                 }
@@ -5923,11 +5917,7 @@ impl SketchData {
                     let p1 = *pts.get(seg.point_indices[1])?;
                     return Some(p1 + (p1 - c).normalize_or_zero() * 0.01);
                 }
-                let poly = self.evaluate_target_raw_polyline(
-                    EdgeTargetRef::Segment(seg.id),
-                    ax_z,
-                    0.02,
-                );
+                let poly = evaluate_curve_segment_adaptive(pts, seg, ax_z, 0.02);
                 if poly.len() >= 2 {
                     Some(sample_polyline_at_t(&poly, 0.5))
                 } else {

@@ -16,9 +16,10 @@ crc32fast = "1"
 egui-phosphor = { version = "0.14", default-features = false, features = ["fill"] }
 flate2 = "1"
 half = "2"
-image = { version = "0.25", default-features = false, features = ["exr", "hdr"] }
+image = { version = "0.25", default-features = false, features = ["exr", "hdr", "png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ttf-parser = "0.25"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = { version = "0.17", default-features = false }

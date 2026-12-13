@@ -31,7 +31,7 @@ use half::f16;
 use image::{ColorType, ImageDecoder};
 
 use crate::ui::{
-    ShredderAccent, ShredderPillButton, ShredderSlider, ShredderTextField, active_palette,
+    ShredderAccent, ShredderNumberField, ShredderPillButton, ShredderTextField, active_palette,
     lerp_color, metrics, shredder_divider, text_font,
 };
 
@@ -1626,13 +1626,16 @@ pub fn render_hdri_picker_list(
         }
     }
 
-    // Live Rotation & Exposure tuning sliders
+    // Live Rotation & Exposure value boxes with horizontal drag scrubbers
     let mut rot_deg = state.env_rotation_rad.to_degrees().rem_euclid(360.0);
-    let rot_label = format!("{:.0}°", rot_deg);
-    if ShredderSlider::new(&mut rot_deg, 0.0..=360.0)
+    if ShredderNumberField::new(&mut rot_deg)
+        .prefix("Rotation  ")
+        .unit("°")
+        .range(0.0, 360.0)
+        .speed(1.0)
+        .decimals(1)
         .width(width)
-        .height(20.0)
-        .readouts("Rotation", rot_label)
+        .height(28.0)
         .show(ui)
         .changed()
     {
@@ -1640,11 +1643,14 @@ pub fn render_hdri_picker_list(
     }
 
     let mut exposure = state.env_exposure.clamp(0.2, 3.0);
-    let exp_label = format!("{:.2}x", exposure);
-    if ShredderSlider::new(&mut exposure, 0.2..=3.0)
+    if ShredderNumberField::new(&mut exposure)
+        .prefix("Exposure  ")
+        .unit("x")
+        .range(0.2, 3.0)
+        .speed(0.015)
+        .decimals(2)
         .width(width)
-        .height(20.0)
-        .readouts("Exposure", exp_label)
+        .height(28.0)
         .show(ui)
         .changed()
     {

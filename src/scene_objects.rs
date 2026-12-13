@@ -19,6 +19,8 @@ pub enum CadObjectKind {
     Surface,
     Sketch,
     Plane,
+    ReferenceImage,
+    ImportedMesh,
 }
 
 impl CadObjectKind {
@@ -28,6 +30,8 @@ impl CadObjectKind {
             Self::Surface => icons::SQUARES_FOUR,
             Self::Sketch => icons::PENCIL_SIMPLE,
             Self::Plane => icons::SQUARE,
+            Self::ReferenceImage => icons::IMAGE,
+            Self::ImportedMesh => icons::POLYGON,
         }
     }
 
@@ -37,7 +41,15 @@ impl CadObjectKind {
             Self::Surface => "Surface",
             Self::Sketch => "Sketch",
             Self::Plane => "Datum Plane",
+            Self::ReferenceImage => "Reference Image",
+            Self::ImportedMesh => "Imported Mesh",
         }
+    }
+
+    /// Setup-owned reference canvases & imported meshes stay visible across all modes
+    /// while only being selectable/editable in Setup Mode.
+    pub fn is_setup_only(self) -> bool {
+        matches!(self, Self::ReferenceImage | Self::ImportedMesh)
     }
 }
 
@@ -510,6 +522,18 @@ pub enum CadObjectAction {
         plane: crate::cad_sketch::MirrorPlaneSpec,
         dependent: bool,
     },
+    CreateLinearArray {
+        source: Option<Entity>,
+        count: usize,
+        step: Vec3,
+    },
+    CreatePolarArray {
+        source: Option<Entity>,
+        count: usize,
+        total_angle_deg: f32,
+        axis: Vec3,
+        center: Vec3,
+    },
     Delete(Entity),
     DeleteSelected,
     SelectAll,
@@ -547,6 +571,12 @@ impl CadObjectSequence {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    pub fn ensure_above(&mut self, id: u64) {
+        if self.next_id <= id {
+            self.next_id = id.saturating_add(1);
+        }
     }
 }
 

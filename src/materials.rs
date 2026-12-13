@@ -2,6 +2,7 @@ use std::f32::consts::PI;
 
 use bevy::{
     asset::RenderAssetUsages,
+    image::ImageSampler,
     pbr::{MaterialPipeline, MaterialPipelineKey},
     prelude::*,
     render::render_resource::{
@@ -72,18 +73,18 @@ impl CadMaterialKind {
         Self::Default,
         Self::SculptClay,
         Self::AluminiumSteel,
-        Self::ReflectivePolycarbonate,
         Self::BronzeGold,
         Self::RainbowMetalLight,
         Self::RainbowMetalDark,
         Self::GreenPlastic,
         Self::DarkRubber,
         Self::RainbowGlass,
-        Self::Hologram,
         Self::ZebraStripes,
         Self::CheckNormalMatcap,
         Self::GaussianK,
         Self::MeanH,
+        Self::ReflectivePolycarbonate,
+        Self::Hologram,
     ];
 
     #[inline]
@@ -95,42 +96,80 @@ impl CadMaterialKind {
         match self {
             Self::Default => "Default",
             Self::SculptClay => "Sculpt Clay",
-            Self::AluminiumSteel => "Brushed Steel",
-            Self::ReflectivePolycarbonate => "Reflective Poly",
-            Self::BronzeGold => "Bronze Gold",
-            Self::RainbowMetalLight => "Prism Silver",
-            Self::RainbowMetalDark => "Prism Obsidian",
-            Self::GreenPlastic => "Emerald Gloss",
-            Self::DarkRubber => "Matte Rubber",
-            Self::RainbowGlass => "Prism Glass",
-            Self::Hologram => "Hologram",
-            Self::ZebraStripes => "Zebra Iso",
-            Self::CheckNormalMatcap => "Normal Map",
+            Self::AluminiumSteel => "Aluminium Steel",
+            Self::BronzeGold => "Bronze-Gold",
+            Self::RainbowMetalLight => "Rainbow Metal Light",
+            Self::RainbowMetalDark => "Rainbow Metal Dark",
+            Self::GreenPlastic => "Green Plastic",
+            Self::DarkRubber => "Dark Rubber",
+            Self::RainbowGlass => "Rainbow Glass",
+            Self::ZebraStripes => "Zebra Stripes",
+            Self::CheckNormalMatcap => "Check Normal Matcap",
             Self::GaussianK => "Gaussian K",
             Self::MeanH => "Mean H",
+            Self::ReflectivePolycarbonate => "Reflective Poly",
+            Self::Hologram => "Hologram",
         }
     }
 
+    /// Compact tile label that fits cleanly inside 3-column material grid tiles without clipping.
     pub const fn short_name(self) -> &'static str {
-        self.name()
+        match self {
+            Self::Default => "Default",
+            Self::SculptClay => "Sculpt Clay",
+            Self::AluminiumSteel => "Aluminium",
+            Self::BronzeGold => "Bronze-Gold",
+            Self::RainbowMetalLight => "Rainbow Light",
+            Self::RainbowMetalDark => "Rainbow Dark",
+            Self::GreenPlastic => "Green Plastic",
+            Self::DarkRubber => "Dark Rubber",
+            Self::RainbowGlass => "Rainbow Glass",
+            Self::ZebraStripes => "Zebra Stripes",
+            Self::CheckNormalMatcap => "Check Normal",
+            Self::GaussianK => "Gaussian K",
+            Self::MeanH => "Mean H",
+            Self::ReflectivePolycarbonate => "Reflective Poly",
+            Self::Hologram => "Hologram",
+        }
+    }
+
+    /// Descriptive style note displayed in tooltips.
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Default => "Neutral Studio CAD Grey",
+            Self::SculptClay => "Warm Terracotta Sculpting Clay",
+            Self::AluminiumSteel => "Solid Metallic / Aluminium Steel",
+            Self::BronzeGold => "Satin Architectural Bronze-Gold",
+            Self::RainbowMetalLight => "Iridescent SilverMetal",
+            Self::RainbowMetalDark => "Iridescent DarkSilverMetal",
+            Self::GreenPlastic => "Glossy Emerald CAD Polymer",
+            Self::DarkRubber => "Matte Vulcanized Elastomer",
+            Self::RainbowGlass => "Clear Glass with Angle Dispersion",
+            Self::ZebraStripes => "Surface Analyser Reflection Lines",
+            Self::CheckNormalMatcap => "Blender View-Space Normal Matcap",
+            Self::GaussianK => "Gaussian Curvature Heatmap",
+            Self::MeanH => "Mean Curvature Heatmap",
+            Self::ReflectivePolycarbonate => "Smoked Mirror Clearcoat",
+            Self::Hologram => "Translucent Lattice Scanline",
+        }
     }
 
     /// Extra keywords matched by material & object search bars alongside [`Self::name`].
     pub const fn search_keywords(self) -> &'static str {
         match self {
             Self::Default => "studio matte grey",
-            Self::SculptClay => "terracotta clay sculpt",
-            Self::AluminiumSteel => "solid metallic aluminium steel brushed",
+            Self::SculptClay => "terracotta clay sculpt zbrush",
+            Self::AluminiumSteel => "solid metallic aluminium aluminum steel brushed metal",
             Self::ReflectivePolycarbonate => "reflective polycarbonate metallic chrome mirror hdri",
             Self::BronzeGold => "bronze gold brass metallic",
-            Self::RainbowMetalLight => "rainbow metal light iridescent silver",
-            Self::RainbowMetalDark => "rainbow metal dark iridescent obsidian",
+            Self::RainbowMetalLight => "rainbow metal light iridescent silver silvermetal prism",
+            Self::RainbowMetalDark => "rainbow metal dark iridescent darksilvermetal obsidian prism",
             Self::GreenPlastic => "green plastic emerald gloss polymer",
-            Self::DarkRubber => "dark rubber matte black",
-            Self::RainbowGlass => "rainbow glass dispersion clearcoat crystal",
+            Self::DarkRubber => "dark rubber matte black elastomer",
+            Self::RainbowGlass => "rainbow glass dispersion clearcoat crystal prism",
             Self::Hologram => "hologram holographic sci-fi translucent scanline cyan neon glow",
-            Self::ZebraStripes => "zebra stripes surface analyser curvature",
-            Self::CheckNormalMatcap => "check normal matcap normals",
+            Self::ZebraStripes => "zebra stripes surface analyser analyzer curvature iso",
+            Self::CheckNormalMatcap => "check normal matcap blender normals map",
             Self::GaussianK => "gaussian curvature k heatmap",
             Self::MeanH => "mean curvature h heatmap",
         }
@@ -232,7 +271,7 @@ impl Material for CadSurfaceMaterial {
     }
 }
 
-/// CPU-rendered 96x96 sphere preview thumbnails matching the 13 materials in `Materials.txt`.
+/// CPU-rendered 4x4-supersampled sphere preview thumbnails matching the viewport shaders.
 #[derive(Resource)]
 pub struct MaterialPreviewTextures {
     pub handles: Vec<Handle<Image>>,
@@ -255,7 +294,7 @@ pub fn setup_material_previews(
     let mut egui_ids = vec![TextureId::default(); count];
 
     for kind in CadMaterialKind::ALL {
-        let img = rasterize_material_sphere_preview(kind, 96);
+        let img = rasterize_material_sphere_preview(kind, 64);
         let handle = images.add(img);
         let tid = egui_user_textures.add_image(EguiTextureHandle::Strong(handle.clone()));
         handles[kind.index()] = handle;
@@ -265,39 +304,100 @@ pub fn setup_material_previews(
     commands.insert_resource(MaterialPreviewTextures { handles, egui_ids });
 }
 
-/// Renders an anti-aliased sphere preview thumbnail for `kind` into an RGBA Bevy `Image`.
+/// Renders a 4x4-supersampled, border-halo-free sphere preview thumbnail for `kind`.
 pub fn rasterize_material_sphere_preview(kind: CadMaterialKind, size: u32) -> Image {
     let size = size.max(16);
     let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let half = (size as f32 - 1.0) * 0.5;
-    let radius = size as f32 * 0.47;
+    let center = size as f32 * 0.5;
+    let radius = size as f32 * 0.455;
 
     let v = Vec3::Z;
-    let l1 = Vec3::new(0.58, 0.52, 0.63).normalize();
+    let l1 = Vec3::new(0.56, 0.54, 0.63).normalize();
     let l2 = Vec3::new(-0.62, -0.35, 0.70).normalize();
+
+    const SSAA: usize = 4;
+    const INV_SSAA: f32 = 1.0 / (SSAA as f32);
+    const INV_SAMPLES: f32 = 1.0 / ((SSAA * SSAA) as f32);
 
     for py in 0..size {
         for px in 0..size {
-            let dx = (px as f32 - half) / radius;
-            let dy = -(py as f32 - half) / radius;
-            let r2 = dx * dx + dy * dy;
-            if r2 > 1.06 {
-                continue;
+            let mut sum_rgb = Vec3::ZERO;
+            let mut sum_a = 0.0_f32;
+
+            for sy in 0..SSAA {
+                let fy = py as f32 + (sy as f32 + 0.5) * INV_SSAA;
+                let dy = -(fy - center) / radius;
+                for sx in 0..SSAA {
+                    let fx = px as f32 + (sx as f32 + 0.5) * INV_SSAA;
+                    let dx = (fx - center) / radius;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 >= 1.0 {
+                        continue;
+                    }
+                    let dz = (1.0 - r2).sqrt();
+                    let n = Vec3::new(dx, dy, dz).normalize();
+                    let (srgb, alpha) = shade_preview_sample(kind, n, v, l1, l2, dx, dy, dz);
+                    sum_rgb += srgb * alpha;
+                    sum_a += alpha;
+                }
             }
-            let edge_alpha = ((1.0 - r2.sqrt()) * (radius * 0.45)).clamp(0.0, 1.0);
-            let dz = (1.0 - r2.min(1.0)).sqrt();
-            let n = Vec3::new(dx, dy, dz).normalize();
-            let (srgb, alpha) = shade_preview_sample(kind, n, v, l1, l2, dx, dy);
-            let final_a = (edge_alpha * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-            let idx = ((py * size + px) * 4) as usize;
-            rgba[idx] = (srgb.x.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[idx + 1] = (srgb.y.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[idx + 2] = (srgb.z.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[idx + 3] = final_a;
+
+            if sum_a > 1e-4 {
+                let straight = (sum_rgb / sum_a).clamp(Vec3::ZERO, Vec3::ONE);
+                let out_a = (sum_a * INV_SAMPLES).clamp(0.0, 1.0);
+                let idx = ((py * size + px) * 4) as usize;
+                rgba[idx] = (straight.x * 255.0).round() as u8;
+                rgba[idx + 1] = (straight.y * 255.0).round() as u8;
+                rgba[idx + 2] = (straight.z * 255.0).round() as u8;
+                rgba[idx + 3] = (out_a * 255.0).round() as u8;
+            }
         }
     }
 
-    Image::new(
+    // 1px RGB alpha-bleed dilation into empty border pixels (keeping alpha = 0) so linear
+    // texture filtering along the silhouette never blends with black or white background texels.
+    let src = rgba.clone();
+    let w = size as i32;
+    let h = size as i32;
+    for py in 0..h {
+        for px in 0..w {
+            let idx = ((py * w + px) * 4) as usize;
+            if src[idx + 3] > 0 {
+                continue;
+            }
+            let mut acc_r = 0u32;
+            let mut acc_g = 0u32;
+            let mut acc_b = 0u32;
+            let mut hits = 0u32;
+            for oy in -1..=1 {
+                let ny = py + oy;
+                if ny < 0 || ny >= h {
+                    continue;
+                }
+                for ox in -1..=1 {
+                    let nx = px + ox;
+                    if nx < 0 || nx >= w {
+                        continue;
+                    }
+                    let nidx = ((ny * w + nx) * 4) as usize;
+                    if src[nidx + 3] > 0 {
+                        acc_r += src[nidx] as u32;
+                        acc_g += src[nidx + 1] as u32;
+                        acc_b += src[nidx + 2] as u32;
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                rgba[idx] = (acc_r / hits) as u8;
+                rgba[idx + 1] = (acc_g / hits) as u8;
+                rgba[idx + 2] = (acc_b / hits) as u8;
+                rgba[idx + 3] = 0;
+            }
+        }
+    }
+
+    let mut image = Image::new(
         Extent3d {
             width: size,
             height: size,
@@ -307,7 +407,15 @@ pub fn rasterize_material_sphere_preview(kind: CadMaterialKind, size: u32) -> Im
         rgba,
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-    )
+    );
+    image.sampler = ImageSampler::linear();
+    image
+}
+
+#[inline]
+fn smoothstep_cpu(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn aces_filmic_cpu(x: Vec3) -> Vec3 {
@@ -328,35 +436,35 @@ fn linear_to_srgb_cpu(c: Vec3) -> Vec3 {
     )
 }
 
-fn thin_film_cpu(cos_theta: f32, film_phase: f32) -> Vec3 {
-    let opd = film_phase * (1.0 - 0.56 * (1.0 - cos_theta * cos_theta)).max(0.05).sqrt();
-    let ph = opd * 2.0 * PI;
-    Vec3::new(
-        0.5 + 0.5 * (ph * 1.00).cos(),
-        0.5 + 0.5 * (ph * 1.18 + 2.094_395_2).cos(),
-        0.5 + 0.5 * (ph * 1.42 + 4.188_790_3).cos(),
+fn iridescent_rainbow_cpu(phase_in: f32) -> Vec3 {
+    let p = phase_in * 2.0 * PI;
+    let raw = Vec3::new(
+        0.5 + 0.5 * p.cos(),
+        0.5 + 0.5 * (p + 2.094_395_2).cos(),
+        0.5 + 0.5 * (p + 4.188_790_3).cos(),
     )
-    .clamp(Vec3::splat(0.02), Vec3::ONE)
+    .clamp(Vec3::splat(0.02), Vec3::ONE);
+    Vec3::new(raw.x.powf(1.15), raw.y.powf(1.15), raw.z.powf(1.15))
 }
 
 fn studio_env_cpu(dir: Vec3, roughness: f32) -> Vec3 {
     let d = dir.normalize_or_zero();
     let up = d.y;
-    let floor_col = Vec3::new(0.055, 0.060, 0.072);
-    let mid_col = Vec3::new(0.18, 0.20, 0.24);
-    let zenith_col = Vec3::new(0.42, 0.47, 0.56);
-    let t0 = ((up + 0.55) / 0.60).clamp(0.0, 1.0);
-    let t1 = ((up + 0.35) / 0.80).clamp(0.0, 1.0);
+    let floor_col = Vec3::new(0.065, 0.070, 0.084);
+    let mid_col = Vec3::new(0.21, 0.23, 0.27);
+    let zenith_col = Vec3::new(0.48, 0.53, 0.62);
+    let t0 = smoothstep_cpu(-0.52, 0.06, up);
+    let t1 = smoothstep_cpu(-0.32, 0.48, up);
     let mut col = floor_col.lerp(mid_col, t0).lerp(zenith_col, t1);
-    let blur = 0.06 + (0.48 - 0.06) * roughness * roughness;
+    let blur = 0.05 + (0.46 - 0.05) * roughness * roughness;
     let sb1_d = Vec3::new(0.44, 0.56, 0.70).normalize();
-    let sb1 = ((d.dot(sb1_d) - (0.84 - blur)) / (0.13 + blur).max(0.01)).clamp(0.0, 1.0);
-    col += Vec3::new(1.45, 1.40, 1.32) * (sb1 * sb1) * (1.0 - 0.55 * roughness);
+    let sb1 = smoothstep_cpu(0.84 - blur, 0.97, d.dot(sb1_d));
+    col += Vec3::new(1.55, 1.50, 1.42) * sb1 * (1.0 - 0.52 * roughness);
     let sb2_d = Vec3::new(-0.72, 0.38, 0.58).normalize();
-    let sb2 = ((d.dot(sb2_d) - (0.76 - blur)) / (0.19 + blur).max(0.01)).clamp(0.0, 1.0);
-    col += Vec3::new(0.68, 0.82, 1.08) * (sb2 * sb2) * (1.0 - 0.45 * roughness);
-    let band = (-((up - 0.14) / (0.09 + roughness * 0.35)).powi(2)).exp();
-    col += Vec3::new(0.32, 0.35, 0.40) * band * (1.0 - 0.5 * roughness);
+    let sb2 = smoothstep_cpu(0.76 - blur, 0.95, d.dot(sb2_d));
+    col += Vec3::new(0.74, 0.88, 1.12) * sb2 * (1.0 - 0.42 * roughness);
+    let band = (-((up - 0.14) / (0.085 + roughness * 0.34)).powi(2)).exp();
+    col += Vec3::new(0.36, 0.39, 0.45) * band * (1.0 - 0.48 * roughness);
     col
 }
 
@@ -373,7 +481,8 @@ fn ggx_pbr_cpu(
     cc_rough: f32,
     ibl_scale: f32,
 ) -> Vec3 {
-    let ndotv = n.dot(v).max(0.001);
+    // Clamp grazing ndotv cleanly so the 1px sphere silhouette never spikes to pure white.
+    let ndotv = n.dot(v).max(0.12);
     let f0 = f0_override.lerp(albedo, metallic);
     let eval_l = |l: Vec3, rad: Vec3| -> Vec3 {
         let ndotl = n.dot(l).max(0.0);
@@ -392,7 +501,7 @@ fn ggx_pbr_cpu(
         let g = (ndotv / (ndotv * (1.0 - k) + k)) * (ndotl / (ndotl * (1.0 - k) + k));
         let p = (1.0 - hdotv).clamp(0.0, 1.0).powi(5);
         let f = f0 + (Vec3::ONE - f0) * p;
-        let spec = (f * (d * g)) / (4.0 * ndotv * ndotl).max(1e-3);
+        let spec = (f * (d * g)) / (4.0 * ndotv * ndotl).max(0.02);
         let kd = (Vec3::ONE - f) * (1.0 - metallic);
         let mut out = (kd * albedo / PI + spec) * rad * ndotl;
         if clearcoat > 0.001 {
@@ -401,11 +510,14 @@ fn ggx_pbr_cpu(
             let dcc_den = ndoth * ndoth * (acc2 - 1.0) + 1.0;
             let dcc = acc2 / (PI * dcc_den * dcc_den).max(1e-5);
             let fcc = 0.04 + 0.96 * p;
-            out += Vec3::splat((dcc * 0.5 * fcc) / (4.0 * ndotv * ndotl).max(1e-3)) * rad * ndotl * clearcoat;
+            out += Vec3::splat((dcc * 0.5 * fcc) / (4.0 * ndotv * ndotl).max(0.02))
+                * rad
+                * ndotl
+                * clearcoat;
         }
         out
     };
-    let mut lo = eval_l(l1, Vec3::new(2.35, 2.28, 2.18)) + eval_l(l2, Vec3::new(0.85, 0.98, 1.18));
+    let mut lo = eval_l(l1, Vec3::new(2.35, 2.28, 2.18)) + eval_l(l2, Vec3::new(0.88, 1.00, 1.20));
     let p_ibl = (1.0 - ndotv).clamp(0.0, 1.0).powi(5);
     let max_f = Vec3::splat(1.0 - roughness).max(f0);
     let f_ibl = f0 + (max_f - f0) * p_ibl;
@@ -415,18 +527,18 @@ fn ggx_pbr_cpu(
     lo += studio_env_cpu(r, roughness) * f_ibl * (0.95 - 0.53 * roughness) * ibl_scale;
     if clearcoat > 0.001 {
         let ccf = 0.045 + (1.0 - cc_rough - 0.045).max(0.0) * p_ibl;
-        lo += studio_env_cpu(r, cc_rough) * Vec3::splat(ccf * clearcoat * 1.15);
+        lo += studio_env_cpu(r, cc_rough) * Vec3::splat(ccf * clearcoat * 1.10);
     }
     lo
 }
 
-fn heatmap_jet_cpu(t_in: f32) -> Vec3 {
+fn heatmap_scientific_k_cpu(t_in: f32) -> Vec3 {
     let u = (t_in * 0.5 + 0.5).clamp(0.0, 1.0);
-    let c0 = Vec3::new(0.05, 0.14, 0.68);
-    let c1 = Vec3::new(0.04, 0.66, 0.82);
-    let c2 = Vec3::new(0.12, 0.74, 0.30);
-    let c3 = Vec3::new(0.96, 0.76, 0.10);
-    let c4 = Vec3::new(0.88, 0.12, 0.14);
+    let c0 = Vec3::new(0.06, 0.16, 0.78);
+    let c1 = Vec3::new(0.02, 0.72, 0.88);
+    let c2 = Vec3::new(0.10, 0.80, 0.30);
+    let c3 = Vec3::new(0.98, 0.80, 0.08);
+    let c4 = Vec3::new(0.92, 0.12, 0.14);
     if u < 0.25 {
         c0.lerp(c1, u * 4.0)
     } else if u < 0.50 {
@@ -438,6 +550,19 @@ fn heatmap_jet_cpu(t_in: f32) -> Vec3 {
     }
 }
 
+fn heatmap_scientific_h_cpu(t_in: f32) -> Vec3 {
+    let u = (t_in * 0.5 + 0.5).clamp(0.0, 1.0);
+    let c_neg = Vec3::new(0.06, 0.46, 0.96);
+    let c_mid = Vec3::new(0.14, 0.82, 0.48);
+    let c_pos = Vec3::new(0.96, 0.16, 0.44);
+    if u < 0.5 {
+        c_neg.lerp(c_mid, u * 2.0)
+    } else {
+        c_mid.lerp(c_pos, (u - 0.5) * 2.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn shade_preview_sample(
     kind: CadMaterialKind,
     n: Vec3,
@@ -446,104 +571,171 @@ fn shade_preview_sample(
     l2: Vec3,
     dx: f32,
     dy: f32,
+    dz: f32,
 ) -> (Vec3, f32) {
-    let ndotv = n.dot(v).max(0.001);
-    let finish_pbr = |lin: Vec3, a: f32| -> (Vec3, f32) {
-        (linear_to_srgb_cpu(aces_filmic_cpu(lin.max(Vec3::ZERO))), a)
+    let ndotv = dz.clamp(0.08, 1.0);
+    // Gentle silhouette vignette on shaded PBR orbs prevents any harsh white edge halo on dark/light cards.
+    let edge_vignette = 0.78 + 0.22 * smoothstep_cpu(0.0, 0.30, dz);
+    let finish_pbr = |lin: Vec3, a: f32, vignette: bool| -> (Vec3, f32) {
+        let s = linear_to_srgb_cpu(aces_filmic_cpu(lin.max(Vec3::ZERO)));
+        (if vignette { s * edge_vignette } else { s }, a)
     };
 
     match kind {
         CadMaterialKind::Default => {
-            let lin = ggx_pbr_cpu(n, v, l1, l2, Vec3::new(0.34, 0.355, 0.38), 0.0, 0.56, Vec3::splat(0.038), 0.0, 0.2, 0.65);
-            finish_pbr(lin, 1.0)
+            let lin = ggx_pbr_cpu(
+                n,
+                v,
+                l1,
+                l2,
+                Vec3::new(0.40, 0.42, 0.45),
+                0.0,
+                0.48,
+                Vec3::splat(0.04),
+                0.0,
+                0.2,
+                0.62,
+            );
+            finish_pbr(lin, 1.0, true)
         }
         CadMaterialKind::SculptClay => {
-            let mut lin = ggx_pbr_cpu(n, v, l1, l2, Vec3::new(0.42, 0.115, 0.062), 0.0, 0.68, Vec3::splat(0.032), 0.0, 0.2, 0.42);
+            let mut lin = ggx_pbr_cpu(
+                n,
+                v,
+                l1,
+                l2,
+                Vec3::new(0.56, 0.145, 0.075),
+                0.0,
+                0.62,
+                Vec3::splat(0.035),
+                0.0,
+                0.2,
+                0.40,
+            );
             let wrap = ((n.dot(l1) + 0.45) / 1.45).clamp(0.0, 1.0);
             let sss = wrap * (1.0 - n.dot(l1).max(0.0));
-            let rim = (1.0 - ndotv).powf(3.0) * 0.14;
-            lin += Vec3::new(0.48, 0.13, 0.05) * (sss * 0.42) + Vec3::new(0.55, 0.25, 0.16) * rim;
-            finish_pbr(lin, 1.0)
+            let rim = (1.0 - ndotv).powf(2.8) * 0.15;
+            lin += Vec3::new(0.58, 0.16, 0.06) * (sss * 0.46) + Vec3::new(0.62, 0.26, 0.15) * rim;
+            finish_pbr(lin, 1.0, true)
         }
         CadMaterialKind::AluminiumSteel => {
-            let grain = (dy * 52.0).sin() * 0.03;
-            let f0 = Vec3::new(0.77, 0.80, 0.84) * (1.0 + grain);
-            let lin = ggx_pbr_cpu(n, v, l1, l2, f0, 1.0, (0.28 + grain).clamp(0.18, 0.42), f0, 0.0, 0.1, 1.05);
-            finish_pbr(lin, 1.0)
+            let f0 = Vec3::new(0.85, 0.88, 0.92);
+            let lin = ggx_pbr_cpu(n, v, l1, l2, f0, 1.0, 0.22, f0, 0.0, 0.1, 1.15);
+            finish_pbr(lin, 1.0, true)
         }
         CadMaterialKind::BronzeGold => {
-            let f0 = Vec3::new(0.94, 0.68, 0.28);
-            let lin = ggx_pbr_cpu(n, v, l1, l2, f0, 1.0, 0.30, f0, 0.0, 0.1, 1.05);
-            finish_pbr(lin, 1.0)
+            let f0 = Vec3::new(0.96, 0.72, 0.29);
+            let lin = ggx_pbr_cpu(n, v, l1, l2, f0, 1.0, 0.23, f0, 0.0, 0.1, 1.12);
+            finish_pbr(lin, 1.0, true)
         }
         CadMaterialKind::RainbowMetalLight => {
-            let irid = thin_film_cpu(ndotv, 1.65 + n.x * 0.22 + n.y * 0.16);
-            let fres = (1.0 - ndotv).powf(2.2);
-            let f0 = Vec3::new(0.82, 0.84, 0.88).lerp(irid, 0.32 + 0.56 * fres);
-            let lin = ggx_pbr_cpu(n, v, l1, l2, f0, 0.96, 0.20, f0, 0.45, 0.08, 1.12);
-            finish_pbr(lin, 1.0)
+            let phase = (1.0 - ndotv) * 1.15 + n.x * 0.28 + n.y * 0.22 + 0.08;
+            let irid = iridescent_rainbow_cpu(phase);
+            let irid_mix = 0.26 + 0.56 * smoothstep_cpu(0.05, 0.85, 1.0 - ndotv);
+            let silver = Vec3::new(0.88, 0.90, 0.94);
+            let f0 = silver.lerp(silver.lerp(irid * 1.22, 0.78), irid_mix);
+            let mut lin = ggx_pbr_cpu(n, v, l1, l2, f0, 1.0, 0.16, f0, 0.45, 0.06, 1.20);
+            lin += irid * (0.07 + 0.24 * (1.0 - ndotv).powf(1.55));
+            finish_pbr(lin, 1.0, true)
         }
         CadMaterialKind::RainbowMetalDark => {
-            let irid = thin_film_cpu(ndotv, 1.95 + n.y * 0.26 - n.x * 0.18);
-            let fres = (1.0 - ndotv).powf(2.0);
-            let f0 = Vec3::new(0.18, 0.20, 0.26).lerp(irid * 0.95, 0.28 + 0.68 * fres);
-            let alb = Vec3::new(0.032, 0.036, 0.045).lerp(irid * 0.55, fres * 0.65);
-            let lin = ggx_pbr_cpu(n, v, l1, l2, alb, 0.92, 0.19, f0, 0.55, 0.07, 1.08);
-            finish_pbr(lin, 1.0)
+            let phase = (1.0 - ndotv) * 1.25 - n.x * 0.26 + n.y * 0.28 + 0.42;
+            let irid = iridescent_rainbow_cpu(phase);
+            let irid_strength = 0.24 + 0.68 * smoothstep_cpu(0.06, 0.86, 1.0 - ndotv);
+            let base_dark = Vec3::new(0.15, 0.17, 0.21).lerp(irid * 0.62, irid_strength * 0.72);
+            let f0 = Vec3::new(0.24, 0.27, 0.33).lerp(irid * 1.12, irid_strength);
+            let mut lin =
+                ggx_pbr_cpu(n, v, l1, l2, base_dark, 0.96, 0.17, f0, 0.58, 0.06, 1.14);
+            lin += irid * (0.045 + 0.24 * (1.0 - ndotv).powf(1.65));
+            finish_pbr(lin, 1.0, true)
         }
         CadMaterialKind::GreenPlastic => {
-            let mut lin = ggx_pbr_cpu(n, v, l1, l2, Vec3::new(0.012, 0.26, 0.075), 0.0, 0.36, Vec3::splat(0.042), 1.0, 0.065, 0.85);
-            lin += Vec3::new(0.01, 0.14, 0.045) * ((1.0 - ndotv) * 0.28);
-            finish_pbr(lin, 1.0)
+            let mut lin = ggx_pbr_cpu(
+                n,
+                v,
+                l1,
+                l2,
+                Vec3::new(0.028, 0.40, 0.11),
+                0.0,
+                0.30,
+                Vec3::splat(0.044),
+                0.95,
+                0.055,
+                0.85,
+            );
+            lin += Vec3::new(0.015, 0.14, 0.04) * ((1.0 - ndotv) * 0.22);
+            finish_pbr(lin, 1.0, true)
         }
         CadMaterialKind::DarkRubber => {
-            let mut lin = ggx_pbr_cpu(n, v, l1, l2, Vec3::new(0.022, 0.024, 0.027), 0.0, 0.86, Vec3::splat(0.028), 0.0, 0.4, 0.32);
-            lin += Vec3::new(0.18, 0.19, 0.21) * ((1.0 - ndotv).powf(3.6) * 0.09);
-            finish_pbr(lin, 1.0)
+            let mut lin = ggx_pbr_cpu(
+                n,
+                v,
+                l1,
+                l2,
+                Vec3::new(0.052, 0.055, 0.062),
+                0.0,
+                0.78,
+                Vec3::splat(0.028),
+                0.0,
+                0.4,
+                0.34,
+            );
+            lin += Vec3::new(0.20, 0.21, 0.24) * ((1.0 - ndotv).powf(3.2) * 0.12);
+            finish_pbr(lin, 1.0, true)
         }
         CadMaterialKind::RainbowGlass => {
             let r = (-v).reflect(n);
-            let env_refl = studio_env_cpu(r, 0.04);
-            let env_refr = studio_env_cpu((n * -0.35 - v).normalize(), 0.08);
-            let irid = thin_film_cpu(ndotv, 1.45 + n.x * 0.24 - n.y * 0.20);
-            let fres = (1.0 - ndotv).powf(2.2);
+            let env_refl = studio_env_cpu(r, 0.03);
+            let env_refr = studio_env_cpu((n * -0.35 - v).normalize(), 0.05);
+            let fres = (1.0 - ndotv).powf(2.4);
+            let disp_phase = (1.0 - ndotv) * 1.85 + n.x * 0.45 - n.y * 0.35;
+            let disp_spec = iridescent_rainbow_cpu(disp_phase);
+            let prism_angle = smoothstep_cpu(0.30, 0.78, 1.0 - ndotv);
+            let caustic_band = 0.45 + 0.55 * ((n.x * 1.5 + n.y * 1.2) * PI).sin().abs();
+            let prism_mask = prism_angle * caustic_band;
             let h1 = (l1 + v).normalize();
-            let caustic = h1.dot(n).max(0.0).powf(96.0) * 1.4;
-            let body = (env_refr * Vec3::new(0.84, 0.94, 1.0)).lerp(irid * 0.95, 0.28 + 0.44 * fres);
-            let lin = body.lerp(env_refl * 1.25, (0.14 + 0.78 * fres).clamp(0.0, 0.95)) + Vec3::splat(caustic);
-            let a = (0.34 + 0.58 * fres + caustic * 0.3).clamp(0.30, 0.96);
-            finish_pbr(lin, a)
+            let spec = h1.dot(n).max(0.0).powf(110.0) * 1.6;
+            let clear_body = env_refr * Vec3::new(0.92, 0.98, 1.0);
+            let lin = clear_body.lerp(env_refl * 1.20, (0.08 + 0.74 * fres).clamp(0.0, 0.92))
+                + disp_spec * prism_mask * 0.88
+                + Vec3::splat(spec);
+            let a = (0.28 + 0.58 * fres + prism_mask * 0.22 + spec * 0.35).clamp(0.24, 0.94);
+            finish_pbr(lin, a, false)
         }
         CadMaterialKind::ZebraStripes => {
             let r = (-v).reflect(n).normalize();
-            let proj = (r.x * 0.35 + r.y * 0.92) * 5.6;
-            let f = proj.rem_euclid(1.0);
-            let z = ((f - 0.46) / 0.08).clamp(0.0, 1.0) * (1.0 - ((f - 0.96) / 0.04).clamp(0.0, 1.0));
-            let shade = 0.78 + 0.22 * n.dot(l1).max(0.0);
-            (Vec3::new(0.045, 0.048, 0.055).lerp(vec3_one() * 0.96, z) * shade, 1.0)
+            let proj = (r.x * 0.35 + r.y * 0.92) * 5.2;
+            let s = (proj * 2.0 * PI).sin();
+            let z = smoothstep_cpu(-0.18, 0.18, s);
+            let shade = 0.84 + 0.16 * n.dot(l1).max(0.0);
+            (
+                Vec3::new(0.035, 0.038, 0.044).lerp(Vec3::splat(0.96), z) * shade,
+                1.0,
+            )
         }
         CadMaterialKind::CheckNormalMatcap => (
-            Vec3::new(0.5 + 0.5 * n.x, 0.5 + 0.5 * n.y, 0.5 + 0.5 * n.z.max(0.0)),
+            Vec3::new(
+                0.5 + 0.5 * n.x,
+                0.5 + 0.5 * n.y,
+                0.5 + 0.5 * n.z.max(0.0),
+            ),
             1.0,
         ),
         CadMaterialKind::GaussianK => {
             let k_val = ((dx * dx - dy * dy) * 1.35 + 0.15).clamp(-1.0, 1.0);
-            let c = heatmap_jet_cpu(k_val);
-            let base_lin = Vec3::new(c.x.powf(2.2), c.y.powf(2.2), c.z.powf(2.2));
-            let lin = ggx_pbr_cpu(n, v, l1, l2, base_lin, 0.0, 0.52, Vec3::splat(0.03), 0.0, 0.2, 0.45);
-            finish_pbr(lin, 1.0)
+            let c = heatmap_scientific_k_cpu(k_val);
+            let diff = 0.62 + 0.30 * n.dot(l1).max(0.0) + 0.10 * n.dot(l2).max(0.0);
+            let h1 = (l1 + v).normalize();
+            let spec = n.dot(h1).max(0.0).powf(36.0) * 0.14;
+            ((c * diff + Vec3::splat(spec)).clamp(Vec3::ZERO, Vec3::ONE), 1.0)
         }
         CadMaterialKind::MeanH => {
             let h_val = ((dx * 0.7 + dy * 0.7) * 0.95).clamp(-1.0, 1.0);
-            let u = (h_val * 0.5 + 0.5).clamp(0.0, 1.0);
-            let c = if u < 0.5 {
-                Vec3::new(0.06, 0.52, 0.94).lerp(Vec3::new(0.16, 0.80, 0.48), u * 2.0)
-            } else {
-                Vec3::new(0.16, 0.80, 0.48).lerp(Vec3::new(0.94, 0.18, 0.48), (u - 0.5) * 2.0)
-            };
-            let base_lin = Vec3::new(c.x.powf(2.2), c.y.powf(2.2), c.z.powf(2.2));
-            let lin = ggx_pbr_cpu(n, v, l1, l2, base_lin, 0.0, 0.52, Vec3::splat(0.03), 0.0, 0.2, 0.45);
-            finish_pbr(lin, 1.0)
+            let c = heatmap_scientific_h_cpu(h_val);
+            let diff = 0.62 + 0.30 * n.dot(l1).max(0.0) + 0.10 * n.dot(l2).max(0.0);
+            let h1 = (l1 + v).normalize();
+            let spec = n.dot(h1).max(0.0).powf(36.0) * 0.14;
+            ((c * diff + Vec3::splat(spec)).clamp(Vec3::ZERO, Vec3::ONE), 1.0)
         }
         CadMaterialKind::ReflectivePolycarbonate => {
             let lin = ggx_pbr_cpu(
@@ -551,15 +743,15 @@ fn shade_preview_sample(
                 v,
                 l1,
                 l2,
-                Vec3::new(0.045, 0.052, 0.066),
+                Vec3::new(0.055, 0.062, 0.078),
                 0.58,
-                0.24,
-                Vec3::new(0.22, 0.25, 0.30),
+                0.22,
+                Vec3::new(0.24, 0.27, 0.32),
                 1.0,
                 0.045,
                 1.25,
             );
-            finish_pbr(lin, 1.0)
+            finish_pbr(lin, 1.0, true)
         }
         CadMaterialKind::Hologram => {
             let holo_fres = (1.0 - ndotv).powf(1.85);
@@ -567,25 +759,27 @@ fn shade_preview_sample(
             let fine_scan = 0.78 + 0.22 * ((dy * 26.0).sin() * 0.5 + 0.5);
             let gx = (dx * 4.0).fract().abs();
             let gy = (dy * 4.0).fract().abs();
-            let grid_hit = if gx < 0.08 || gx > 0.92 || gy < 0.08 || gy > 0.92 { 1.0 } else { 0.0 };
-            let irid = thin_film_cpu(ndotv, 1.25 + n.x * 0.14);
+            let grid_hit = if gx < 0.08 || gx > 0.92 || gy < 0.08 || gy > 0.92 {
+                1.0
+            } else {
+                0.0
+            };
+            let irid = iridescent_rainbow_cpu((1.0 - ndotv) * 0.85 + n.x * 0.14);
             let rim_col = Vec3::new(0.10, 0.88, 1.0)
-                .lerp(Vec3::new(0.68, 0.20, 1.0), ((n.y * 3.0).sin() * 0.5 + 0.5) * 0.52)
+                .lerp(
+                    Vec3::new(0.68, 0.20, 1.0),
+                    ((n.y * 3.0).sin() * 0.5 + 0.5) * 0.52,
+                )
                 .lerp(irid, 0.28);
             let mut lin = Vec3::new(0.015, 0.32, 0.68)
                 .lerp(rim_col * 1.35, (0.16 + 0.86 * holo_fres).clamp(0.0, 1.0))
                 * fine_scan;
             lin += rim_col * grid_hit * (0.16 + 0.48 * holo_fres + 0.30 * scan_beam);
             lin += Vec3::new(0.25, 0.92, 1.0).lerp(irid, 0.32) * scan_beam * 0.42;
-            let a = (0.24 + 0.62 * holo_fres + scan_beam * 0.20 + grid_hit * 0.14).clamp(0.22, 0.96);
-            finish_pbr(lin, a)
+            let a = (0.26 + 0.60 * holo_fres + scan_beam * 0.20 + grid_hit * 0.14).clamp(0.24, 0.94);
+            finish_pbr(lin, a, false)
         }
     }
-}
-
-#[inline]
-fn vec3_one() -> Vec3 {
-    Vec3::ONE
 }
 
 pub fn paint_material_sphere_preview(
@@ -595,6 +789,12 @@ pub fn paint_material_sphere_preview(
     kind: CadMaterialKind,
     previews: Option<&MaterialPreviewTextures>,
 ) {
+    // Subtle soft contact shadow grounds the orb cleanly on both dark and light themes.
+    ui.painter().circle_filled(
+        pos2(center.x, center.y + radius * 0.12),
+        radius * 0.92,
+        Color32::from_black_alpha(38),
+    );
     let rect = Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0));
     if let Some(tid) = previews.and_then(|p| p.texture_id(kind)) {
         ui.painter().image(
@@ -605,15 +805,15 @@ pub fn paint_material_sphere_preview(
         );
     } else {
         let fallback = match kind {
-            CadMaterialKind::SculptClay => Color32::from_rgb(174, 84, 58),
-            CadMaterialKind::BronzeGold => Color32::from_rgb(194, 146, 68),
-            CadMaterialKind::GreenPlastic => Color32::from_rgb(24, 158, 72),
-            CadMaterialKind::DarkRubber => Color32::from_rgb(36, 38, 42),
+            CadMaterialKind::SculptClay => Color32::from_rgb(184, 86, 56),
+            CadMaterialKind::BronzeGold => Color32::from_rgb(206, 154, 72),
+            CadMaterialKind::GreenPlastic => Color32::from_rgb(32, 168, 76),
+            CadMaterialKind::DarkRubber => Color32::from_rgb(48, 50, 56),
             CadMaterialKind::ReflectivePolycarbonate => Color32::from_rgb(84, 92, 104),
             CadMaterialKind::Hologram => Color32::from_rgb(48, 212, 245),
-            _ => Color32::from_rgb(148, 150, 156),
+            _ => Color32::from_rgb(154, 158, 166),
         };
-        ui.painter().circle_filled(center, radius, fallback);
+        ui.painter().circle_filled(center, radius * 0.91, fallback);
     }
 }
 
@@ -710,6 +910,8 @@ pub fn render_material_picker_list(
             }
             if !q.is_empty()
                 && !kind.name().to_lowercase().contains(&q)
+                && !kind.short_name().to_lowercase().contains(&q)
+                && !kind.subtitle().to_lowercase().contains(&q)
                 && !kind.search_keywords().contains(&q)
             {
                 return false;
@@ -746,7 +948,7 @@ pub fn render_material_picker_list(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for &kind in chunk {
-                        let name = kind.name();
+                        let label = kind.short_name();
                         let is_selected = *selected == kind;
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::click());
@@ -783,8 +985,8 @@ pub fn render_material_picker_list(
                             pal.text_primary
                         };
                         let label_galley = ui.painter().layout_no_wrap(
-                            name.to_owned(),
-                            text_font(10.5),
+                            label.to_owned(),
+                            text_font(10.2),
                             text_col,
                         );
                         let pad_x = 4.0;
@@ -802,9 +1004,12 @@ pub fn render_material_picker_list(
                             ))
                             .galley(pos2(text_x, text_y), label_galley, text_col);
 
-                        let _ = resp
-                            .clone()
-                            .on_hover_text(format!("{} · {}", name, kind.category().label()));
+                        let _ = resp.clone().on_hover_text(format!(
+                            "{} — {} ({})",
+                            kind.name(),
+                            kind.subtitle(),
+                            kind.category().label()
+                        ));
                         if resp.clicked() {
                             *selected = kind;
                             picked = true;
@@ -834,14 +1039,21 @@ mod tests {
     fn all_materials_have_short_distinct_names_and_reflective_poly_exists() {
         assert_eq!(CadMaterialKind::ALL.len(), 15);
         let mut names = std::collections::HashSet::new();
+        let mut short_names = std::collections::HashSet::new();
         let mut indices = std::collections::HashSet::new();
         for kind in CadMaterialKind::ALL {
             assert!(
-                kind.name().len() <= 16,
+                kind.short_name().len() <= 16,
+                "material short_name '{}' should be concise",
+                kind.short_name()
+            );
+            assert!(
+                kind.name().len() <= 24,
                 "material name '{}' should be concise",
                 kind.name()
             );
             assert!(names.insert(kind.name()));
+            assert!(short_names.insert(kind.short_name()));
             assert!(indices.insert(kind.index()));
             let preview = rasterize_material_sphere_preview(kind, 32);
             assert_eq!(preview.width(), 32);

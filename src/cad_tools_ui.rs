@@ -1,4 +1,4 @@
-use bevy::prelude::{Camera, GlobalTransform, Vec3};
+use bevy::prelude::{Camera, Entity, GlobalTransform, Vec3};
 use bevy_egui::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect,
     Response, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
@@ -20,7 +20,7 @@ use crate::cad_tools::{
 use crate::scene_objects::CadObjectAction;
 use crate::viewport::world_per_pixel_at;
 use crate::ui::{
-    DropdownPlacement, ExpandMode, ShredderAccent, ShredderBadge, ShredderButton,
+    DropdownPlacement, ExpandMode, ShredderAccent, ShredderBadge, ShredderButton, ShredderCard,
     ShredderCheckbox, ShredderDropdown, ShredderNumberField, ShredderPillButton, ShredderSlider,
     ShredderSwitch, ShredderTextField, active_palette, icon_font, lerp_color, metrics,
     shredder_divider, text_font,
@@ -75,8 +75,8 @@ pub fn render_bottom_tool_bar(ctx: &egui::Context, bottom_rect: Rect, tool: &mut
         .unwrap_or(SketchSubtool::Draw);
 
     let btn_h = (bottom_rect.height() - 12.0).clamp(28.0, 38.0);
-    let gap = ((bottom_rect.width() - 48.0 - btn_h * 5.0) / 4.0).clamp(12.0, btn_h * 1.15);
-    let total_idle_w = btn_h * 5.0 + gap * 4.0;
+    let gap = ((bottom_rect.width() - 48.0 - btn_h * 4.0) / 3.0).clamp(12.0, btn_h * 1.15);
+    let total_idle_w = btn_h * 4.0 + gap * 3.0;
     let lead = ((bottom_rect.width() - total_idle_w) * 0.5).max(14.0);
 
     egui::Area::new(Id::new("shredder_bottom_bar_content"))
@@ -112,7 +112,7 @@ pub fn render_bottom_tool_bar(ctx: &egui::Context, bottom_rect: Rect, tool: &mut
                         .active(subtool == SketchSubtool::Draw)
                         .height(btn_h)
                         .expand_mode(ExpandMode::FromCenter)
-                        .tooltip("Draw Sketch Points & Polyline Groups")
+                        .tooltip("Draw Sketch Points & Curviline Groups")
                         .show(ui)
                         .clicked()
                         && let Some(ref mut sk) = tool.sketch_draft
@@ -123,13 +123,21 @@ pub fn render_bottom_tool_bar(ctx: &egui::Context, bottom_rect: Rect, tool: &mut
                         }
                     }
 
-                    let _ = ShredderButton::new(icons::TEXT_T, "Text")
+                    if ShredderButton::new(icons::TEXT_T, "Text")
                         .accent(ShredderAccent::Blue)
-                        .enabled(false)
+                        .active(subtool == SketchSubtool::Text)
                         .height(btn_h)
                         .expand_mode(ExpandMode::FromCenter)
-                        .tooltip("Sketch Text · Not available yet")
-                        .show(ui);
+                        .tooltip("Sketch Text · System Fonts → SVG → Fit-Point Curves")
+                        .show(ui)
+                        .clicked()
+                        && let Some(ref mut sk) = tool.sketch_draft
+                    {
+                        sk.finish_draw_stroke();
+                        sk.subtool = SketchSubtool::Text;
+                        sk.panel_tab = SketchPanelTab::Tools;
+                        sk.text_tool.cached_sig = 0;
+                    }
 
                     if ShredderButton::new(icons::RULER, "Ruler")
                         .accent(ShredderAccent::Blue)
@@ -145,14 +153,6 @@ pub fn render_bottom_tool_bar(ctx: &egui::Context, bottom_rect: Rect, tool: &mut
                         sk.subtool = SketchSubtool::Ruler;
                         sk.panel_tab = SketchPanelTab::Constraints;
                     }
-
-                    let _ = ShredderButton::new(icons::SPIRAL, "Warp")
-                        .accent(ShredderAccent::Blue)
-                        .enabled(false)
-                        .height(btn_h)
-                        .expand_mode(ExpandMode::FromCenter)
-                        .tooltip("Sketchwarp · Not available yet")
-                        .show(ui);
                 },
             );
         });
@@ -168,12 +168,18 @@ pub fn render_right_tool_card(
     right_rect: Rect,
     tool: &mut ActiveToolState,
     scene_planes: &[(String, DatumPlaneData, bool)],
+    wrap_planes: &[(Entity, String)],
+    wrap_surfaces: &[(Entity, String)],
 ) {
     if !tool.in_edit_workspace() {
         return;
     }
     if tool.sketch_draft.is_none() && tool.plane_draft.is_none() {
-        render_create_new_right_card(ctx, right_rect, tool);
+        if tool.wrap_session.active {
+            render_wrap_right_card(ctx, right_rect, tool, wrap_planes, wrap_surfaces);
+        } else {
+            render_create_new_right_card(ctx, right_rect, tool);
+        }
         return;
     }
 
@@ -298,6 +304,7 @@ fn render_create_new_right_card(ctx: &egui::Context, right_rect: Rect, tool: &mu
             .on_hover_text("Create a new Parametric Sketch (enters Sketch Mode)");
             if new_sketch_resp.clicked() {
                 tool.workspace_mode = 2;
+                tool.force_new_sketch = true;
                 tool.requested_sketch_subtool = Some(SketchSubtool::Draw);
                 tool.switch_mode_requested = Some(BottomToolMode::Sketch);
             }
@@ -314,7 +321,190 @@ fn render_create_new_right_card(ctx: &egui::Context, right_rect: Rect, tool: &mu
                 tool.workspace_mode = 2;
                 tool.switch_mode_requested = Some(BottomToolMode::Plane);
             }
+
+            let wrap_resp = render_create_action_row(
+                ui,
+                content_w,
+                "create_new_wrap_btn",
+                icons::SPIRAL,
+                "Wrap to Surface",
+            )
+            .on_hover_text("Wrap-Project an entire Datum Plane & its sketches smoothly onto a target surface");
+            if wrap_resp.clicked() {
+                tool.workspace_mode = 2;
+                tool.wrap_session = crate::cad_tools::WrapProjectSession {
+                    active: true,
+                    preview_dirty: true,
+                    ..Default::default()
+                };
+            }
         });
+}
+
+fn render_wrap_right_card(
+    ctx: &egui::Context,
+    right_rect: Rect,
+    tool: &mut ActiveToolState,
+    wrap_planes: &[(Entity, String)],
+    wrap_surfaces: &[(Entity, String)],
+) {
+    let (confirmed, cancelled, collapsed) = render_card_shell(
+        ctx,
+        "shredder_right_wrap_card",
+        right_rect,
+        "WRAP TO SURFACE",
+        |ui, body_rect| {
+            let pal = active_palette(ctx);
+            let content_w = body_rect.width();
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            ui.label(
+                egui::RichText::new(
+                    "Wrap-Projects a Datum Plane and all sketches hosted on it smoothly onto a target surface.",
+                )
+                .font(text_font(10.5))
+                .color(pal.text_muted),
+            );
+
+            shredder_divider(ui);
+
+            // 1. Source Datum Plane Picker
+            ui.label(
+                egui::RichText::new("SOURCE DATUM PLANE")
+                    .font(text_font(10.5))
+                    .strong()
+                    .color(pal.text_muted),
+            );
+            if wrap_planes.is_empty() {
+                ui.label(
+                    egui::RichText::new("No visible Datum Planes in scene. Create a Datum Plane and sketch on it first.")
+                        .font(text_font(10.5))
+                        .color(pal.text_muted),
+                );
+            } else {
+                let plane_labels: Vec<&str> =
+                    wrap_planes.iter().map(|(_, n)| n.as_str()).collect();
+                let mut cur_p_idx = tool
+                    .wrap_session
+                    .source_plane_entity
+                    .and_then(|e| wrap_planes.iter().position(|(pe, _)| *pe == e))
+                    .unwrap_or(0);
+                if ShredderDropdown::new("wrap_source_plane_drop", &mut cur_p_idx, &plane_labels)
+                    .width(content_w)
+                    .height(34.0)
+                    .show(ui)
+                    .changed()
+                    && let Some(&(pe, ref pname)) = wrap_planes.get(cur_p_idx)
+                {
+                    tool.wrap_session.source_plane_entity = Some(pe);
+                    tool.wrap_session.source_plane_name = pname.clone();
+                    tool.wrap_session.preview_dirty = true;
+                }
+            }
+
+            // 2. Target Surface Picker
+            ui.label(
+                egui::RichText::new("TARGET SURFACE")
+                    .font(text_font(10.5))
+                    .strong()
+                    .color(pal.text_muted),
+            );
+            if wrap_surfaces.is_empty() {
+                ui.label(
+                    egui::RichText::new("No visible Surfaces in scene. Create a Surface first.")
+                        .font(text_font(10.5))
+                        .color(pal.text_muted),
+                );
+            } else {
+                let surf_labels: Vec<&str> =
+                    wrap_surfaces.iter().map(|(_, n)| n.as_str()).collect();
+                let mut cur_s_idx = tool
+                    .wrap_session
+                    .target_surface_entity
+                    .and_then(|e| wrap_surfaces.iter().position(|(se, _)| *se == e))
+                    .unwrap_or(0);
+                if ShredderDropdown::new("wrap_target_surface_drop", &mut cur_s_idx, &surf_labels)
+                    .width(content_w)
+                    .height(34.0)
+                    .show(ui)
+                    .changed()
+                    && let Some(&(se, ref sname)) = wrap_surfaces.get(cur_s_idx)
+                {
+                    tool.wrap_session.target_surface_entity = Some(se);
+                    tool.wrap_session.target_surface_name = sname.clone();
+                    tool.wrap_session.preview_dirty = true;
+                }
+                ui.label(
+                    egui::RichText::new("Tip: Click any visible surface in the viewport to switch target.")
+                        .font(text_font(10.0))
+                        .color(pal.text_muted),
+                );
+            }
+
+            shredder_divider(ui);
+
+            // 3. Normal Offset (Inward / Flush / Outward)
+            ui.label(
+                egui::RichText::new("SURFACE OFFSET (IN / OUT)")
+                    .font(text_font(10.5))
+                    .strong()
+                    .color(pal.text_muted),
+            );
+            if ShredderNumberField::new(&mut tool.wrap_session.offset)
+                .prefix("Offset ")
+                .unit("m")
+                .range(-5.0, 5.0)
+                .speed(0.005)
+                .decimals(3)
+                .width(content_w)
+                .show(ui)
+                .changed()
+            {
+                tool.wrap_session.preview_dirty = true;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (lbl, val) in [("In -0.05", -0.05_f32), ("Flush 0", 0.0_f32), ("Out +0.05", 0.05_f32)] {
+                    let active = (tool.wrap_session.offset - val).abs() < 1e-4;
+                    if ShredderPillButton::new(lbl)
+                        .accent(ShredderAccent::Blue)
+                        .selected(active)
+                        .height(24.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        tool.wrap_session.offset = val;
+                        tool.wrap_session.preview_dirty = true;
+                    }
+                }
+            });
+
+            shredder_divider(ui);
+
+            let curves_n = tool.wrap_session.preview.sketch_curves.len();
+            let hosted_n = tool.wrap_session.hosted_sketch_count;
+            ui.label(
+                egui::RichText::new(format!(
+                    "Hosted Sketches: {hosted_n}  ·  Wrapped Curves: {curves_n}"
+                ))
+                .font(text_font(10.5))
+                .color(if curves_n > 0 {
+                    pal.accent_primary
+                } else {
+                    pal.text_muted
+                }),
+            );
+        },
+    );
+
+    if collapsed {
+        tool.collapse_panel_requested = true;
+    }
+    if confirmed {
+        tool.wrap_session.pending_confirm = true;
+    } else if cancelled {
+        tool.wrap_session.pending_cancel = true;
+    }
 }
 
 fn render_create_action_row(
@@ -575,7 +765,7 @@ fn render_sketch_right_card(
                     .data_mut(|d| d.insert_temp(subtool_sync_key, sk.subtool));
                 match sk.subtool {
                     SketchSubtool::Ruler => sk.panel_tab = SketchPanelTab::Constraints,
-                    SketchSubtool::Draw => {
+                    SketchSubtool::Draw | SketchSubtool::Text => {
                         if sk.panel_tab == SketchPanelTab::Constraints {
                             sk.panel_tab = SketchPanelTab::Tools;
                         }
@@ -681,6 +871,230 @@ fn render_sketch_right_card(
             shredder_divider(ui);
 
             match sk.panel_tab {
+                SketchPanelTab::Tools if sk.subtool == SketchSubtool::Text => {
+                    ui.label(
+                        egui::RichText::new("SKETCH TEXT · FONT → SVG → FIT-POINT")
+                            .font(text_font(10.5))
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    let te_resp = ui.add(
+                        egui::TextEdit::multiline(&mut sk.text_tool.text)
+                            .desired_rows(2)
+                            .desired_width(content_w)
+                            .hint_text("Type text to convert to fit-point curves..."),
+                    );
+                    if te_resp.changed() {
+                        sk.text_tool.cached_sig = 0;
+                    }
+
+                    // Installed System Font Search & Picker
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "INSTALLED FONT ({})",
+                            sk.text_tool.fonts.len()
+                        ))
+                        .font(text_font(10.5))
+                        .strong()
+                        .color(pal.text_muted),
+                    );
+                    ShredderTextField::new(&mut sk.text_tool.font_search)
+                        .placeholder("Search installed system fonts...")
+                        .width(content_w)
+                        .show(ui);
+
+                    let cur_font_lbl = sk
+                        .text_tool
+                        .fonts
+                        .get(sk.text_tool.selected_font_idx)
+                        .map(|f| f.display_name.as_str())
+                        .unwrap_or("Built-In Vector Font");
+                    ui.label(
+                        egui::RichText::new(format!("Active: {cur_font_lbl}"))
+                            .font(text_font(10.5))
+                            .color(pal.accent_primary),
+                    );
+
+                    let q = sk.text_tool.font_search.trim().to_ascii_lowercase();
+                    if !sk.text_tool.fonts.is_empty() {
+                        egui::Frame::new()
+                            .fill(pal.surface_pressed)
+                            .corner_radius(CornerRadius::from(metrics::SQUIRCLE_RADIUS))
+                            .inner_margin(Margin::same(4))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("sketch_text_font_picker_scroll")
+                                    .max_height(116.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let mut shown = 0usize;
+                                        for (idx, entry) in sk.text_tool.fonts.iter().enumerate() {
+                                            if !q.is_empty()
+                                                && !entry
+                                                    .display_name
+                                                    .to_ascii_lowercase()
+                                                    .contains(&q)
+                                            {
+                                                continue;
+                                            }
+                                            let is_sel = sk.text_tool.selected_font_idx == idx;
+                                            let row_w = (content_w - 18.0).max(80.0);
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                vec2(row_w, 22.0),
+                                                Sense::click(),
+                                            );
+                                            if resp.hovered() {
+                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            }
+                                            if is_sel || resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    r,
+                                                    CornerRadius::from(5.0),
+                                                    if is_sel {
+                                                        pal.accent_primary
+                                                    } else {
+                                                        pal.surface_hover
+                                                    },
+                                                );
+                                            }
+                                            let fg = if is_sel {
+                                                pal.accent_fg
+                                            } else {
+                                                pal.text_primary
+                                            };
+                                            let g = ui.painter().layout_no_wrap(
+                                                entry.display_name.clone(),
+                                                text_font(11.0),
+                                                fg,
+                                            );
+                                            ui.painter().with_clip_rect(r).galley(
+                                                pos2(
+                                                    r.left() + 6.0,
+                                                    r.center().y - g.size().y * 0.5,
+                                                ),
+                                                g,
+                                                fg,
+                                            );
+                                            if resp.clicked() {
+                                                sk.text_tool.selected_font_idx = idx;
+                                                sk.text_tool.cached_sig = 0;
+                                            }
+                                            shown += 1;
+                                            if shown >= 120 {
+                                                break;
+                                            }
+                                        }
+                                        if shown == 0 {
+                                            ui.label(
+                                                egui::RichText::new("No matching system fonts")
+                                                    .font(text_font(10.5))
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
+                                    });
+                            });
+                    }
+
+                    // Typography Scrubbers: Font Size, Letter Spacing, Line Height
+                    if ShredderNumberField::new(&mut sk.text_tool.font_size)
+                        .prefix("Size ")
+                        .unit("m")
+                        .range(0.05, 50.0)
+                        .speed(0.02)
+                        .decimals(2)
+                        .width(content_w)
+                        .show(ui)
+                        .changed()
+                    {
+                        sk.text_tool.cached_sig = 0;
+                    }
+                    if ShredderNumberField::new(&mut sk.text_tool.letter_spacing)
+                        .prefix("Spacing ")
+                        .unit("")
+                        .range(-2.0, 5.0)
+                        .speed(0.02)
+                        .decimals(2)
+                        .width(content_w)
+                        .show(ui)
+                        .changed()
+                    {
+                        sk.text_tool.cached_sig = 0;
+                    }
+                    if ShredderNumberField::new(&mut sk.text_tool.line_height)
+                        .prefix("Line H ")
+                        .unit("×")
+                        .range(0.5, 4.0)
+                        .speed(0.02)
+                        .decimals(2)
+                        .width(content_w)
+                        .show(ui)
+                        .changed()
+                    {
+                        sk.text_tool.cached_sig = 0;
+                    }
+
+                    let half_w = ((content_w - 6.0) * 0.5).max(60.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ShredderNumberField::new(&mut sk.text_tool.offset_uv[0])
+                            .prefix("U ")
+                            .unit("")
+                            .range(-500.0, 500.0)
+                            .speed(0.02)
+                            .decimals(2)
+                            .width(half_w)
+                            .show(ui)
+                            .changed()
+                        {
+                            sk.text_tool.cached_sig = 0;
+                        }
+                        if ShredderNumberField::new(&mut sk.text_tool.offset_uv[1])
+                            .prefix("V ")
+                            .unit("")
+                            .range(-500.0, 500.0)
+                            .speed(0.02)
+                            .decimals(2)
+                            .width(half_w)
+                            .show(ui)
+                            .changed()
+                        {
+                            sk.text_tool.cached_sig = 0;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "SVG Contours: {}  ·  Click plane in viewport to place",
+                            sk.text_tool.last_subpath_count
+                        ))
+                        .font(text_font(10.0))
+                        .color(pal.text_muted),
+                    );
+
+                    shredder_divider(ui);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ShredderPillButton::new("Convert to Sketch")
+                            .icon(icons::SPARKLE)
+                            .accent(ShredderAccent::Green)
+                            .selected(true)
+                            .height(30.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            sk.text_tool.pending_commit = true;
+                        }
+                        if ShredderPillButton::new("Draw")
+                            .icon(icons::PEN_NIB)
+                            .accent(ShredderAccent::Blue)
+                            .height(30.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            sk.subtool = SketchSubtool::Draw;
+                        }
+                    });
+                }
                 SketchPanelTab::Tools => {
                     // 1. Draw Shape Tool Selector
                     ui.label(
@@ -730,7 +1144,7 @@ fn render_sketch_right_card(
                         let hint = if sk.active_draw_tangent().is_some() {
                             "Click endpoint for G1 Tangent Arc (or Esc for 3-pt Arc)"
                         } else {
-                            "Click Start → End → Bulge (or switch from Polyline for G1 Tangent)"
+                            "Click Start → End → Bulge (or switch from Curviline for G1 Tangent)"
                         };
                         ui.label(
                             egui::RichText::new(hint)
@@ -749,7 +1163,7 @@ fn render_sketch_right_card(
                             .height(26.0)
                             .show(ui);
                         ui.label(
-                            egui::RichText::new("Hover a polyline corner & click (or type radius + Enter)")
+                            egui::RichText::new("Hover a curviline corner & click (or type radius + Enter)")
                                 .font(text_font(10.5))
                                 .color(pal.text_muted),
                         );
@@ -765,7 +1179,7 @@ fn render_sketch_right_card(
                             .height(26.0)
                             .show(ui);
                         ui.label(
-                            egui::RichText::new("Hover a polyline corner & click (or type dist + Enter)")
+                            egui::RichText::new("Hover a curviline corner & click (or type dist + Enter)")
                                 .font(text_font(10.5))
                                 .color(pal.text_muted),
                         );
@@ -1129,6 +1543,7 @@ fn render_sketch_right_card(
                                 .clicked()
                             {
                                 snap_masks.vertex = false;
+                                snap_masks.mesh_vertex = false;
                                 snap_masks.midpoint = false;
                                 snap_masks.intersect = false;
                                 snap_masks.edge = false;
@@ -1143,6 +1558,7 @@ fn render_sketch_right_card(
                                 .clicked()
                             {
                                 snap_masks.vertex = true;
+                                snap_masks.mesh_vertex = true;
                                 snap_masks.midpoint = true;
                                 snap_masks.intersect = true;
                                 snap_masks.edge = true;
@@ -1184,7 +1600,9 @@ fn render_sketch_right_card(
                                 ShredderCheckbox::new(&mut snap_masks.axes, "Axes")
                                     .box_size(16.0)
                                     .show(ui);
-                                ui.label("");
+                                ShredderCheckbox::new(&mut snap_masks.mesh_vertex, "Mesh Vertex")
+                                    .box_size(16.0)
+                                    .show(ui);
                                 ui.end_row();
                             });
                     }
@@ -4874,6 +5292,176 @@ fn render_sketch_offset_and_mirror_strip(
                     }
                 });
             }
+
+            shredder_divider(ui);
+
+            // Linear Array
+            ui.label(
+                egui::RichText::new("Linear Array")
+                    .font(text_font(11.0))
+                    .strong()
+                    .color(pal.text_primary),
+            );
+            let third_w = ((inner_w - 12.0) / 3.0).floor().max(44.0);
+            let mut lin_cnt = sk.array_linear_count as f32;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    egui::RichText::new("Count")
+                        .font(text_font(10.5))
+                        .color(pal.text_muted),
+                );
+                if ShredderNumberField::new(&mut lin_cnt)
+                    .unit("")
+                    .range(2.0, 64.0)
+                    .speed(0.12)
+                    .decimals(0)
+                    .width(68.0)
+                    .height(26.0)
+                    .show(ui)
+                    .changed()
+                {
+                    sk.array_linear_count = (lin_cnt.round() as i32).clamp(2, 64);
+                }
+                if ShredderPillButton::new("Create Linear")
+                    .icon(icons::SQUARES_FOUR)
+                    .accent(ShredderAccent::Green)
+                    .height(26.0)
+                    .show(ui)
+                    .clicked()
+                {
+                    queued_actions.push(CadObjectAction::CreateLinearArray {
+                        source: sk.editing_entity,
+                        count: sk.array_linear_count.clamp(2, 64) as usize,
+                        step: Vec3::from_array(sk.array_linear_step),
+                    });
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ShredderNumberField::new(&mut sk.array_linear_step[0])
+                    .prefix("dX ")
+                    .unit("m")
+                    .speed(0.05)
+                    .decimals(2)
+                    .width(third_w)
+                    .height(26.0)
+                    .show(ui);
+                ShredderNumberField::new(&mut sk.array_linear_step[1])
+                    .prefix("dY ")
+                    .unit("m")
+                    .speed(0.05)
+                    .decimals(2)
+                    .width(third_w)
+                    .height(26.0)
+                    .show(ui);
+                ShredderNumberField::new(&mut sk.array_linear_step[2])
+                    .prefix("dZ ")
+                    .unit("m")
+                    .speed(0.05)
+                    .decimals(2)
+                    .width(third_w)
+                    .height(26.0)
+                    .show(ui);
+            });
+
+            shredder_divider(ui);
+
+            // Polar Array
+            ui.label(
+                egui::RichText::new("Polar Array")
+                    .font(text_font(11.0))
+                    .strong()
+                    .color(pal.text_primary),
+            );
+            let mut pol_cnt = sk.array_polar_count as f32;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ShredderNumberField::new(&mut pol_cnt)
+                    .prefix("N ")
+                    .unit("")
+                    .range(2.0, 64.0)
+                    .speed(0.12)
+                    .decimals(0)
+                    .width(((inner_w - 6.0) * 0.42).max(58.0))
+                    .height(26.0)
+                    .show(ui)
+                    .changed()
+                {
+                    sk.array_polar_count = (pol_cnt.round() as i32).clamp(2, 64);
+                }
+                ShredderNumberField::new(&mut sk.array_polar_angle_deg)
+                    .unit("°")
+                    .range(-360.0, 360.0)
+                    .speed(1.0)
+                    .decimals(1)
+                    .width(((inner_w - 6.0) * 0.56).max(66.0))
+                    .height(26.0)
+                    .show(ui);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                ui.label(
+                    egui::RichText::new("Axis:")
+                        .font(text_font(10.5))
+                        .color(pal.text_muted),
+                );
+                for (ax_idx, ax_lbl) in ["X", "Y", "Z"].iter().enumerate() {
+                    if ShredderPillButton::new(ax_lbl)
+                        .accent(ShredderAccent::Blue)
+                        .selected(sk.array_polar_axis_idx == ax_idx)
+                        .height(24.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        sk.array_polar_axis_idx = ax_idx;
+                    }
+                }
+                if ShredderPillButton::new("Create Polar")
+                    .icon(icons::SPIRAL)
+                    .accent(ShredderAccent::Green)
+                    .height(24.0)
+                    .show(ui)
+                    .clicked()
+                {
+                    let axis = match sk.array_polar_axis_idx {
+                        0 => Vec3::X,
+                        1 => Vec3::Y,
+                        _ => Vec3::Z,
+                    };
+                    queued_actions.push(CadObjectAction::CreatePolarArray {
+                        source: sk.editing_entity,
+                        count: sk.array_polar_count.clamp(2, 64) as usize,
+                        total_angle_deg: sk.array_polar_angle_deg,
+                        axis,
+                        center: Vec3::from_array(sk.array_polar_center),
+                    });
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ShredderNumberField::new(&mut sk.array_polar_center[0])
+                    .prefix("Cx ")
+                    .speed(0.05)
+                    .decimals(2)
+                    .width(third_w)
+                    .height(26.0)
+                    .show(ui);
+                ShredderNumberField::new(&mut sk.array_polar_center[1])
+                    .prefix("Cy ")
+                    .speed(0.05)
+                    .decimals(2)
+                    .width(third_w)
+                    .height(26.0)
+                    .show(ui);
+                ShredderNumberField::new(&mut sk.array_polar_center[2])
+                    .prefix("Cz ")
+                    .speed(0.05)
+                    .decimals(2)
+                    .width(third_w)
+                    .height(26.0)
+                    .show(ui);
+            });
         });
 }
 
@@ -6004,6 +6592,7 @@ pub fn render_viewport_tool_overlays(
         } else {
             match snap.kind {
                 SnapKind::Vertex => "Vertex Snap",
+                SnapKind::MeshVertex => "Mesh Vertex Snap",
                 SnapKind::Midpoint => "Midpoint Snap",
                 SnapKind::Intersect => "Intersect Snap",
                 SnapKind::Grid => "Grid Snap",
@@ -6023,6 +6612,7 @@ pub fn render_viewport_tool_overlays(
         } else {
             match snap.kind {
                 SnapKind::Vertex => pal.accent_secondary,
+                SnapKind::MeshVertex => Color32::from_rgb(0xD9, 0x86, 0x1A),
                 SnapKind::Midpoint => Color32::from_rgb(0x14, 0x9C, 0xBA),
                 SnapKind::Intersect => Color32::from_rgb(0xD8, 0x2B, 0xD8),
                 SnapKind::Grid => Color32::from_rgb(0x16, 0x9C, 0x62),
@@ -6651,9 +7241,9 @@ pub fn render_inline_constraint_editor(
             (vp.bottom() - 56.0).max(vp.top() + 160.0),
         ),
     );
-    let card_w = 248.0_f32;
-    let inner_w = card_w - 24.0; // 224px exact inner layout width (Margin::symmetric(12, 10))
-    let est_h = if is_linked { 138.0_f32 } else { 108.0_f32 };
+    let card_w = 268.0_f32;
+    let inner_w = card_w - 24.0; // 244px exact inner layout width (Margin::symmetric(12, 10))
+    let est_h = if is_linked { 174.0_f32 } else { 144.0_f32 };
     // Anchor cleanly below the 3D dimension badge so it never covers the dimension itself;
     // flip cleanly above if near the bottom edge of the viewport.
     let anchor_gap = 22.0_f32;
@@ -6680,28 +7270,21 @@ pub fn render_inline_constraint_editor(
         .fixed_pos(top_left)
         .constrain_to(safe_vp)
         .show(ctx, |ui| {
-            let border_col = if is_linked {
-                pal.accent_green.gamma_multiply(0.75)
-            } else {
-                pal.divider
-            };
-            Frame::NONE
-                .fill(pal.card_bottom)
-                .stroke(Stroke::new(1.0, border_col))
+            ShredderCard::new("inline_constraint_editor_card")
+                .min_width(card_w)
+                .max_width(card_w)
+                .padding(Margin::symmetric(12, 10))
                 .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.set_min_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    ui.spacing_mut().item_spacing = vec2(6.0, 7.0);
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
 
-                    // ---- BAND 1: Compact Header Row (exact left + right widths, zero overlap) ----
+                    // ---- BAND 1: Compact Borderless Header Row ----
                     ui.allocate_ui_with_layout(
                         vec2(inner_w, 20.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let title_w = inner_w - 24.0;
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let title_w = inner_w - 26.0;
                             ui.allocate_ui_with_layout(
                                 vec2(title_w, 20.0),
                                 Layout::left_to_right(Align::Center),
@@ -6728,7 +7311,7 @@ pub fn render_inline_constraint_editor(
                                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                                 ui.painter().rect_filled(
                                     x_rect,
-                                    CornerRadius::same(6),
+                                    CornerRadius::same(10),
                                     pal.surface_hover,
                                 );
                             }
@@ -6749,110 +7332,45 @@ pub fn render_inline_constraint_editor(
                         },
                     );
 
-                    shredder_divider(ui);
-
-                    // ---- BAND 2: Numeric Input + Compact Apply / Cancel Buttons (exact 224px total) ----
+                    // ---- BAND 2: Full-Width Numeric Input (zero chance of overlapping buttons) ----
                     let mut expr_preview: Option<f32> = None;
-                    ui.allocate_ui_with_layout(
-                        vec2(inner_w, 28.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if let Some(ref mut ed) = tool.inline_constraint_edit {
-                                let has_op = ed
-                                    .buffer
-                                    .chars()
-                                    .skip(1)
-                                    .any(|c| matches!(c, '+' | '-' | '*' | '/'));
-                                if has_op {
-                                    expr_preview = eval_cad_expr(&ed.buffer);
+                    if let Some(ref mut ed) = tool.inline_constraint_edit {
+                        let has_op = ed
+                            .buffer
+                            .chars()
+                            .skip(1)
+                            .any(|c| matches!(c, '+' | '-' | '*' | '/'));
+                        if has_op {
+                            expr_preview = eval_cad_expr(&ed.buffer);
+                        }
+                        let resp = ShredderTextField::new(&mut ed.buffer)
+                            .unit(unit)
+                            .width(inner_w)
+                            .height(34.0)
+                            .force_active_style(true)
+                            .show(ui);
+                        if ed.select_all_on_focus {
+                            resp.request_focus();
+                            if resp.has_focus() {
+                                if let Some(mut state) =
+                                    egui::TextEdit::load_state(ctx, resp.id)
+                                {
+                                    let len = ed.buffer.chars().count();
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(0),
+                                            egui::text::CCursor::new(len),
+                                        ),
+                                    ));
+                                    state.store(ctx, resp.id);
                                 }
-                                let resp = ShredderTextField::new(&mut ed.buffer)
-                                    .unit(unit)
-                                    .width(160.0)
-                                    .height(28.0)
-                                    .force_active_style(true)
-                                    .show(ui);
-                                if ed.select_all_on_focus {
-                                    resp.request_focus();
-                                    if resp.has_focus() {
-                                        if let Some(mut state) =
-                                            egui::TextEdit::load_state(ctx, resp.id)
-                                        {
-                                            let len = ed.buffer.chars().count();
-                                            state.cursor.set_char_range(Some(
-                                                egui::text::CCursorRange::two(
-                                                    egui::text::CCursor::new(0),
-                                                    egui::text::CCursor::new(len),
-                                                ),
-                                            ));
-                                            state.store(ctx, resp.id);
-                                        }
-                                        ed.select_all_on_focus = false;
-                                    }
-                                }
-                                if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                    submit = true;
-                                }
+                                ed.select_all_on_focus = false;
                             }
-
-                            // Compact 26x26 Apply button
-                            let (ok_rect, ok_resp) =
-                                ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                            if ok_resp.hovered() {
-                                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            let ok_bg = if ok_resp.hovered() {
-                                pal.accent_green
-                            } else {
-                                pal.accent_green.gamma_multiply(0.86)
-                            };
-                            ui.painter().rect_filled(ok_rect, CornerRadius::same(8), ok_bg);
-                            let ok_g = ui.painter().layout_no_wrap(
-                                icons::CHECK.to_owned(),
-                                icon_font(13.0),
-                                pal.accent_fg,
-                            );
-                            ui.painter().galley(
-                                ok_rect.center() - ok_g.size() * 0.5,
-                                ok_g,
-                                pal.accent_fg,
-                            );
-                            if ok_resp
-                                .on_hover_text("Apply value or expression (Enter)")
-                                .clicked()
-                            {
-                                submit = true;
-                            }
-
-                            // Compact 26x26 Cancel button
-                            let (no_rect, no_resp) =
-                                ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                            if no_resp.hovered() {
-                                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            let no_bg = if no_resp.hovered() {
-                                pal.accent_red
-                            } else {
-                                pal.surface
-                            };
-                            let no_fg = if no_resp.hovered() {
-                                pal.accent_fg
-                            } else {
-                                pal.text_muted
-                            };
-                            ui.painter().rect_filled(no_rect, CornerRadius::same(8), no_bg);
-                            let no_g = ui.painter().layout_no_wrap(
-                                icons::X.to_owned(),
-                                icon_font(12.5),
-                                no_fg,
-                            );
-                            ui.painter().galley(no_rect.center() - no_g.size() * 0.5, no_g, no_fg);
-                            if no_resp.on_hover_text("Cancel edit (Esc)").clicked() {
-                                cancel = true;
-                            }
-                        },
-                    );
+                        }
+                        if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                    }
 
                     // Optional live math expression preview
                     if let Some(ev) = expr_preview {
@@ -6864,7 +7382,7 @@ pub fn render_inline_constraint_editor(
                         );
                     }
 
-                    // ---- Optional Active Dropper Driver Banner (clean fixed 224px pill strip) ----
+                    // ---- Optional Borderless Active Dropper Driver Banner ----
                     if let Some((ref src_tag, src_val_opt)) = linked_driver_info {
                         let drv_txt = if let Some(sv) = src_val_opt {
                             format!("Driven by {src_tag} ({sv:.2}{unit})")
@@ -6875,14 +7393,8 @@ pub fn render_inline_constraint_editor(
                             ui.allocate_exact_size(vec2(inner_w, 24.0), Sense::hover());
                         ui.painter().rect_filled(
                             row_rect,
-                            CornerRadius::same(8),
-                            pal.accent_green.gamma_multiply(0.14),
-                        );
-                        ui.painter().rect_stroke(
-                            row_rect,
-                            CornerRadius::same(8),
-                            Stroke::new(1.0, pal.accent_green.gamma_multiply(0.42)),
-                            StrokeKind::Inside,
+                            CornerRadius::same(12),
+                            pal.accent_green.gamma_multiply(0.16),
                         );
                         let link_g = ui.painter().layout_no_wrap(
                             icons::LINK.to_owned(),
@@ -6890,7 +7402,7 @@ pub fn render_inline_constraint_editor(
                             pal.accent_green,
                         );
                         ui.painter().galley(
-                            pos2(row_rect.left() + 7.0, row_rect.center().y - link_g.size().y * 0.5),
+                            pos2(row_rect.left() + 8.0, row_rect.center().y - link_g.size().y * 0.5),
                             link_g,
                             pal.accent_green,
                         );
@@ -6900,7 +7412,7 @@ pub fn render_inline_constraint_editor(
                             pal.text_primary,
                         );
                         let txt_clip = Rect::from_min_max(
-                            pos2(row_rect.left() + 22.0, row_rect.top()),
+                            pos2(row_rect.left() + 24.0, row_rect.top()),
                             pos2(row_rect.right() - 26.0, row_rect.bottom()),
                         );
                         ui.painter().with_clip_rect(txt_clip).galley(
@@ -6921,7 +7433,7 @@ pub fn render_inline_constraint_editor(
                             ctx.set_cursor_icon(CursorIcon::PointingHand);
                             ui.painter().rect_filled(
                                 unlink_rect,
-                                CornerRadius::same(6),
+                                CornerRadius::same(10),
                                 pal.accent_red.gamma_multiply(0.24),
                             );
                         }
@@ -6948,89 +7460,67 @@ pub fn render_inline_constraint_editor(
                         }
                     }
 
-                    // ---- BAND 3: Compact Matched Action Footer (Pick Driver + Driving/Reference) ----
-                    let draw_action_chip = |ui: &mut egui::Ui,
-                                            w: f32,
-                                            icon_opt: Option<&str>,
-                                            label: &str,
-                                            active: bool,
-                                            active_col: Color32,
-                                            tip: &str|
-                     -> bool {
-                        let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
-                        if resp.hovered() {
-                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    // ---- BAND 3: Native Shredder Pill Primary Actions (Apply + Cancel) ----
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ShredderPillButton::new("Apply")
+                            .icon(icons::CHECK)
+                            .accent(ShredderAccent::Green)
+                            .selected(true)
+                            .height(28.0)
+                            .show(ui)
+                            .on_hover_text("Apply value or expression (Enter)")
+                            .clicked()
+                        {
+                            submit = true;
                         }
-                        let bg = if active {
-                            if resp.hovered() {
-                                active_col
-                            } else {
-                                active_col.gamma_multiply(0.86)
-                            }
-                        } else if resp.hovered() {
-                            pal.surface_hover
-                        } else {
-                            pal.surface
-                        };
-                        let fg = if active { pal.accent_fg } else { pal.text_primary };
-                        ui.painter().rect_filled(r, CornerRadius::same(8), bg);
-                        let lbl_g =
-                            ui.painter()
-                                .layout_no_wrap(label.to_owned(), text_font(10.8), fg);
-                        if let Some(ic) = icon_opt {
-                            let ic_g =
-                                ui.painter()
-                                    .layout_no_wrap(ic.to_owned(), icon_font(12.0), fg);
-                            let total_w = ic_g.size().x + 5.0 + lbl_g.size().x;
-                            let start_x = r.center().x - total_w * 0.5;
-                            ui.painter().galley(
-                                pos2(start_x, r.center().y - ic_g.size().y * 0.5),
-                                ic_g,
-                                fg,
-                            );
-                            ui.painter().galley(
-                                pos2(
-                                    start_x + total_w - lbl_g.size().x,
-                                    r.center().y - lbl_g.size().y * 0.5,
-                                ),
-                                lbl_g,
-                                fg,
-                            );
-                        } else {
-                            ui.painter().galley(r.center() - lbl_g.size() * 0.5, lbl_g, fg);
+                        if ShredderPillButton::new("Cancel")
+                            .icon(icons::X)
+                            .accent(ShredderAccent::Red)
+                            .height(28.0)
+                            .show(ui)
+                            .on_hover_text("Cancel edit (Esc)")
+                            .clicked()
+                        {
+                            cancel = true;
                         }
-                        resp.on_hover_text(tip).clicked()
-                    };
+                    });
 
-                    ui.allocate_ui_with_layout(
-                        vec2(inner_w, 24.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if draw_action_chip(
-                                ui,
-                                118.0,
-                                Some(icons::EYEDROPPER),
-                                if is_linked { "Relink Driver" } else { "Pick Driver" },
-                                is_linked,
-                                pal.accent_green,
-                                "Dropper · Click another dimension/angle in 3D to drive this value",
-                            ) {
-                                start_dropper_pick = true;
-                            }
-                            if draw_action_chip(
-                                ui,
-                                100.0,
-                                None,
-                                if is_ref_dim { "Reference" } else { "Driving" },
-                                is_ref_dim,
-                                pal.accent_primary,
-                                "Toggle Driving constraint vs Read-Only Reference dimension",
-                            ) {
-                                toggle_ref_req = true;
-                            }
-                        },
-                    );
+                    // ---- BAND 4: Native Shredder Pill Constraint Options ----
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ShredderPillButton::new(if is_linked {
+                            "Relink Driver"
+                        } else {
+                            "Pick Driver"
+                        })
+                        .icon(icons::EYEDROPPER)
+                        .accent(ShredderAccent::Green)
+                        .selected(is_linked)
+                        .height(26.0)
+                        .show(ui)
+                        .on_hover_text(
+                            "Dropper · Click another dimension/angle in 3D to drive this value",
+                        )
+                        .clicked()
+                        {
+                            start_dropper_pick = true;
+                        }
+                        if ShredderPillButton::new(if is_ref_dim {
+                            "Reference"
+                        } else {
+                            "Driving"
+                        })
+                        .accent(ShredderAccent::Blue)
+                        .selected(is_ref_dim)
+                        .height(26.0)
+                        .show(ui)
+                        .on_hover_text("Toggle Driving constraint vs Read-Only Reference dimension")
+                        .clicked()
+                        {
+                            toggle_ref_req = true;
+                        }
+                    });
                 });
         });
 
@@ -7173,7 +7663,7 @@ mod tests {
             },
             |ui| {
                 render_bottom_tool_bar(ui.ctx(), bottom_rect, &mut tool);
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
             },
         );
         out_obs.textures_delta.clear();
@@ -7374,7 +7864,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                render_right_tool_card(ui.ctx(), small_right, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), small_right, &mut tool, &[], &[], &[]);
             },
         );
         out_small.textures_delta.clear();

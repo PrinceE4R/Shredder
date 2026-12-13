@@ -1287,7 +1287,8 @@ fn resolve_target_conic_f64(
             let n = normalize3(cross3(u, v));
             Some((c, u, r1, v, r2, n))
         }
-        CurvePrimitiveKind::ArcThreePoint if seg.point_indices.len() >= 3 => {
+        CurvePrimitiveKind::ArcThreePoint | CurvePrimitiveKind::ArcTwoAndMidPoint
+            if seg.point_indices.len() >= 3 => {
             let p0 = v3_to_f64(*pts.get(seg.point_indices[0])?);
             let pm = v3_to_f64(*pts.get(seg.point_indices[1])?);
             let p1 = v3_to_f64(*pts.get(seg.point_indices[2])?);

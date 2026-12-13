@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cad_plane::DatumPlaneData,
     cad_sketch::SketchData,
+    cad_surface::CadSurfaceData,
     hdri::{GlobalHdriState, HdriAction},
     materials::CadMaterialKind,
     ui::{ShredderThemeState, format_hex_rgb, palette, parse_hex_rgb},
@@ -112,6 +113,7 @@ pub struct SerializedSketch {
     pub visible: bool,
     pub selectable: bool,
     pub selected: bool,
+    pub created_order: u64,
     pub data: SketchData,
     pub edge_color: Option<[u8; 3]>,
     pub edge_width: Option<f32>,
@@ -131,6 +133,68 @@ pub struct SerializedDatumPlane {
     pub edge_width: Option<f32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerializedSurface {
+    pub name: String,
+    pub visible: bool,
+    pub selectable: bool,
+    pub selected: bool,
+    pub created_order: u64,
+    pub data: CadSurfaceData,
+    pub material_override: Option<String>,
+    pub edge_color: Option<[u8; 3]>,
+    pub edge_width: Option<f32>,
+}
+
+impl Default for SerializedSurface {
+    fn default() -> Self {
+        Self {
+            name: "Surface".to_owned(),
+            visible: true,
+            selectable: true,
+            selected: false,
+            created_order: 0,
+            data: CadSurfaceData::new(
+                crate::cad_surface::NurbsSurface::default_patch(2.0, 2.0),
+                crate::cad_surface::SurfaceRecipe::FreedomNurbs {
+                    boundary_lock: false,
+                    tangent_ring_lock: false,
+                },
+            ),
+            material_override: None,
+            edge_color: None,
+            edge_width: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerializedHistoryNode {
+    pub id: u64,
+    pub parent_id: Option<u64>,
+    pub children: Vec<u64>,
+    pub preferred_child: Option<u64>,
+    pub label: String,
+    pub category: String,
+    pub seq_index: u64,
+    pub purged: bool,
+    pub estimated_bytes: usize,
+    pub purged_names: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerializedHistoryTree {
+    pub nodes: Vec<SerializedHistoryNode>,
+    pub root_id: Option<u64>,
+    pub current_id: Option<u64>,
+    pub next_id: u64,
+    pub seq_counter: u64,
+    pub total_bytes_reclaimed: usize,
+}
+
 /// Versioned `.shred` project manifest (`project.json` inside the `.shred` ZIP archive).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -142,7 +206,10 @@ pub struct ShredderProjectFile {
     pub viewport: ProjectViewport,
     pub lines: Vec<SerializedSketch>,
     pub planes: Vec<SerializedDatumPlane>,
-    pub surfaces: Vec<serde_json::Value>,
+    pub surfaces: Vec<SerializedSurface>,
+    pub history: Option<SerializedHistoryTree>,
+    #[serde(default)]
+    pub solid_visibility: BTreeMap<String, bool>,
 }
 
 impl Default for ShredderProjectFile {
@@ -156,6 +223,8 @@ impl Default for ShredderProjectFile {
             lines: Vec::new(),
             planes: Vec::new(),
             surfaces: Vec::new(),
+            history: None,
+            solid_visibility: BTreeMap::new(),
         }
     }
 }
@@ -266,7 +335,27 @@ impl ShredderProjectFile {
             lines,
             planes,
             surfaces: Vec::new(),
+            history: None,
+            solid_visibility: BTreeMap::new(),
         }
+    }
+
+    pub fn with_surfaces_and_history(
+        mut self,
+        surfaces: Vec<SerializedSurface>,
+        history: Option<SerializedHistoryTree>,
+    ) -> Self {
+        self.surfaces = surfaces;
+        self.history = history;
+        self
+    }
+
+    pub fn with_solid_visibility(
+        mut self,
+        solid_visibility: BTreeMap<String, bool>,
+    ) -> Self {
+        self.solid_visibility = solid_visibility;
+        self
     }
 
     pub fn apply_to(
@@ -903,6 +992,7 @@ mod tests {
             visible: true,
             selectable: true,
             selected: false,
+            created_order: 1,
             data: test_sketch,
             edge_color: Some([20, 180, 255]),
             edge_width: Some(2.4),
@@ -918,6 +1008,25 @@ mod tests {
             edge_color: None,
             edge_width: None,
         }];
+        let surfaces = vec![SerializedSurface {
+            name: "Surface 1".into(),
+            created_order: 2,
+            ..Default::default()
+        }];
+        let history = Some(SerializedHistoryTree {
+            nodes: vec![SerializedHistoryNode {
+                id: 1,
+                label: "Initial Scene".into(),
+                category: "Root".into(),
+                seq_index: 1,
+                ..Default::default()
+            }],
+            root_id: Some(1),
+            current_id: Some(1),
+            next_id: 1,
+            seq_counter: 1,
+            total_bytes_reclaimed: 0,
+        });
 
         let captured = ShredderProjectFile::capture(
             &theme,
@@ -928,7 +1037,8 @@ mod tests {
             &disp,
             lines.clone(),
             planes.clone(),
-        );
+        )
+        .with_surfaces_and_history(surfaces, history);
         let mut assets = BTreeMap::new();
         assets.insert("meshes/patch_01.bin".to_owned(), vec![1u8, 2, 3, 4, 250, 255]);
         assets.insert("images/thumb.png".to_owned(), vec![0x89, b'P', b'N', b'G', 0, 1, 2]);

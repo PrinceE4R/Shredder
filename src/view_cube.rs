@@ -24,6 +24,7 @@ use crate::viewport::{ViewPreset, ViewportCameraState, ViewportDisplayState, Vie
 pub const WORKSPACE_MODE_SETUP: usize = 0;
 pub const WORKSPACE_MODE_OBSERVE: usize = 1;
 pub const WORKSPACE_MODE_SKETCH: usize = 2;
+pub const WORKSPACE_MODE_SURFACE: usize = 3;
 
 pub const WORKSPACE_MODES: [&str; 7] = [
     "Setup Mode",
@@ -36,17 +37,23 @@ pub const WORKSPACE_MODES: [&str; 7] = [
 ];
 
 pub const WORKSPACE_MODE_ENABLED: [bool; 7] = [
-    false, // Setup Mode
+    true,  // Setup Mode
     true,  // Observe Mode
     true,  // Sketch Mode
-    false, // Surface Mode
+    true,  // Surface Mode
     false, // Organic Mode
     false, // Export Mode
     false, // Render Mode
 ];
 
 pub fn normalize_workspace_mode(raw: usize) -> usize {
-    if matches!(raw, WORKSPACE_MODE_OBSERVE | WORKSPACE_MODE_SKETCH) {
+    if matches!(
+        raw,
+        WORKSPACE_MODE_SETUP
+            | WORKSPACE_MODE_OBSERVE
+            | WORKSPACE_MODE_SKETCH
+            | WORKSPACE_MODE_SURFACE
+    ) {
         raw
     } else {
         WORKSPACE_MODE_OBSERVE
