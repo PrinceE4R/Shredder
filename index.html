@@ -1056,9 +1056,8 @@
               Native Windows and Linux builds packaged via GitHub Actions. Fetching the latest release or pre-release from GitHub...
             </p>
             <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px;">
-              <button id="openNotifyBtn" class="pill-btn primary" type="button">Notify Me</button>
               <a href="https://github.com/shredder-software/Shredder" target="_blank" rel="noopener noreferrer" class="pill-btn">GitHub</a>
-              <a id="releasesBtn" href="https://github.com/shredder-software/Shredder/releases" target="_blank" rel="noopener noreferrer" class="pill-btn">Releases</a>
+              <a id="releasesBtn" href="https://github.com/shredder-software/Shredder/releases" target="_blank" rel="noopener noreferrer" class="pill-btn primary">Releases</a>
             </div>
           </div>
 
@@ -1130,13 +1129,10 @@
 
       <div class="shredder-divider" style="margin: 2px 0;"></div>
 
-      <form id="notifyForm" style="display: flex; flex-direction: column; gap: 12px;">
-        <input id="notifyEmail" type="email" class="shredder-input" placeholder="you@studio.com" required />
-        <div style="display: flex; gap: 10px; justify-content: flex-end;">
-          <button id="modalCancelBtn" class="pill-btn sm cancel-hover" type="button">Cancel</button>
-          <button class="pill-btn sm primary confirm-hover" type="submit">Notify Me</button>
-        </div>
-      </form>
+      <div style="display: flex; gap: 10px; justify-content: flex-end;">
+        <button id="modalCancelBtn" class="pill-btn sm cancel-hover" type="button">Close</button>
+        <a href="https://github.com/shredder-software/Shredder/releases" target="_blank" rel="noopener noreferrer" class="pill-btn sm primary confirm-hover">GitHub Releases</a>
+      </div>
     </div>
   </div>
 
@@ -1323,7 +1319,6 @@
 
     document.getElementById('topDownloadBtn').addEventListener('click', handlePrimaryDownloadClick);
     document.getElementById('heroDownloadBtn').addEventListener('click', handlePrimaryDownloadClick);
-    document.getElementById('openNotifyBtn').addEventListener('click', () => openDownloadModal(''));
     document.getElementById('closeModalBtn').addEventListener('click', closeDownloadModal);
     document.getElementById('modalCancelBtn').addEventListener('click', closeDownloadModal);
     downloadModal.addEventListener('click', e => { if (e.target === downloadModal) closeDownloadModal(); });
@@ -1360,7 +1355,7 @@
 
         if (!rel) {
           badge.textContent = `Coming Soon · ${DOWNLOAD_CONFIG.version}`;
-          desc.textContent = 'No published release assets yet. Check GitHub Releases or click Notify Me.';
+          desc.textContent = 'No published release assets yet. Check GitHub Releases for updates.';
           return;
         }
 
@@ -1460,15 +1455,6 @@
         closeDownloadModal();
         closeLightbox();
       }
-    });
-
-    document.getElementById('notifyForm').addEventListener('submit', e => {
-      e.preventDefault();
-      const email = document.getElementById('notifyEmail').value.trim();
-      if (!email) return;
-      document.getElementById('notifyEmail').value = '';
-      closeDownloadModal();
-      showToast(`We'll notify ${email} when links go live.`);
     });
 
     /* =========================================================================
