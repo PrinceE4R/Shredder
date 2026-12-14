@@ -172,10 +172,12 @@ jobs:
             chown -R builder:builder /workspace
             su builder -c "
               set -euo pipefail
+              mkdir -p /tmp/makepkg-build
+              export BUILDDIR=/tmp/makepkg-build
+              export PKGDEST=/workspace
               export CARGO_TARGET_DIR=/workspace/target-arch
               cd /workspace/packaging/arch
               makepkg -f --noconfirm
-              mv ./*.pkg.tar.zst /workspace/
             "
           '
 
@@ -188,15 +190,19 @@ jobs:
   release:
     name: Create Release
     needs: [build, build_flatpak, build_arch]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v8
+        continue-on-error: true
         with:
           path: artifacts
+
+      - name: Ensure artifacts directory exists
+        run: mkdir -p artifacts
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
