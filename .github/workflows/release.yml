@@ -69,7 +69,7 @@ jobs:
           if (Test-Path "assets") { Copy-Item -Recurse "assets" "dist/assets" }
           Compress-Archive -Path dist/* -DestinationPath "${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip" -Force
 
-          dotnet tool install --global wix --version 4.*
+          dotnet tool install --global wix --version 5.*
           $wixExe = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
           & $wixExe build installer\shredder.wxs -arch x64 -o "${{ env.APP_NAME }}-${{ env.VERSION }}-x86_64.msi"
 
