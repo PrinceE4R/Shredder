@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=SHREDDER
+GenericName=3D CAD & Class-A NURBS Modeler
+Comment=Native, GPU-accelerated 3D CAD, Parametric Sketching & Class-A NURBS Surface Modeling application
+Exec=shredder %F
+Icon=io.github.shredder_software.Shredder
+Terminal=false
+Categories=Graphics;3DGraphics;Engineering;
+Keywords=CAD;3D;NURBS;Surface;Sketch;STEP;Modeling;
+MimeType=application/x-shredder;
+StartupNotify=true
+StartupWMClass=io.github.shredder_software.Shredder

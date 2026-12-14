@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-shredder">
+    <comment>SHREDDER CAD Project</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.shred"/>
+    <icon name="io.github.shredder_software.Shredder"/>
+  </mime-type>
+</mime-info>

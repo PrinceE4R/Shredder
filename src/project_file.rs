@@ -1069,6 +1069,7 @@ mod tests {
             show_wireframe_edges: true,
             show_boundary_edges: false,
             show_vertices: true,
+            hide_grid_and_axes: false,
         };
         let hdri = GlobalHdriState {
             entries: Vec::new(),

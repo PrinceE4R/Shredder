@@ -37,8 +37,8 @@ use egui_phosphor::fill as icons;
 use crate::{
     cad_io::{
         EmbeddedTextureData, ImportedMeshPayload, MeshExportFormat, MeshPrimitivePayload,
-        decode_image_rgba, export_mesh_primitives_to_path, import_mesh_from_path,
-        import_step_exploded_surfaces, import_svg_to_fitpoint_sketch,
+        decode_image_rgba, export_mesh_primitives_to_path, import_mesh_from_bytes,
+        import_mesh_from_path, import_step_exploded_surfaces, import_svg_to_fitpoint_sketch,
     },
     cad_sketch::SketchData,
     cad_surface::{CadSurfaceData, StepExportScope, StepExportUnit},
@@ -59,7 +59,9 @@ use crate::{
         CadSharedPrimitives, CadTopology, MainViewportCamera, OverlaySyncCacheReset,
         SetupGizmoGroup, ViewportInputGate, make_unique_copy_name, ray_triangle_intersect,
     },
-    win_drop::{ExternalDropChannel, ExternalDropItem, ensure_windows_drop_target_system},
+    win_drop::{
+        ExternalDropChannel, ExternalDropItem, WinDropMainThread, ensure_windows_drop_target_system,
+    },
 };
 
 // ============================================================================
@@ -583,6 +585,7 @@ impl Plugin for ShredderSetupPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SetupWorkbenchState>()
             .init_resource::<ExternalDropChannel>()
+            .init_non_send::<WinDropMainThread>()
             .add_systems(
                 Update,
                 (
@@ -1063,8 +1066,6 @@ fn spawn_imported_image_rgba_into_scene(
             o.selected = false;
         }
         setup_wb.selected_entity = Some(ent);
-        setup_wb.active_tool = SetupToolKind::EditObject;
-        setup_wb.edit_snapshot = None;
     }
     setup_wb.push_toast(
         icons::IMAGE,
@@ -1128,8 +1129,6 @@ fn spawn_imported_svg_into_scene(
     );
     if setup_wb.workspace_mode == WORKSPACE_MODE_SETUP {
         setup_wb.selected_entity = Some(ent);
-        setup_wb.active_tool = SetupToolKind::EditObject;
-        setup_wb.edit_snapshot = None;
     }
     setup_wb.push_toast(
         icons::BEZIER_CURVE,
@@ -1138,6 +1137,52 @@ fn spawn_imported_svg_into_scene(
     );
     assets.redraw.write(RequestRedraw);
     true
+}
+
+fn spawn_imported_mesh_payload_into_scene(
+    commands: &mut Commands,
+    assets: &mut SetupSpawnAssets,
+    scene: &mut SetupSceneQueries,
+    history: &mut SceneHistory,
+    setup_wb: &mut SetupWorkbenchState,
+    stem: &str,
+    payload: ImportedMeshPayload,
+) {
+    let existing_names: Vec<String> = scene
+        .objects_q
+        .iter()
+        .map(|(_, o, _, _, _, _)| o.name.clone())
+        .collect();
+    let part_cnt = payload.primitives.len();
+    let tex_cnt: usize = payload
+        .primitives
+        .iter()
+        .map(|p| {
+            usize::from(p.base_color_texture.is_some())
+                + usize::from(p.normal_texture.is_some())
+                + usize::from(p.metallic_roughness_texture.is_some())
+        })
+        .sum();
+    let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(scene);
+    let final_name = make_unique_copy_name(stem, &existing_names);
+    history.queue_setup_undo(
+        format!("Import Mesh '{final_name}'"),
+        pre_imgs,
+        pre_meshes,
+    );
+    let _ent = spawn_imported_mesh_entity(
+        commands,
+        assets,
+        final_name.clone(),
+        Arc::new(payload),
+    );
+    setup_wb.push_toast(
+        icons::POLYGON,
+        format!(
+            "Imported '{final_name}' ({part_cnt} part(s), {tex_cnt} texture(s))"
+        ),
+        ShredderAccent::Green,
+    );
 }
 
 fn spawn_imported_mesh_from_path_into_scene(
@@ -1153,50 +1198,10 @@ fn spawn_imported_mesh_from_path_into_scene(
         .and_then(|s| s.to_str())
         .unwrap_or("Imported Mesh")
         .to_owned();
-    let existing_names: Vec<String> = scene
-        .objects_q
-        .iter()
-        .map(|(_, o, _, _, _, _)| o.name.clone())
-        .collect();
     match import_mesh_from_path(path) {
         Ok(payload) => {
-            let part_cnt = payload.primitives.len();
-            let tex_cnt: usize = payload
-                .primitives
-                .iter()
-                .map(|p| {
-                    usize::from(p.base_color_texture.is_some())
-                        + usize::from(p.normal_texture.is_some())
-                        + usize::from(p.metallic_roughness_texture.is_some())
-                })
-                .sum();
-            let (pre_imgs, pre_meshes) = capture_live_setup_from_scene(scene);
-            let final_name = make_unique_copy_name(&stem, &existing_names);
-            history.queue_setup_undo(
-                format!("Import Mesh '{final_name}'"),
-                pre_imgs,
-                pre_meshes,
-            );
-            let ent = spawn_imported_mesh_entity(
-                commands,
-                assets,
-                final_name.clone(),
-                Arc::new(payload),
-            );
-            if setup_wb.workspace_mode == WORKSPACE_MODE_SETUP {
-                for (_, mut o, _, _, _, _) in scene.objects_q.iter_mut() {
-                    o.selected = false;
-                }
-                setup_wb.selected_entity = Some(ent);
-                setup_wb.active_tool = SetupToolKind::EditObject;
-                setup_wb.edit_snapshot = None;
-            }
-            setup_wb.push_toast(
-                icons::POLYGON,
-                format!(
-                    "Imported '{final_name}' ({part_cnt} part(s), {tex_cnt} texture(s))"
-                ),
-                ShredderAccent::Green,
+            spawn_imported_mesh_payload_into_scene(
+                commands, assets, scene, history, setup_wb, &stem, payload,
             );
         }
         Err(e) => {
@@ -1335,7 +1340,7 @@ fn setup_handle_external_drops_system(
                             );
                         }
                     },
-                    "obj" | "gltf" | "glb" => {
+                    "obj" | "gltf" | "glb" | "stl" => {
                         spawn_imported_mesh_from_path_into_scene(
                             &mut commands,
                             &mut assets,
@@ -1385,6 +1390,106 @@ fn setup_handle_external_drops_system(
                             );
                         }
                     },
+                }
+            }
+            ExternalDropItem::FileBytes { name, bytes } => {
+                let p = std::path::Path::new(&name);
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Dropped")
+                    .to_owned();
+                let is_glb_magic = bytes.len() >= 4 && &bytes[..4] == b"glTF";
+                let is_svg = ext == "svg"
+                    || bytes
+                        .iter()
+                        .take(512)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .windows(4)
+                        .any(|w| w.eq_ignore_ascii_case(b"<svg"));
+                if ext == "shred" {
+                    let tmp = std::env::temp_dir().join(format!("{stem}.shred"));
+                    if std::fs::write(&tmp, &bytes).is_ok()
+                        && let Some(ref dlg) = project_dialogs
+                    {
+                        dlg.queue_open_path(tmp);
+                    }
+                } else if ext == "glb" || is_glb_magic {
+                    match import_mesh_from_bytes("glb", &bytes) {
+                        Ok(payload) => spawn_imported_mesh_payload_into_scene(
+                            &mut commands,
+                            &mut assets,
+                            &mut scene,
+                            &mut history,
+                            &mut setup_wb,
+                            &stem,
+                            payload,
+                        ),
+                        Err(e) => setup_wb.push_toast(icons::WARNING, e, ShredderAccent::Red),
+                    }
+                } else if matches!(ext.as_str(), "obj" | "gltf" | "stl") {
+                    match import_mesh_from_bytes(&ext, &bytes) {
+                        Ok(payload) => spawn_imported_mesh_payload_into_scene(
+                            &mut commands,
+                            &mut assets,
+                            &mut scene,
+                            &mut history,
+                            &mut setup_wb,
+                            &stem,
+                            payload,
+                        ),
+                        Err(e) => setup_wb.push_toast(icons::WARNING, e, ShredderAccent::Red),
+                    }
+                } else if matches!(ext.as_str(), "step" | "stp") {
+                    let tmp = std::env::temp_dir().join(format!("{stem}.{ext}"));
+                    if std::fs::write(&tmp, &bytes).is_ok() {
+                        spawn_imported_step_from_path_into_scene(
+                            &mut commands,
+                            &mut assets,
+                            &scene,
+                            &mut history,
+                            &mut setup_wb,
+                            &tmp,
+                        );
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else if is_svg {
+                    if let Ok(svg_txt) = std::str::from_utf8(&bytes) {
+                        spawn_imported_svg_into_scene(
+                            &mut commands,
+                            &mut assets,
+                            &scene,
+                            &mut history,
+                            &mut setup_wb,
+                            &stem,
+                            svg_txt,
+                        );
+                    }
+                } else if let Some((w, h, rgba)) = decode_image_rgba(&bytes) {
+                    spawn_imported_image_rgba_into_scene(
+                        &mut commands,
+                        &mut assets,
+                        &mut scene,
+                        &mut history,
+                        &mut setup_wb,
+                        &stem,
+                        w,
+                        h,
+                        &rgba,
+                    );
+                } else {
+                    setup_wb.push_toast(
+                        icons::WARNING,
+                        format!("Could not decode dropped file '{name}' as an image or 3D mesh"),
+                        ShredderAccent::Red,
+                    );
                 }
             }
             ExternalDropItem::ImageBytes { name, bytes } => {
@@ -2066,7 +2171,6 @@ fn setup_viewport_interaction_system(
     mut setup_wb: ResMut<SetupWorkbenchState>,
     mut history: ResMut<SceneHistory>,
     mut egui_ctx: EguiContexts,
-    time: Res<Time>,
     gate: Res<ViewportInputGate>,
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -2079,6 +2183,8 @@ fn setup_viewport_interaction_system(
         Option<&mut ImportedMeshData>,
         Option<&mut SketchData>,
     )>,
+    mut pick_state: ResMut<crate::viewport::ViewportObjectPickState>,
+    mut right_press_pos: Local<Option<Vec2>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if setup_wb.workspace_mode != WORKSPACE_MODE_SETUP {
@@ -2546,27 +2652,56 @@ fn setup_viewport_interaction_system(
             }
         }
         if let Some((_, hit_ent)) = best {
-            let now = time.elapsed_secs_f64();
-            let is_double_click = setup_wb.last_viewport_click.is_some_and(|(prev_e, prev_t, prev_pos)| {
-                prev_e == hit_ent
-                    && (now - prev_t) <= 0.38
-                    && prev_pos.distance(cursor) <= 10.0
-            });
-            if is_double_click {
-                setup_wb.last_viewport_click = None;
-                setup_wb.push_action(SetupAction::SelectForEdit(hit_ent));
-            } else {
-                setup_wb.last_viewport_click = Some((hit_ent, now, cursor));
+            // Single or double-clicking a reference image / imported mesh in Setup Mode ONLY selects it.
+            // Editing starts explicitly via Right-Click -> "Edit in Setup Mode".
+            setup_wb.last_viewport_click = None;
+            setup_wb.selected_entity = Some(hit_ent);
+            for (e, mut o, _, _, _) in objects_q.iter_mut() {
+                if o.kind.is_setup_only() {
+                    o.selected = e == hit_ent;
+                }
+            }
+            redraw.write(RequestRedraw);
+        } else {
+            setup_wb.last_viewport_click = None;
+        }
+    }
+
+    // Right-click (non-drag) on any Reference Image or Imported Mesh in Setup Mode opens
+    // the object context menu with "Edit in Setup Mode".
+    if mouse.just_pressed(MouseButton::Right) && !gate.pointer_over_ui {
+        *right_press_pos = Some(cursor);
+    }
+    if mouse.just_released(MouseButton::Right) {
+        let was_click = right_press_pos
+            .take()
+            .is_some_and(|p| p.distance(cursor) <= 6.0);
+        if was_click && !gate.pointer_over_ui {
+            let mut best: Option<(f32, Entity)> = None;
+            for (ent, obj, img_opt, im_opt, _) in objects_q.iter() {
+                if !obj.visible || !obj.selectable || !obj.kind.is_setup_only() {
+                    continue;
+                }
+                let hit_t = img_opt
+                    .and_then(|i| i.ray_intersect(ray_o, ray_d).map(|(t, _)| t))
+                    .or_else(|| im_opt.and_then(|m| m.ray_intersect(ray_o, ray_d).map(|(t, _)| t)));
+                if let Some(t) = hit_t
+                    && best.is_none_or(|(bt, _)| t < bt)
+                {
+                    best = Some((t, ent));
+                }
+            }
+            if let Some((_, hit_ent)) = best {
                 setup_wb.selected_entity = Some(hit_ent);
                 for (e, mut o, _, _, _) in objects_q.iter_mut() {
                     if o.kind.is_setup_only() {
                         o.selected = e == hit_ent;
                     }
                 }
+                pick_state.right_clicked_entity =
+                    Some((hit_ent, bevy_egui::egui::pos2(cursor.x, cursor.y)));
                 redraw.write(RequestRedraw);
             }
-        } else {
-            setup_wb.last_viewport_click = None;
         }
     }
 }
@@ -3025,10 +3160,8 @@ pub fn render_setup_right_card(
                                     name,
                                     icons::CARET_RIGHT,
                                 )
-                                .on_hover_text("Double-click to Move, Rotate, Scale, or Calibrate in Setup Mode");
-                                if row_resp.double_clicked() {
-                                    setup_wb.push_action(SetupAction::SelectForEdit(ent));
-                                } else if row_resp.clicked() {
+                                .on_hover_text("Click to select · Right-click in Scene Explorer or viewport -> Edit in Setup Mode");
+                                if row_resp.clicked() || row_resp.double_clicked() {
                                     setup_wb.push_action(SetupAction::SelectOnly(ent));
                                 }
                             }
@@ -3036,7 +3169,7 @@ pub fn render_setup_right_card(
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(
-                                "Double-click any reference image or imported mesh in the viewport or Scene Explorer to Move, Rotate, Scale, or Calibrate. Reference items stay visible in all modes and are editable only in Setup Mode.",
+                                "Click selects a reference image or imported mesh. Right-click it in the viewport or Scene Explorer and choose 'Edit in Setup Mode' to Move, Rotate, Scale, or Calibrate.",
                             )
                             .font(text_font(10.0))
                             .color(pal.text_subtle),

@@ -20,21 +20,23 @@ use bevy_egui::{
 
 use crate::{
     cad_plane::DatumPlaneData,
-    cad_sketch::{MirrorPlaneSpec, SketchData},
+    cad_sketch::{MirrorPlaneSpec, SketchData, SketchPlaneSupport},
     cad_surface::{
         CadSurfaceData, ConnectivityStatus, ContinuityOrder, ExactSurfaceEval, GuidePointRef,
         HealedSeamRecord, NurbsSurface, SampledCurveWithFrame, SketchCurveTarget, StepExportScope,
         StepExportUnit, StretchFillStyle, SurfaceBoundarySide, SurfaceEdgeBinding,
         SurfaceEdgeSource, SurfaceRecipe, analyze_curve_connectivity,
-        build_independent_sketch_from_3d_curve, export_exact_surfaces_to_step_ap214,
-        heal_small_curve_gaps, solve_blend_surface, solve_extrude_surface, solve_grid_surface,
-        solve_multisection_loft_surface, solve_revolve_surface, solve_stretch_surface,
-        solve_super_surface, solve_sweep_surface, split_cad_surface_by_plane,
-        split_cad_surface_by_surface, stitch_and_heal_cad_surfaces,
+        build_datum_plane_sketch_from_3d_curves, build_independent_sketch_from_3d_curve,
+        export_exact_surfaces_to_step_ap214, heal_small_curve_gaps,
+        intersect_cad_surface_with_plane, solve_blend_surface, solve_extrude_surface,
+        solve_fill_surface, solve_grid_surface, solve_multisection_loft_surface,
+        solve_revolve_surface, solve_stretch_surface, solve_super_surface, solve_sweep_surface,
+        split_cad_surface_by_plane, split_cad_surface_by_surface, stitch_and_heal_cad_surfaces,
     },
     cad_tools::{
         ActiveToolState as CadToolState, CapturedObject, CapturedPayload, GizmoAxis, SceneHistory,
-        SceneSnapshot, pick_gizmo_axis, project_world_to_screen, spawn_sketch_entity,
+        SceneSnapshot, SnapHit, SnapKind, pick_gizmo_axis, project_world_to_screen,
+        resolve_priority_snap_full, spawn_sketch_entity,
     },
     hdri::GlobalHdriState,
     materials::{CadMatUniform, CadSurfaceMaterial},
@@ -44,7 +46,8 @@ use crate::{
     viewport::{
         CadGeometry, CadSharedPrimitives, CadTopology, MainViewportCamera, OverlaySyncCacheReset,
         SketchDraftGizmoGroup, ViewportCameraState, ViewportDisplayState, ViewportInputGate,
-        make_unique_copy_name, ray_triangle_intersect, spawn_cad_overlays, world_per_pixel_at,
+        make_unique_copy_name, ray_triangle_intersect, spawn_cad_overlays,
+        visible_grid_step_for_scale, world_per_pixel_at,
     },
 };
 
@@ -57,6 +60,7 @@ pub enum SurfaceToolKind {
     #[default]
     Select,
     SuperSurface,
+    Fill,
     Stretch,
     MultisectionLoft,
     Grid,
@@ -66,14 +70,16 @@ pub enum SurfaceToolKind {
     Sweep,
     FreedomNurbs,
     CurveOnSurface,
+    CurveOnSurfaceDatum,
     SplitSurface,
     StitchHeal,
 }
 
 impl SurfaceToolKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Select,
         Self::SuperSurface,
+        Self::Fill,
         Self::Stretch,
         Self::MultisectionLoft,
         Self::Grid,
@@ -83,6 +89,7 @@ impl SurfaceToolKind {
         Self::Sweep,
         Self::FreedomNurbs,
         Self::CurveOnSurface,
+        Self::CurveOnSurfaceDatum,
         Self::SplitSurface,
         Self::StitchHeal,
     ];
@@ -91,6 +98,7 @@ impl SurfaceToolKind {
         match self {
             Self::Select => "Select",
             Self::SuperSurface => "SuperSurface",
+            Self::Fill => "Fill Surface",
             Self::Stretch => "Stretch",
             Self::MultisectionLoft => "Multisection Loft",
             Self::Grid => "Gordon Grid",
@@ -100,6 +108,7 @@ impl SurfaceToolKind {
             Self::Sweep => "Sweep",
             Self::FreedomNurbs => "Freedom NURBS",
             Self::CurveOnSurface => "Curve on Surf",
+            Self::CurveOnSurfaceDatum => "Curve on Datum",
             Self::SplitSurface => "Split Surface",
             Self::StitchHeal => "Stitch & Heal",
         }
@@ -109,6 +118,7 @@ impl SurfaceToolKind {
         match self {
             Self::Select => "Select",
             Self::SuperSurface => "Super",
+            Self::Fill => "Fill",
             Self::Stretch => "Stretch",
             Self::MultisectionLoft => "Multi Loft",
             Self::Grid => "Gordon",
@@ -118,6 +128,7 @@ impl SurfaceToolKind {
             Self::Sweep => "Sweep",
             Self::FreedomNurbs => "Freedom",
             Self::CurveOnSurface => "On Surf",
+            Self::CurveOnSurfaceDatum => "Datum Crv",
             Self::SplitSurface => "Split",
             Self::StitchHeal => "Stitch",
         }
@@ -173,15 +184,45 @@ pub struct FreedomCvGizmoDrag {
 }
 
 /// Explicit Freedom NURBS Control-Vertex edit session with snapshot rollback on Cancel.
-/// Control vertices and control cage are ONLY rendered while this session is active.
+/// Behaves like Polyline in Sketch Mode: full Snapping, Box Selection marquee, `G` modal Grab,
+/// 3D XYZ Move Gizmo, and explicit `U0/U1/V0/V1` boundary edge-side selection for Extrude (`E`).
 #[derive(Clone, Debug)]
 pub struct FreedomEditSession {
     pub entity: Entity,
     pub original_nurbs: NurbsSurface,
     pub original_exact: Option<ExactSurfaceEval>,
     pub selected_cvs: Vec<(usize, usize)>,
+    pub selected_extrude_side: Option<SurfaceBoundarySide>,
+    pub hovered_boundary_side: Option<SurfaceBoundarySide>,
     pub gizmo_hover: Option<GizmoAxis>,
     pub gizmo_drag: Option<FreedomCvGizmoDrag>,
+    pub box_select_start: Option<Pos2>,
+    pub box_select_current: Option<Pos2>,
+    pub grab_modal: Option<(Vec3, Vec<((usize, usize), Vec3)>)>,
+    pub snap_section_open: bool,
+}
+
+impl FreedomEditSession {
+    pub fn new(
+        entity: Entity,
+        original_nurbs: NurbsSurface,
+        original_exact: Option<ExactSurfaceEval>,
+    ) -> Self {
+        Self {
+            entity,
+            original_nurbs,
+            original_exact,
+            selected_cvs: Vec::new(),
+            selected_extrude_side: None,
+            hovered_boundary_side: None,
+            gizmo_hover: None,
+            gizmo_drag: None,
+            box_select_start: None,
+            box_select_current: None,
+            grab_modal: None,
+            snap_section_open: true,
+        }
+    }
 }
 
 /// Direction lock for the Blender Loop-Cut-like sliding Curve-on-Surface tool.
@@ -222,6 +263,18 @@ pub struct CurveOnSurfaceSession {
     pub preview_pts: Vec<Vec3>,
     pub preview_normals: Vec<Vec3>,
     pub preview_closed: bool,
+}
+
+/// Curve on Surface using Datum Plane session: intersects a target Surface with a Datum Plane
+/// passing through it and creates a normal Sketch stuck to that Datum Plane (which can be copied
+/// out as a free 3D sketch just like any normal sketch).
+#[derive(Clone, Debug, Default)]
+pub struct DatumCurveOnSurfaceSession {
+    pub target_surface: Option<Entity>,
+    pub target_surface_name: String,
+    pub target_plane: Option<Entity>,
+    pub target_plane_name: String,
+    pub preview_curves: Vec<Vec<Vec3>>,
 }
 
 /// Export As STEP (AP214) modal state.
@@ -330,9 +383,14 @@ pub enum SurfaceAction {
     FreedomExtrudeSelected {
         side_override: Option<SurfaceBoundarySide>,
     },
+    FreedomSelectBoundarySide(SurfaceBoundarySide),
     FreedomToggleLoopCut,
     FreedomElevateU,
     FreedomElevateV,
+    OpenSurfaceEditor(Entity),
+    CloseSurfaceEditor,
+    SetDatumCurveSurface(Option<Entity>),
+    SetDatumCurvePlane(Option<Entity>),
     ApplyRebuildSelected(Entity),
     UpdateSelectedRecipe {
         entity: Entity,
@@ -366,6 +424,11 @@ pub struct SurfaceWorkbenchState {
     pub flatness: f32,
     pub tension: f32,
     pub bulge: f32,
+    /// FreeCAD 1:1 `"Surface::Filling"` (`Fill`) parameters
+    pub fill_degree: u8,
+    pub fill_nb_pts_on_cur: u8,
+    pub fill_nb_iter: u8,
+    pub fill_anisotropy: bool,
     /// FreeCAD 1:1 Stretch (Fill boundary 2 to 4) style
     pub stretch_style: StretchFillStyle,
     /// Multisection Loft parameters
@@ -401,13 +464,17 @@ pub struct SurfaceWorkbenchState {
     pub stitch_first: Option<(Entity, SurfaceEdgeSource, String)>,
     pub stitch_second: Option<(Entity, SurfaceEdgeSource, String)>,
     pub stitch_smooth_g1: bool,
+    /// Explicitly opened right-panel surface editor (ONLY entered via right-click -> Edit in Surface Mode!)
+    pub editing_surface_entity: Option<Entity>,
     /// Explicit Freedom NURBS CV edit session (CVs & CV gizmo are ONLY shown while Some)
     pub freedom_edit: Option<FreedomEditSession>,
     pub loop_cut: Option<FreedomLoopCutPreview>,
-    /// Double-click detector for entering Freedom NURBS CV edit mode
+    /// Double-click tracker (kept for compatibility; clicking/double-clicking only selects surfaces)
     pub last_click_surface: Option<(Entity, f64)>,
     /// Curviline on Surface live stroke
     pub curve_on_surf: CurveOnSurfaceSession,
+    /// Curve on Surface using Datum Plane session
+    pub datum_curve_on_surf: DatumCurveOnSurfaceSession,
     /// Surface Psycho Curvature Comb Plot settings (Observe Mode + Surface Mode)
     pub comb: CurvatureCombSettings,
     /// Export As STEP dialog
@@ -434,6 +501,10 @@ impl Default for SurfaceWorkbenchState {
             flatness: 0.25,
             tension: 1.0,
             bulge: 1.0,
+            fill_degree: 3,
+            fill_nb_pts_on_cur: 20,
+            fill_nb_iter: 3,
+            fill_anisotropy: false,
             stretch_style: StretchFillStyle::Stretch,
             loft_closed: false,
             loft_smooth: true,
@@ -462,10 +533,12 @@ impl Default for SurfaceWorkbenchState {
             stitch_first: None,
             stitch_second: None,
             stitch_smooth_g1: true,
+            editing_surface_entity: None,
             freedom_edit: None,
             loop_cut: None,
             last_click_surface: None,
             curve_on_surf: CurveOnSurfaceSession::default(),
+            datum_curve_on_surf: DatumCurveOnSurfaceSession::default(),
             comb: CurvatureCombSettings::default(),
             step_modal: StepExportModalState::default(),
             pending_actions: Vec::new(),
@@ -499,6 +572,7 @@ impl SurfaceWorkbenchState {
         self.hovered_edge = None;
         self.hovered_edge_screen = None;
         self.curve_on_surf = CurveOnSurfaceSession::default();
+        self.datum_curve_on_surf = DatumCurveOnSurfaceSession::default();
     }
 
     pub fn extrude_direction_vec(&self) -> [f32; 3] {
@@ -524,7 +598,7 @@ impl SurfaceWorkbenchState {
         }
         match self.tool {
             SurfaceToolKind::Blend => self.picked_edges.len() >= 2,
-            SurfaceToolKind::SuperSurface => {
+            SurfaceToolKind::SuperSurface | SurfaceToolKind::Fill => {
                 self.picked_edges.len() >= 2
                     || (self.picked_edges.len() == 1 && self.preview_nurbs.is_some())
             }
@@ -540,6 +614,11 @@ impl SurfaceWorkbenchState {
             SurfaceToolKind::Extrude => !self.picked_edges.is_empty(),
             SurfaceToolKind::Revolve => !self.picked_edges.is_empty(),
             SurfaceToolKind::Sweep => self.picked_edges.len() >= 2,
+            SurfaceToolKind::CurveOnSurfaceDatum => {
+                self.datum_curve_on_surf.target_surface.is_some()
+                    && self.datum_curve_on_surf.target_plane.is_some()
+                    && !self.datum_curve_on_surf.preview_curves.is_empty()
+            }
             SurfaceToolKind::SplitSurface => self.split_target.is_some() && self.split_cutter.is_some(),
             SurfaceToolKind::StitchHeal => self.stitch_first.is_some() && self.stitch_second.is_some(),
             _ => false,
@@ -890,6 +969,66 @@ pub fn evaluate_surface_recipe(
                 *flatness,
             ))
         }
+        SurfaceRecipe::Fill {
+            edges,
+            guide_rails,
+            guide_rail_influences,
+            guide_points,
+            degree,
+            nb_pts_on_cur,
+            nb_iter,
+            anisotropy,
+            align,
+        } => {
+            if edges.is_empty() {
+                return None;
+            }
+            let mut curves = Vec::with_capacity(edges.len());
+            let mut conts = Vec::with_capacity(edges.len());
+            let mut signs = Vec::with_capacity(edges.len());
+            for e in edges {
+                curves.push(lookup.resolve_edge(&e.source, e.flip)?);
+                conts.push(e.continuity);
+                signs.push(e.tangent_sign);
+            }
+            if curves.len() == 1 && !curves[0].is_closed_loop() {
+                return None;
+            }
+            if heal_gaps && curves.len() >= 2 {
+                heal_small_curve_gaps(&mut curves);
+            }
+            let mut rails = Vec::with_capacity(guide_rails.len());
+            let mut rail_infs = Vec::with_capacity(guide_rails.len());
+            for (idx, r) in guide_rails.iter().enumerate() {
+                if let Some(c) = lookup.resolve_edge(r, false) {
+                    rails.push(c);
+                    rail_infs.push(
+                        guide_rail_influences
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(1.0)
+                            .clamp(0.0, 1.0),
+                    );
+                }
+            }
+            let pts: Vec<Vec3> = guide_points
+                .iter()
+                .map(|gp| lookup.resolve_guide_point(gp))
+                .collect();
+            Some(solve_fill_surface(
+                &curves,
+                &conts,
+                &signs,
+                &rails,
+                &rail_infs,
+                &pts,
+                *degree,
+                *nb_pts_on_cur,
+                *nb_iter,
+                *anisotropy,
+                *align,
+            ))
+        }
         SurfaceRecipe::Grid {
             edges,
             guide_rails,
@@ -963,13 +1102,22 @@ pub fn evaluate_surface_recipe(
             if sections.len() < 2 {
                 return None;
             }
-            let mut curves = Vec::with_capacity(sections.len());
-            let mut conts = Vec::with_capacity(sections.len());
-            let mut signs = Vec::with_capacity(sections.len());
+            let mut raw_items: Vec<(Option<u64>, ContinuityOrder, f32, SampledCurveWithFrame)> =
+                Vec::with_capacity(sections.len());
             for e in sections {
-                curves.push(lookup.resolve_edge(&e.source, e.flip)?);
-                conts.push(e.continuity);
-                signs.push(e.tangent_sign);
+                let c = lookup.resolve_edge(&e.source, e.flip)?;
+                let sk_owner = match e.source {
+                    SurfaceEdgeSource::SketchCurve { sketch_order, .. } => Some(sketch_order),
+                    _ => None,
+                };
+                raw_items.push((sk_owner, e.continuity, e.tangent_sign, c));
+            }
+            // Auto-chain consecutive touching edges from the SAME sketch into composite section
+            // loops (e.g. a 4-edge rectangle or multi-segment spline loop) while keeping separate
+            // sketches or disjoint curves as distinct loft sections!
+            let (curves, conts, signs) = merge_connected_loft_sections(&raw_items);
+            if curves.len() < 2 {
+                return None;
             }
             let mut rails = Vec::with_capacity(guide_rails.len());
             let mut rail_infs = Vec::with_capacity(guide_rails.len());
@@ -1378,6 +1526,17 @@ fn active_recipe_from_workbench(wb: &SurfaceWorkbenchState) -> Option<SurfaceRec
                 flatness: wb.flatness,
             })
         }
+        SurfaceToolKind::Fill if !wb.picked_edges.is_empty() => Some(SurfaceRecipe::Fill {
+            edges: wb.picked_edges.clone(),
+            guide_rails: wb.picked_guide_rails.iter().map(|(s, _, _)| s.clone()).collect(),
+            guide_rail_influences: wb.picked_guide_rails.iter().map(|(_, _, inf)| *inf).collect(),
+            guide_points: wb.picked_guide_points.clone(),
+            degree: wb.fill_degree,
+            nb_pts_on_cur: wb.fill_nb_pts_on_cur,
+            nb_iter: wb.fill_nb_iter,
+            anisotropy: wb.fill_anisotropy,
+            align: wb.align,
+        }),
         SurfaceToolKind::Stretch if (1..=4).contains(&wb.picked_edges.len()) => {
             Some(SurfaceRecipe::Stretch {
                 edges: wb.picked_edges.iter().take(4).cloned().collect(),
@@ -1527,8 +1686,10 @@ fn process_surface_actions_system(
     if history.generation != wb.last_history_generation {
         wb.last_history_generation = history.generation;
         wb.freedom_edit = None;
+        wb.editing_surface_entity = None;
         wb.loop_cut = None;
         wb.gap_dialog = None;
+        wb.datum_curve_on_surf = DatumCurveOnSurfaceSession::default();
         wb.preview_dirty = true;
         wb.last_sketch_hashes.clear();
         wb.last_surface_revisions.clear();
@@ -1590,8 +1751,49 @@ fn process_surface_actions_system(
                     wb.freedom_edit = None;
                     wb.loop_cut = None;
                 }
+                if new_tool != SurfaceToolKind::Select {
+                    wb.editing_surface_entity = None;
+                }
                 wb.clear_active_draft();
                 wb.tool = new_tool;
+                redraw.write(RequestRedraw);
+            }
+            SurfaceAction::OpenSurfaceEditor(ent) => {
+                if let Ok((_, mut obj, _, _, Some(_), _, _, _)) = all_objs.get_mut(ent) {
+                    obj.selected = true;
+                }
+                for (e, mut o, _, _, _, _, _, _) in all_objs.iter_mut() {
+                    if e != ent {
+                        o.selected = false;
+                    }
+                }
+                wb.clear_active_draft();
+                wb.freedom_edit = None;
+                wb.tool = SurfaceToolKind::Select;
+                wb.editing_surface_entity = Some(ent);
+                redraw.write(RequestRedraw);
+            }
+            SurfaceAction::CloseSurfaceEditor => {
+                wb.editing_surface_entity = None;
+                wb.freedom_edit = None;
+                wb.loop_cut = None;
+                wb.tool = SurfaceToolKind::Select;
+                redraw.write(RequestRedraw);
+            }
+            SurfaceAction::SetDatumCurveSurface(surf_opt) => {
+                wb.datum_curve_on_surf.target_surface = surf_opt;
+                wb.datum_curve_on_surf.target_surface_name = surf_opt
+                    .and_then(|e| all_objs.get(e).ok().map(|(_, o, _, _, _, _, _, _)| o.name.clone()))
+                    .unwrap_or_default();
+                recompute_datum_curve_preview_all(&mut wb.datum_curve_on_surf, &all_objs);
+                redraw.write(RequestRedraw);
+            }
+            SurfaceAction::SetDatumCurvePlane(plane_opt) => {
+                wb.datum_curve_on_surf.target_plane = plane_opt;
+                wb.datum_curve_on_surf.target_plane_name = plane_opt
+                    .and_then(|e| all_objs.get(e).ok().map(|(_, o, _, _, _, _, _, _)| o.name.clone()))
+                    .unwrap_or_default();
+                recompute_datum_curve_preview_all(&mut wb.datum_curve_on_surf, &all_objs);
                 redraw.write(RequestRedraw);
             }
             SurfaceAction::CancelActiveTool => {
@@ -1633,6 +1835,7 @@ fn process_surface_actions_system(
                                 }
                             }
                             SurfaceRecipe::SuperSurface { edges, .. }
+                            | SurfaceRecipe::Fill { edges, .. }
                             | SurfaceRecipe::Grid { edges, .. }
                             | SurfaceRecipe::MultisectionLoft { sections: edges, .. } => {
                                 if let Some(eb) = edges.get_mut(edge_index) {
@@ -1669,6 +1872,7 @@ fn process_surface_actions_system(
                                 }
                             }
                             SurfaceRecipe::SuperSurface { edges, .. }
+                            | SurfaceRecipe::Fill { edges, .. }
                             | SurfaceRecipe::Grid { edges, .. }
                             | SurfaceRecipe::MultisectionLoft { sections: edges, .. } => {
                                 if let Some(eb) = edges.get_mut(edge_index) {
@@ -1705,6 +1909,7 @@ fn process_surface_actions_system(
                                 }
                             }
                             SurfaceRecipe::SuperSurface { edges, .. }
+                            | SurfaceRecipe::Fill { edges, .. }
                             | SurfaceRecipe::Grid { edges, .. }
                             | SurfaceRecipe::MultisectionLoft { sections: edges, .. } => {
                                 if let Some(eb) = edges.get_mut(edge_index) {
@@ -1792,18 +1997,12 @@ fn process_surface_actions_system(
                     env_tex.clone(),
                 );
                 wb.tool = SurfaceToolKind::FreedomNurbs;
-                wb.freedom_edit = Some(FreedomEditSession {
-                    entity: ent,
-                    original_nurbs: init_nurbs,
-                    original_exact: None,
-                    selected_cvs: Vec::new(),
-                    gizmo_hover: None,
-                    gizmo_drag: None,
-                });
+                wb.editing_surface_entity = Some(ent);
+                wb.freedom_edit = Some(FreedomEditSession::new(ent, init_nurbs, None));
                 display.show_vertices = false;
                 cache_reset.0 = true;
                 tool.push_toast(
-                    "Created Freedom NURBS · Click CVs for 3D Move Gizmo, Enter confirms, Esc cancels",
+                    "Created Freedom NURBS · Drag box to select CVs, click edge to Extrude (E), G to Move with Snapping",
                     ShredderAccent::Green,
                 );
                 redraw.write(RequestRedraw);
@@ -1827,16 +2026,10 @@ fn process_surface_actions_system(
                     let nm = obj.name.clone();
                     wb.clear_active_draft();
                     wb.tool = SurfaceToolKind::FreedomNurbs;
-                    wb.freedom_edit = Some(FreedomEditSession {
-                        entity: ent,
-                        original_nurbs: orig_nurbs,
-                        original_exact: orig_exact,
-                        selected_cvs: Vec::new(),
-                        gizmo_hover: None,
-                        gizmo_drag: None,
-                    });
+                    wb.editing_surface_entity = Some(ent);
+                    wb.freedom_edit = Some(FreedomEditSession::new(ent, orig_nurbs, orig_exact));
                     tool.push_toast(
-                        format!("Editing CVs of '{nm}' · Click CVs for XYZ Gizmo · Enter Confirm / Esc Cancel"),
+                        format!("Editing CVs of '{nm}' · Box-select CVs, click edge side to Extrude (E), G Move w/ Snapping"),
                         ShredderAccent::Blue,
                     );
                 }
@@ -1877,6 +2070,7 @@ fn process_surface_actions_system(
                 match wb.tool {
                     SurfaceToolKind::Blend
                     | SurfaceToolKind::SuperSurface
+                    | SurfaceToolKind::Fill
                     | SurfaceToolKind::Stretch
                     | SurfaceToolKind::MultisectionLoft
                     | SurfaceToolKind::Grid
@@ -1890,6 +2084,7 @@ fn process_surface_actions_system(
                                 wb.tool,
                                 SurfaceToolKind::Blend
                                     | SurfaceToolKind::SuperSurface
+                                    | SurfaceToolKind::Fill
                                     | SurfaceToolKind::Stretch
                             ) || (wb.tool == SurfaceToolKind::Grid && wb.picked_edges.len() == 4);
                             if needs_conn_check && !wb.assume_connected_gaps {
@@ -1912,6 +2107,9 @@ fn process_surface_actions_system(
                                         }
                                     }
                                     SurfaceRecipe::SuperSurface {
+                                        edges, guide_rails, ..
+                                    }
+                                    | SurfaceRecipe::Fill {
                                         edges, guide_rails, ..
                                     }
                                     | SurfaceRecipe::Grid {
@@ -2269,6 +2467,96 @@ fn process_surface_actions_system(
                             }
                         }
                     }
+                    SurfaceToolKind::CurveOnSurfaceDatum => {
+                        if let (Some(surf_e), Some(plane_e)) = (
+                            wb.datum_curve_on_surf.target_surface,
+                            wb.datum_curve_on_surf.target_plane,
+                        ) {
+                            let surf_info = all_objs.get(surf_e).ok().and_then(
+                                |(_, o, tf, _, sd, _, _, _)| {
+                                    sd.cloned().map(|s| (o.name.clone(), *tf, s))
+                                },
+                            );
+                            let plane_info = all_objs.get(plane_e).ok().and_then(
+                                |(_, o, _, _, _, _, _, dp)| {
+                                    dp.map(|p| {
+                                        let (orig, rot) = p.effective_frame();
+                                        (
+                                            o.name.clone(),
+                                            o.created_order,
+                                            orig,
+                                            rot * Vec3::X,
+                                            rot * Vec3::Y,
+                                            rot * Vec3::Z,
+                                        )
+                                    })
+                                },
+                            );
+                            if let (
+                                Some((surf_name, surf_tf, surf_sd)),
+                                Some((plane_name, plane_uid, orig, u_ax, v_ax, norm)),
+                            ) = (surf_info, plane_info)
+                            {
+                                let curves = intersect_cad_surface_with_plane(
+                                    &surf_sd, &surf_tf, orig, norm,
+                                );
+                                if let Some(fitted_sk) = build_datum_plane_sketch_from_3d_curves(
+                                    &curves,
+                                    plane_name.clone(),
+                                    plane_uid,
+                                    orig,
+                                    u_ax,
+                                    v_ax,
+                                    norm,
+                                ) {
+                                    let snap = capture_snapshot_from_all_objs(&all_objs, &tool);
+                                    history.push_undo_labeled(snap, "Curve on Surface (Datum Plane)");
+                                    let existing_names: Vec<String> = all_objs
+                                        .iter()
+                                        .map(|(_, o, _, _, _, _, _, _)| o.name.clone())
+                                        .collect();
+                                    let sk_name = make_unique_copy_name(
+                                        &format!("{surf_name} on {plane_name}"),
+                                        &existing_names,
+                                    );
+                                    for (_, mut o, _, _, _, _, _, _) in all_objs.iter_mut() {
+                                        o.selected = false;
+                                    }
+                                    let mut scene_obj = CadSceneObject::new(
+                                        sk_name.clone(),
+                                        CadObjectKind::Sketch,
+                                        seq.next(),
+                                    );
+                                    scene_obj.selected = true;
+                                    let contour_cnt = fitted_sk.segments.len();
+                                    spawn_sketch_entity(
+                                        &mut commands,
+                                        &mut meshes,
+                                        &mut std_materials,
+                                        &mut cad_materials,
+                                        &shared,
+                                        scene_obj,
+                                        fitted_sk,
+                                        Transform::IDENTITY,
+                                        env_tex.clone(),
+                                    );
+                                    wb.clear_active_draft();
+                                    cache_reset.0 = true;
+                                    tool.push_toast(
+                                        format!(
+                                            "Created '{sk_name}' ({contour_cnt} curve(s) stuck to {plane_name} · can be copied out as 3D)"
+                                        ),
+                                        ShredderAccent::Green,
+                                    );
+                                } else {
+                                    tool.push_toast(
+                                        "Datum Plane does not intersect the selected surface",
+                                        ShredderAccent::Red,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 redraw.write(RequestRedraw);
@@ -2319,14 +2607,9 @@ fn process_surface_actions_system(
                         );
                         wb.clear_active_draft();
                         wb.tool = SurfaceToolKind::FreedomNurbs;
-                        wb.freedom_edit = Some(FreedomEditSession {
-                            entity: copy_ent,
-                            original_nurbs: orig_nurbs,
-                            original_exact: orig_exact,
-                            selected_cvs: Vec::new(),
-                            gizmo_hover: None,
-                            gizmo_drag: None,
-                        });
+                        wb.editing_surface_entity = Some(copy_ent);
+                        wb.freedom_edit =
+                            Some(FreedomEditSession::new(copy_ent, orig_nurbs, orig_exact));
                         display.show_vertices = false;
                         cache_reset.0 = true;
                         tool.push_toast(
@@ -2351,14 +2634,9 @@ fn process_surface_actions_system(
                         let nm = obj.name.clone();
                         wb.clear_active_draft();
                         wb.tool = SurfaceToolKind::FreedomNurbs;
-                        wb.freedom_edit = Some(FreedomEditSession {
-                            entity,
-                            original_nurbs: orig_nurbs,
-                            original_exact: orig_exact,
-                            selected_cvs: Vec::new(),
-                            gizmo_hover: None,
-                            gizmo_drag: None,
-                        });
+                        wb.editing_surface_entity = Some(entity);
+                        wb.freedom_edit =
+                            Some(FreedomEditSession::new(entity, orig_nurbs, orig_exact));
                         tool.push_toast(
                             format!(
                                 "Editing '{}' as Freedom NURBS{}",
@@ -2603,6 +2881,58 @@ fn process_surface_actions_system(
                 }
                 redraw.write(RequestRedraw);
             }
+            SurfaceAction::FreedomSelectBoundarySide(side) => {
+                if let Some(ref mut session) = wb.freedom_edit
+                    && let Ok((_, _, _, _, Some(sd), _, _, _)) = all_objs.get(session.entity)
+                {
+                    let nu = sd.nurbs.num_u();
+                    let nv = sd.nurbs.num_v();
+                    let lock_mask = sd.locked_cv_mask();
+                    let mut cvs = Vec::new();
+                    match side {
+                        SurfaceBoundarySide::U0 => {
+                            for j in 0..nv {
+                                if !lock_mask.first().and_then(|r| r.get(j)).copied().unwrap_or(false) {
+                                    cvs.push((0, j));
+                                }
+                            }
+                        }
+                        SurfaceBoundarySide::U1 => {
+                            let i = nu.saturating_sub(1);
+                            for j in 0..nv {
+                                if !lock_mask.get(i).and_then(|r| r.get(j)).copied().unwrap_or(false) {
+                                    cvs.push((i, j));
+                                }
+                            }
+                        }
+                        SurfaceBoundarySide::V0 => {
+                            for i in 0..nu {
+                                if !lock_mask.get(i).and_then(|r| r.first()).copied().unwrap_or(false) {
+                                    cvs.push((i, 0));
+                                }
+                            }
+                        }
+                        SurfaceBoundarySide::V1 => {
+                            let j = nv.saturating_sub(1);
+                            for i in 0..nu {
+                                if !lock_mask.get(i).and_then(|r| r.get(j)).copied().unwrap_or(false) {
+                                    cvs.push((i, j));
+                                }
+                            }
+                        }
+                    }
+                    session.selected_extrude_side = Some(side);
+                    session.selected_cvs = cvs;
+                    tool.push_toast(
+                        format!(
+                            "Selected {} boundary edge — press E or click Extrude to extend",
+                            side.label()
+                        ),
+                        ShredderAccent::Blue,
+                    );
+                }
+                redraw.write(RequestRedraw);
+            }
             SurfaceAction::FreedomExtrudeSelected { side_override } => {
                 if wb.freedom_edit.is_some() {
                     let snap = capture_snapshot_from_all_objs(&all_objs, &tool);
@@ -2614,19 +2944,21 @@ fn process_surface_actions_system(
                 {
                     let nu = sd.nurbs.num_u();
                     let nv = sd.nurbs.num_v();
-                    let inferred_side = side_override.or_else(|| {
-                        if session.selected_cvs.iter().any(|&(i, _)| i + 1 == nu) {
-                            Some(SurfaceBoundarySide::U1)
-                        } else if session.selected_cvs.iter().any(|&(i, _)| i == 0) {
-                            Some(SurfaceBoundarySide::U0)
-                        } else if session.selected_cvs.iter().any(|&(_, j)| j + 1 == nv) {
-                            Some(SurfaceBoundarySide::V1)
-                        } else if session.selected_cvs.iter().any(|&(_, j)| j == 0) {
-                            Some(SurfaceBoundarySide::V0)
-                        } else {
-                            Some(SurfaceBoundarySide::U1)
-                        }
-                    });
+                    let inferred_side = side_override
+                        .or(session.selected_extrude_side)
+                        .or_else(|| {
+                            if session.selected_cvs.iter().any(|&(i, _)| i + 1 == nu) {
+                                Some(SurfaceBoundarySide::U1)
+                            } else if session.selected_cvs.iter().any(|&(i, _)| i == 0) {
+                                Some(SurfaceBoundarySide::U0)
+                            } else if session.selected_cvs.iter().any(|&(_, j)| j + 1 == nv) {
+                                Some(SurfaceBoundarySide::V1)
+                            } else if session.selected_cvs.iter().any(|&(_, j)| j == 0) {
+                                Some(SurfaceBoundarySide::V0)
+                            } else {
+                                Some(SurfaceBoundarySide::U1)
+                            }
+                        });
                     if let Some(side) = inferred_side {
                         let ev = match side {
                             SurfaceBoundarySide::U1 => sd.nurbs.evaluate(1.0, 0.5),
@@ -2644,10 +2976,11 @@ fn process_surface_actions_system(
                         sd.exact_eval = None;
                         sd.revision = sd.revision.wrapping_add(1);
                         rebuild_surface_entity_mesh(&sd, &mesh3d.0, &mut topo, &mut meshes);
+                        session.selected_extrude_side = Some(side);
                         session.selected_cvs = new_sel;
                         cache_reset.0 = true;
                         tool.push_toast(
-                            format!("Extruded {} boundary row", side.label()),
+                            format!("Extruded {} boundary edge", side.label()),
                             ShredderAccent::Green,
                         );
                     }
@@ -2953,6 +3286,330 @@ fn cv_gizmo_axis_vec(axis: GizmoAxis) -> Option<Vec3> {
     }
 }
 
+/// Auto-chains consecutive touching edges from the SAME sketch into composite loft section loops
+/// (e.g., 4 edges of a rectangle or multi-segment open/closed spline loop) so Multisection Loft
+/// continues cleanly through 2+ open or closed loops of different types!
+fn merge_connected_loft_sections(
+    raw: &[(Option<u64>, ContinuityOrder, f32, SampledCurveWithFrame)],
+) -> (Vec<SampledCurveWithFrame>, Vec<ContinuityOrder>, Vec<f32>) {
+    if raw.len() <= 2 {
+        let curves = raw.iter().map(|r| r.3.clone()).collect();
+        let conts = raw.iter().map(|r| r.1).collect();
+        let signs = raw.iter().map(|r| r.2).collect();
+        return (curves, conts, signs);
+    }
+
+    let mut groups: Vec<(Option<u64>, ContinuityOrder, f32, Vec<Vec3>)> = Vec::new();
+    let merge_tol = 2.5e-2_f32;
+
+    for (owner, cont, sign, curve) in raw {
+        if curve.points.len() < 2 {
+            continue;
+        }
+        let mut merged = false;
+        if let Some(sk_id) = *owner
+            && let Some(last) = groups.last_mut()
+            && last.0 == Some(sk_id)
+            && last.3.len() >= 2
+        {
+            let l_first = last.3[0];
+            let l_last = *last.3.last().unwrap();
+            let c_first = curve.points[0];
+            let c_last = *curve.points.last().unwrap();
+
+            // Do not merge if the previous group is already a closed loop
+            if l_first.distance(l_last) > merge_tol {
+                if l_last.distance(c_first) <= merge_tol {
+                    last.3.extend_from_slice(&curve.points[1..]);
+                    merged = true;
+                } else if l_last.distance(c_last) <= merge_tol {
+                    for &p in curve.points.iter().rev().skip(1) {
+                        last.3.push(p);
+                    }
+                    merged = true;
+                } else if l_first.distance(c_last) <= merge_tol {
+                    let mut combined = curve.points.clone();
+                    combined.extend_from_slice(&last.3[1..]);
+                    last.3 = combined;
+                    merged = true;
+                } else if l_first.distance(c_first) <= merge_tol {
+                    let mut combined: Vec<Vec3> = curve.points.iter().copied().rev().collect();
+                    combined.extend_from_slice(&last.3[1..]);
+                    last.3 = combined;
+                    merged = true;
+                }
+            }
+        }
+        if !merged {
+            groups.push((*owner, *cont, *sign, curve.points.clone()));
+        }
+    }
+
+    // If grouping collapsed everything into 1 single section (e.g. user lofted 2 edges of same
+    // sketch directly), keep the unmerged raw curves so 2-edge open lofts still succeed!
+    if groups.len() < 2 {
+        let curves = raw.iter().map(|r| r.3.clone()).collect();
+        let conts = raw.iter().map(|r| r.1).collect();
+        let signs = raw.iter().map(|r| r.2).collect();
+        return (curves, conts, signs);
+    }
+
+    let mut out_curves = Vec::with_capacity(groups.len());
+    let mut out_conts = Vec::with_capacity(groups.len());
+    let mut out_signs = Vec::with_capacity(groups.len());
+    for (_, cont, sign, pts) in groups {
+        out_curves.push(SampledCurveWithFrame::from_points(pts));
+        out_conts.push(cont);
+        out_signs.push(sign);
+    }
+    (out_curves, out_conts, out_signs)
+}
+
+#[allow(clippy::type_complexity)]
+fn recompute_datum_curve_preview_all(
+    session: &mut DatumCurveOnSurfaceSession,
+    all_objs: &Query<(
+        Entity,
+        &mut CadSceneObject,
+        &Transform,
+        Option<&mut SketchData>,
+        Option<&mut CadSurfaceData>,
+        Option<&Mesh3d>,
+        Option<&mut CadTopology>,
+        Option<&DatumPlaneData>,
+    )>,
+) {
+    session.preview_curves.clear();
+    let (Some(surf_e), Some(plane_e)) = (session.target_surface, session.target_plane) else {
+        return;
+    };
+    let Ok((_, _, surf_tf, _, Some(surf_sd), _, _, _)) = all_objs.get(surf_e) else {
+        return;
+    };
+    let Ok((_, _, _, _, _, _, _, Some(dp))) = all_objs.get(plane_e) else {
+        return;
+    };
+    let (orig, rot) = dp.effective_frame();
+    let norm = rot * Vec3::Z;
+    session.preview_curves = intersect_cad_surface_with_plane(&surf_sd, surf_tf, orig, norm);
+}
+
+fn freedom_boundary_polyline(
+    nurbs: &NurbsSurface,
+    side: SurfaceBoundarySide,
+    samples: usize,
+) -> Vec<Vec3> {
+    match side {
+        SurfaceBoundarySide::U0 => nurbs.isoparm_polyline(true, 0.0, samples),
+        SurfaceBoundarySide::U1 => nurbs.isoparm_polyline(true, 1.0, samples),
+        SurfaceBoundarySide::V0 => nurbs.isoparm_polyline(false, 0.0, samples),
+        SurfaceBoundarySide::V1 => nurbs.isoparm_polyline(false, 1.0, samples),
+    }
+}
+
+fn dist_pt_to_seg_2d(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    if len2 < 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn pick_freedom_boundary_side(
+    cursor: Pos2,
+    nurbs: &NurbsSurface,
+    tf: &Transform,
+    cam: &Camera,
+    cam_gtf: &GlobalTransform,
+    threshold_px: f32,
+) -> Option<SurfaceBoundarySide> {
+    let m = tf.to_matrix();
+    let mut best_d = threshold_px;
+    let mut best_side: Option<SurfaceBoundarySide> = None;
+    for side in SurfaceBoundarySide::ALL {
+        let poly = freedom_boundary_polyline(nurbs, side, 24);
+        let mut prev_sp: Option<Pos2> = None;
+        for pt in poly {
+            let wp = m.transform_point3(pt);
+            let cur_sp = project_world_to_screen(cam, cam_gtf, wp);
+            if let (Some(a), Some(b)) = (prev_sp, cur_sp) {
+                let d = dist_pt_to_seg_2d(cursor, a, b);
+                if d < best_d {
+                    best_d = d;
+                    best_side = Some(side);
+                }
+            }
+            prev_sp = cur_sp;
+        }
+    }
+    best_side
+}
+
+/// Evaluates the exact Sketch-Mode Polyline snapping engine (`resolve_priority_snap_full`)
+/// for Freedom NURBS CV sculpting against all visible sketches, surfaces, solids, grid, and axes.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn compute_freedom_snap_hit(
+    cursor: Pos2,
+    ray: Ray3d,
+    cam: &Camera,
+    cam_gtf: &GlobalTransform,
+    cam_fwd: Vec3,
+    cam_state: &ViewportCameraState,
+    masks: crate::cad_tools::SnapMasks,
+    active_entity: Entity,
+    moving_cvs: &[(usize, usize)],
+    fallback_origin: Vec3,
+    sketches_q: &Query<
+        (Entity, &CadSceneObject, &Transform, &SketchData),
+        (Without<CadSurfaceData>, Without<DatumPlaneData>),
+    >,
+    surfaces_q: &Query<
+        (
+            Entity,
+            &mut CadSceneObject,
+            &Transform,
+            &mut CadSurfaceData,
+            &Mesh3d,
+            &mut CadTopology,
+        ),
+        (Without<SketchData>, Without<DatumPlaneData>),
+    >,
+    solids_q: &Query<
+        (Entity, &CadSceneObject, &Transform, &CadTopology),
+        (Without<SketchData>, Without<CadSurfaceData>, Without<DatumPlaneData>),
+    >,
+) -> SnapHit {
+    let mut sketch_pts: Vec<Vec3> = Vec::new();
+    let mut scene_verts: Vec<Vec3> = Vec::new();
+    let mut scene_mesh_verts: Vec<Vec3> = Vec::new();
+    let mut scene_edges: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut scene_tris: Vec<[Vec3; 3]> = Vec::new();
+
+    // Unselected CVs of the active NURBS surface act as snap vertices
+    if let Ok((_, _, tf, sd, _, _)) = surfaces_q.get(active_entity) {
+        let m = tf.to_matrix();
+        for i in 0..sd.nurbs.num_u() {
+            for j in 0..sd.nurbs.num_v() {
+                if !moving_cvs.contains(&(i, j)) {
+                    sketch_pts.push(m.transform_point3(sd.nurbs.cp_pos(i, j)));
+                }
+            }
+        }
+    }
+
+    // Visible sketch vertices & edges
+    for (_, obj, tf, sk) in sketches_q.iter() {
+        if !obj.visible {
+            continue;
+        }
+        let m = tf.to_matrix();
+        for &p in &sk.points {
+            scene_verts.push(m.transform_point3(Vec3::from_array(p)));
+        }
+        let norm_l = sk.support.frame().map(|f| f.3).unwrap_or(Vec3::Z);
+        for seg in sk.evaluated_segments_with_options(norm_l, 0.015, false) {
+            if seg.is_construction {
+                continue;
+            }
+            for w in seg.polyline.windows(2) {
+                scene_edges.push((m.transform_point3(w[0]), m.transform_point3(w[1])));
+            }
+        }
+    }
+
+    // Other visible surfaces (boundary vertices/edges + triangles for Surface snap)
+    for (ent, obj, tf, sd, _, topo) in surfaces_q.iter() {
+        if !obj.visible || ent == active_entity {
+            continue;
+        }
+        let m = tf.to_matrix();
+        for poly in sd.boundary_polylines(20) {
+            if let Some(&p0) = poly.first() {
+                scene_verts.push(m.transform_point3(p0));
+            }
+            if let Some(&p1) = poly.last() {
+                scene_verts.push(m.transform_point3(p1));
+            }
+            for w in poly.windows(2) {
+                scene_edges.push((m.transform_point3(w[0]), m.transform_point3(w[1])));
+            }
+        }
+        if masks.surface || masks.mesh_vertex {
+            if let Some(mesh) = topo.source_mesh.as_ref()
+                && let Some(pos_attr) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3())
+            {
+                if masks.mesh_vertex {
+                    for p in pos_attr.iter().step_by((pos_attr.len() / 600).max(1)) {
+                        scene_mesh_verts.push(m.transform_point3(Vec3::from_array(*p)));
+                    }
+                }
+                if masks.surface && let Some(Indices::U32(inds)) = mesh.indices() {
+                    for tri in inds.chunks_exact(3) {
+                        scene_tris.push([
+                            m.transform_point3(Vec3::from_array(pos_attr[tri[0] as usize])),
+                            m.transform_point3(Vec3::from_array(pos_attr[tri[1] as usize])),
+                            m.transform_point3(Vec3::from_array(pos_attr[tri[2] as usize])),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Visible solid/imported meshes
+    if masks.surface || masks.mesh_vertex {
+        for (_, obj, tf, topo) in solids_q.iter() {
+            if !obj.visible {
+                continue;
+            }
+            let m = tf.to_matrix();
+            if let Some(mesh) = topo.source_mesh.as_ref()
+                && let Some(pos_attr) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3())
+            {
+                if masks.mesh_vertex {
+                    for p in pos_attr.iter().step_by((pos_attr.len() / 800).max(1)) {
+                        scene_mesh_verts.push(m.transform_point3(Vec3::from_array(*p)));
+                    }
+                }
+                if masks.surface && let Some(Indices::U32(inds)) = mesh.indices() {
+                    for tri in inds.chunks_exact(3) {
+                        scene_tris.push([
+                            m.transform_point3(Vec3::from_array(pos_attr[tri[0] as usize])),
+                            m.transform_point3(Vec3::from_array(pos_attr[tri[1] as usize])),
+                            m.transform_point3(Vec3::from_array(pos_attr[tri[2] as usize])),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+
+    let grid_params = (
+        cam_state.active_grid_plane_mode(),
+        visible_grid_step_for_scale(cam_state.active_grid_view_scale()),
+    );
+    resolve_priority_snap_full(
+        cursor,
+        ray,
+        cam,
+        cam_gtf,
+        cam_fwd,
+        masks,
+        grid_params,
+        &sketch_pts,
+        &[],
+        &[],
+        &scene_verts,
+        &scene_mesh_verts,
+        &scene_edges,
+        &scene_tris,
+        &SketchPlaneSupport::None3D,
+        fallback_origin,
+    )
+}
+
 /// Interactive viewport handler for Surface Mode:
 /// - Suppresses whole-object picking when picking split/boundary edges or editing Freedom CVs
 /// - Suppresses whole-object transform gizmo during Freedom NURBS CV edit mode
@@ -3004,7 +3661,7 @@ fn surface_viewport_interaction_system(
         mut gate,
         mouse,
         keys,
-        time,
+        time: _time,
         cam_state,
         windows,
         cam_q,
@@ -3060,6 +3717,7 @@ fn surface_viewport_interaction_system(
         wb.tool,
         SurfaceToolKind::Blend
             | SurfaceToolKind::SuperSurface
+            | SurfaceToolKind::Fill
             | SurfaceToolKind::Grid
             | SurfaceToolKind::MultisectionLoft
     ) && !wb.picked_edges.is_empty();
@@ -3091,16 +3749,18 @@ fn surface_viewport_interaction_system(
         }
         wb.badges.extend(new_badges);
     } else if !in_freedom_edit {
-        // Show Gn badges on any selected parametric Blend/SuperSurface/Grid/Loft surface!
-        for (ent, obj, _, sd, _, _) in surfaces_q.iter() {
-            if !obj.selected || !obj.visible {
-                continue;
-            }
+        // Show Gn badges ONLY on the explicitly opened surface editor entity!
+        if let Some(edit_ent) = wb.editing_surface_entity
+            && let Ok((ent, obj, _, sd, _, _)) = surfaces_q.get(edit_ent)
+            && obj.visible
+        {
             let bindings: Vec<(usize, SurfaceEdgeBinding)> = match &sd.recipe {
                 SurfaceRecipe::Blend { edge_a, edge_b, .. } => {
                     vec![(0, edge_a.clone()), (1, edge_b.clone())]
                 }
-                SurfaceRecipe::SuperSurface { edges, .. } | SurfaceRecipe::Grid { edges, .. } => {
+                SurfaceRecipe::SuperSurface { edges, .. }
+                | SurfaceRecipe::Fill { edges, .. }
+                | SurfaceRecipe::Grid { edges, .. } => {
                     edges.iter().cloned().enumerate().collect()
                 }
                 SurfaceRecipe::MultisectionLoft {
@@ -3131,7 +3791,6 @@ fn surface_viewport_interaction_system(
                     }
                 }
             }
-            break;
         }
     }
 
@@ -3147,9 +3806,23 @@ fn surface_viewport_interaction_system(
     if keys.just_pressed(KeyCode::Escape) {
         if wb.tool == SurfaceToolKind::CurveOnSurface && wb.curve_on_surf.sliding {
             wb.curve_on_surf.sliding = false;
+        } else if let Some(ref mut session) = wb.freedom_edit
+            && let Some((_, orig_positions)) = session.grab_modal.take()
+        {
+            if let Ok((_, _, _, mut sd, mesh3d, mut topo)) = surfaces_q.get_mut(session.entity) {
+                for ((i, j), p) in orig_positions {
+                    sd.nurbs.set_cp_pos(i, j, p);
+                }
+                sd.sync_nurbs_cps_to_exact();
+                sd.revision = sd.revision.wrapping_add(1);
+                rebuild_surface_entity_mesh(&sd, &mesh3d.0, &mut topo, &mut meshes);
+                cache_reset.0 = true;
+            }
+            tool.snap_hover = None;
         } else if wb.loop_cut.is_some() {
             wb.loop_cut = None;
         } else if wb.freedom_edit.is_some() {
+            tool.snap_hover = None;
             wb.push_action(SurfaceAction::CancelFreedomEdit);
         } else {
             wb.clear_active_draft();
@@ -3158,13 +3831,23 @@ fn surface_viewport_interaction_system(
         redraw.write(RequestRedraw);
         return;
     }
-    if keys.just_pressed(KeyCode::Enter) && wb.has_confirmable_operation() {
-        wb.push_action(SurfaceAction::ConfirmActiveTool);
-        redraw.write(RequestRedraw);
-        return;
+    if keys.just_pressed(KeyCode::Enter) {
+        if let Some(ref mut session) = wb.freedom_edit
+            && session.grab_modal.is_some()
+        {
+            session.grab_modal = None;
+            tool.snap_hover = None;
+            redraw.write(RequestRedraw);
+            return;
+        }
+        if wb.has_confirmable_operation() {
+            wb.push_action(SurfaceAction::ConfirmActiveTool);
+            redraw.write(RequestRedraw);
+            return;
+        }
     }
 
-    // Freedom NURBS CV Edit shortcuts: Ctrl+R Loop Cut & E Extrude
+    // Freedom NURBS CV Edit shortcuts: Ctrl+R Loop Cut, E Extrude, G Grab Move (like Polyline in Sketch Mode!)
     if wb.freedom_edit.is_some() {
         if ctrl && keys.just_pressed(KeyCode::KeyR) {
             wb.push_action(SurfaceAction::FreedomToggleLoopCut);
@@ -3177,6 +3860,50 @@ fn surface_viewport_interaction_system(
             });
             redraw.write(RequestRedraw);
             return;
+        }
+        if !ctrl && keys.just_pressed(KeyCode::KeyG) && wb.loop_cut.is_none() {
+            let start_grab = if let Some(ref session) = wb.freedom_edit
+                && session.grab_modal.is_none()
+                && !session.selected_cvs.is_empty()
+                && let Ok((_, _, tf, sd, _, _)) = surfaces_q.get(session.entity)
+            {
+                let lock_mask = sd.locked_cv_mask();
+                let m = tf.to_matrix();
+                let mut sum = Vec3::ZERO;
+                let mut starts = Vec::new();
+                for &(i, j) in &session.selected_cvs {
+                    if i < sd.nurbs.num_u()
+                        && j < sd.nurbs.num_v()
+                        && !lock_mask.get(i).and_then(|r| r.get(j)).copied().unwrap_or(false)
+                    {
+                        let p = sd.nurbs.cp_pos(i, j);
+                        sum += m.transform_point3(p);
+                        starts.push(((i, j), p));
+                    }
+                }
+                if !starts.is_empty() {
+                    Some((sum / starts.len() as f32, starts))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((centroid_w, starts)) = start_grab {
+                let pre_snap = capture_snapshot_from_split_queries(
+                    &sketches_q,
+                    &surfaces_q,
+                    &planes_q,
+                    &solids_q,
+                    &tool,
+                );
+                history.push_undo_labeled(pre_snap, "Grab Move Surface CVs");
+                if let Some(ref mut session) = wb.freedom_edit {
+                    session.grab_modal = Some((centroid_w, starts));
+                }
+                redraw.write(RequestRedraw);
+                return;
+            }
         }
         if keys.just_pressed(KeyCode::Tab)
             && let Some(ref mut lc) = wb.loop_cut
@@ -3197,7 +3924,8 @@ fn surface_viewport_interaction_system(
     let win_h = win.height().max(120.0);
 
     // -------------------------------------------------------------------------
-    // EXPLICIT FREEDOM NURBS CV EDIT SESSION (3D XYZ Move Gizmo + CV selection)
+    // EXPLICIT FREEDOM NURBS CV EDIT SESSION (Polyline-style: Snapping + Box Select
+    // + Boundary Edge-Side Extrude Selection + G Modal Grab + 3D XYZ Move Gizmo)
     // -------------------------------------------------------------------------
     if wb.freedom_edit.is_some() {
         wb.hovered_edge = None;
@@ -3206,6 +3934,7 @@ fn surface_viewport_interaction_system(
 
         // 1. Interactive Ctrl+R Loop Cut preview & confirm on click
         if let Some(ref mut lc) = wb.loop_cut {
+            tool.snap_hover = None;
             if let (Some(ray), Ok((_, _, tf, sd, _, topo))) = (ray_opt, surfaces_q.get(ent))
                 && let Some((_, hit)) = raycast_surface_mesh(&ray, topo, tf)
             {
@@ -3256,64 +3985,191 @@ fn surface_viewport_interaction_system(
             return;
         }
 
-        // 2. Active 3D XYZ Gizmo Drag on selected CVs (honors Boundary Lock + Trim Lock + Shift 0.25m snap!)
+        // 1b. Active `G` Modal Grab-Move with full Sketch-Mode Polyline Snapping!
+        let active_grab = wb
+            .freedom_edit
+            .as_ref()
+            .and_then(|s| s.grab_modal.clone());
+        if let Some((origin_w, start_positions)) = active_grab {
+            if mouse.just_pressed(MouseButton::Right) {
+                if let Ok((_, _, _, mut sd, mesh3d, mut topo)) = surfaces_q.get_mut(ent) {
+                    for ((i, j), p) in start_positions {
+                        sd.nurbs.set_cp_pos(i, j, p);
+                    }
+                    sd.sync_nurbs_cps_to_exact();
+                    sd.revision = sd.revision.wrapping_add(1);
+                    rebuild_surface_entity_mesh(&sd, &mesh3d.0, &mut topo, &mut meshes);
+                    cache_reset.0 = true;
+                }
+                if let Some(ref mut s) = wb.freedom_edit {
+                    s.grab_modal = None;
+                }
+                tool.snap_hover = None;
+                redraw.write(RequestRedraw);
+                return;
+            }
+            if mouse.just_pressed(MouseButton::Left) {
+                if let Some(ref mut s) = wb.freedom_edit {
+                    s.grab_modal = None;
+                }
+                tool.snap_hover = None;
+                redraw.write(RequestRedraw);
+                return;
+            }
+            if let Some(ray) = ray_opt {
+                let moving_ids: Vec<(usize, usize)> =
+                    start_positions.iter().map(|&(ij, _)| ij).collect();
+                let snap_hit = compute_freedom_snap_hit(
+                    cursor,
+                    ray,
+                    cam,
+                    cam_gtf,
+                    cam_fwd,
+                    &cam_state,
+                    tool.snap_masks,
+                    ent,
+                    &moving_ids,
+                    origin_w,
+                    &sketches_q,
+                    &surfaces_q,
+                    &solids_q,
+                );
+                let target_world = if snap_hit.kind != SnapKind::Plane {
+                    tool.snap_hover = Some(snap_hit);
+                    snap_hit.world_pos
+                } else {
+                    tool.snap_hover = None;
+                    let mut p = snap_hit.world_pos;
+                    if shift {
+                        let d = p - origin_w;
+                        p = origin_w
+                            + Vec3::new(
+                                (d.x / 0.25).round() * 0.25,
+                                (d.y / 0.25).round() * 0.25,
+                                (d.z / 0.25).round() * 0.25,
+                            );
+                    }
+                    p
+                };
+                let delta_world = target_world - origin_w;
+                if let Ok((_, _, tf, mut sd, mesh3d, mut topo)) = surfaces_q.get_mut(ent) {
+                    let delta_local = tf.to_matrix().inverse().transform_vector3(delta_world);
+                    let lock_mask = sd.locked_cv_mask();
+                    let mut moved_any = false;
+                    for &((i, j), start_p) in &start_positions {
+                        if lock_mask.get(i).and_then(|r| r.get(j)).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        sd.nurbs.set_cp_pos(i, j, start_p + delta_local);
+                        moved_any = true;
+                    }
+                    if moved_any {
+                        sd.sync_nurbs_cps_to_exact();
+                        sd.revision = sd.revision.wrapping_add(1);
+                        rebuild_surface_entity_mesh(&sd, &mesh3d.0, &mut topo, &mut meshes);
+                        cache_reset.0 = true;
+                        redraw.write(RequestRedraw);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2. Active 3D XYZ Gizmo Drag on selected CVs (with full Polyline Snapping!)
         let active_drag = wb
             .freedom_edit
             .as_ref()
             .and_then(|s| s.gizmo_drag.clone());
         if let Some(drag) = active_drag {
             if mouse.pressed(MouseButton::Left) {
-                if let (Some(ray), Ok((_, _, tf, mut sd, mesh3d, mut topo))) =
-                    (ray_opt, surfaces_q.get_mut(ent))
-                {
-                    let delta_world_opt = if let Some(axis_dir) = cv_gizmo_axis_vec(drag.axis) {
-                        let s_now = ray_closest_axis_param(&ray, drag.origin_world, axis_dir);
-                        let mut dist = s_now - drag.start_axis_param;
-                        if shift {
-                            dist = (dist / 0.25).round() * 0.25;
+                if let Some(ray) = ray_opt {
+                    let moving_ids: Vec<(usize, usize)> =
+                        drag.start_positions.iter().map(|&(ij, _)| ij).collect();
+                    let snap_opt = if tool.snap_masks.any_active() {
+                        let sh = compute_freedom_snap_hit(
+                            cursor,
+                            ray,
+                            cam,
+                            cam_gtf,
+                            cam_fwd,
+                            &cam_state,
+                            tool.snap_masks,
+                            ent,
+                            &moving_ids,
+                            drag.origin_world,
+                            &sketches_q,
+                            &surfaces_q,
+                            &solids_q,
+                        );
+                        if sh.kind != SnapKind::Plane {
+                            tool.snap_hover = Some(sh);
+                            Some(sh)
+                        } else {
+                            tool.snap_hover = None;
+                            None
                         }
-                        Some(axis_dir * dist)
                     } else {
-                        let denom = ray.direction.dot(drag.drag_plane_normal);
-                        if denom.abs() > 1e-4 {
-                            let t = (drag.origin_world - ray.origin).dot(drag.drag_plane_normal)
-                                / denom;
-                            if t > 0.0 {
-                                let mut d = (ray.origin + ray.direction * t) - drag.start_hit;
-                                if shift {
-                                    d = Vec3::new(
-                                        (d.x / 0.25).round() * 0.25,
-                                        (d.y / 0.25).round() * 0.25,
-                                        (d.z / 0.25).round() * 0.25,
-                                    );
+                        tool.snap_hover = None;
+                        None
+                    };
+
+                    if let Ok((_, _, tf, mut sd, mesh3d, mut topo)) = surfaces_q.get_mut(ent) {
+                        let delta_world_opt = if let Some(axis_dir) = cv_gizmo_axis_vec(drag.axis) {
+                            let mut dist = if let Some(sh) = snap_opt {
+                                (sh.world_pos - drag.origin_world).dot(axis_dir)
+                            } else {
+                                let s_now = ray_closest_axis_param(&ray, drag.origin_world, axis_dir);
+                                s_now - drag.start_axis_param
+                            };
+                            if shift && snap_opt.is_none() {
+                                dist = (dist / 0.25).round() * 0.25;
+                            }
+                            Some(axis_dir * dist)
+                        } else if let Some(sh) = snap_opt {
+                            Some(sh.world_pos - drag.origin_world)
+                        } else {
+                            let denom = ray.direction.dot(drag.drag_plane_normal);
+                            if denom.abs() > 1e-4 {
+                                let t = (drag.origin_world - ray.origin)
+                                    .dot(drag.drag_plane_normal)
+                                    / denom;
+                                if t > 0.0 {
+                                    let mut d = (ray.origin + ray.direction * t) - drag.start_hit;
+                                    if shift {
+                                        d = Vec3::new(
+                                            (d.x / 0.25).round() * 0.25,
+                                            (d.y / 0.25).round() * 0.25,
+                                            (d.z / 0.25).round() * 0.25,
+                                        );
+                                    }
+                                    Some(d)
+                                } else {
+                                    None
                                 }
-                                Some(d)
                             } else {
                                 None
                             }
-                        } else {
-                            None
-                        }
-                    };
+                        };
 
-                    if let Some(delta_world) = delta_world_opt {
-                        let delta_local = tf.to_matrix().inverse().transform_vector3(delta_world);
-                        let lock_mask = sd.locked_cv_mask();
-                        let mut moved_any = false;
-                        for &((i, j), start_p) in &drag.start_positions {
-                            if lock_mask.get(i).and_then(|r| r.get(j)).copied().unwrap_or(false) {
-                                continue;
+                        if let Some(delta_world) = delta_world_opt {
+                            let delta_local = tf.to_matrix().inverse().transform_vector3(delta_world);
+                            let lock_mask = sd.locked_cv_mask();
+                            let mut moved_any = false;
+                            for &((i, j), start_p) in &drag.start_positions {
+                                if lock_mask.get(i).and_then(|r| r.get(j)).copied().unwrap_or(false) {
+                                    continue;
+                                }
+                                sd.nurbs.set_cp_pos(i, j, start_p + delta_local);
+                                moved_any = true;
                             }
-                            sd.nurbs.set_cp_pos(i, j, start_p + delta_local);
-                            moved_any = true;
-                        }
-                        if moved_any {
-                            // Sync directly into preserved trimmed Variational surface (keeps split/N-sided boundary intact!)
-                            sd.sync_nurbs_cps_to_exact();
-                            sd.revision = sd.revision.wrapping_add(1);
-                            rebuild_surface_entity_mesh(&sd, &mesh3d.0, &mut topo, &mut meshes);
-                            cache_reset.0 = true;
-                            redraw.write(RequestRedraw);
+                            if moved_any {
+                                // Sync directly into preserved trimmed Variational surface (keeps split/N-sided boundary intact!)
+                                sd.sync_nurbs_cps_to_exact();
+                                sd.revision = sd.revision.wrapping_add(1);
+                                rebuild_surface_entity_mesh(&sd, &mesh3d.0, &mut topo, &mut meshes);
+                                cache_reset.0 = true;
+                                redraw.write(RequestRedraw);
+                            }
                         }
                     }
                 }
@@ -3321,12 +4177,72 @@ fn surface_viewport_interaction_system(
                 if let Some(ref mut s) = wb.freedom_edit {
                     s.gizmo_drag = None;
                 }
+                tool.snap_hover = None;
                 redraw.write(RequestRedraw);
             }
             return;
         }
 
-        // 3. Compute CV Gizmo centroid & hover axis when movable CVs are selected
+        // 2b. Active Box Selection Marquee Drag (just like Polyline in Sketch Mode!)
+        let active_box = wb
+            .freedom_edit
+            .as_ref()
+            .and_then(|s| s.box_select_start);
+        if let Some(start_px) = active_box {
+            if mouse.pressed(MouseButton::Left) {
+                if let Some(ref mut s) = wb.freedom_edit {
+                    s.box_select_current = Some(cursor);
+                }
+                redraw.write(RequestRedraw);
+            } else {
+                let end_px = cursor;
+                let dragged = start_px.distance(end_px) > 5.0;
+                if let Ok((_, _, tf, sd, _, _)) = surfaces_q.get(ent)
+                    && let Some(ref mut session) = wb.freedom_edit
+                {
+                    session.box_select_start = None;
+                    session.box_select_current = None;
+                    if dragged {
+                        let min_x = start_px.x.min(end_px.x);
+                        let max_x = start_px.x.max(end_px.x);
+                        let min_y = start_px.y.min(end_px.y);
+                        let max_y = start_px.y.max(end_px.y);
+                        let m = tf.to_matrix();
+                        let lock_mask = sd.locked_cv_mask();
+                        if !shift {
+                            session.selected_cvs.clear();
+                            session.selected_extrude_side = None;
+                        }
+                        for i in 0..sd.nurbs.num_u() {
+                            for j in 0..sd.nurbs.num_v() {
+                                if lock_mask.get(i).and_then(|r| r.get(j)).copied().unwrap_or(false) {
+                                    continue;
+                                }
+                                let wp = m.transform_point3(sd.nurbs.cp_pos(i, j));
+                                if let Some(sp) = project_world_to_screen(cam, cam_gtf, wp)
+                                    && sp.x >= min_x
+                                    && sp.x <= max_x
+                                    && sp.y >= min_y
+                                    && sp.y <= max_y
+                                    && !session.selected_cvs.contains(&(i, j))
+                                {
+                                    session.selected_cvs.push((i, j));
+                                }
+                            }
+                        }
+                    } else if !shift {
+                        session.selected_cvs.clear();
+                        session.selected_extrude_side = None;
+                        session.gizmo_hover = None;
+                    }
+                }
+                redraw.write(RequestRedraw);
+            }
+            return;
+        }
+
+        // 3. Compute CV Gizmo centroid, hover axis, and hovered U0/U1/V0/V1 boundary edge
+        tool.snap_hover = None;
         let mut gizmo_origin_world: Option<Vec3> = None;
         if let Ok((_, _, tf, sd, _, _)) = surfaces_q.get(ent)
             && let Some(ref mut session) = wb.freedom_edit
@@ -3373,9 +4289,19 @@ fn surface_viewport_interaction_system(
             } else if session.gizmo_hover.is_some() {
                 session.gizmo_hover = None;
             }
+
+            let next_edge_hov = if session.gizmo_hover.is_none() {
+                pick_freedom_boundary_side(cursor, &sd.nurbs, tf, cam, cam_gtf, 10.0)
+            } else {
+                None
+            };
+            if next_edge_hov != session.hovered_boundary_side {
+                session.hovered_boundary_side = next_edge_hov;
+                redraw.write(RequestRedraw);
+            }
         }
 
-        // 4. Left Click: start 3D XYZ Gizmo drag if hovering an axis/center, else pick CV
+        // 4. Left Click: start 3D XYZ Gizmo drag -> else pick CV -> else pick Boundary Edge Side -> else start Box Selection!
         if mouse.just_pressed(MouseButton::Left) {
             let gizmo_start_info = if let Some(ref session) = wb.freedom_edit
                 && let (Some(axis), Some(origin_w), Some(ray)) =
@@ -3439,9 +4365,9 @@ fn surface_viewport_interaction_system(
             if let Ok((_, _, tf, sd, _, _)) = surfaces_q.get(ent)
                 && let Some(ref mut session) = wb.freedom_edit
             {
-                // Pick nearest Control Vertex within 12 px
+                // First try picking nearest Control Vertex within 11 px
                 let m = tf.to_matrix();
-                let mut best_d = 12.0_f32;
+                let mut best_d = 11.0_f32;
                 let mut hit_cv: Option<(usize, usize)> = None;
                 for i in 0..sd.nurbs.num_u() {
                     for j in 0..sd.nurbs.num_v() {
@@ -3469,11 +4395,17 @@ fn surface_viewport_interaction_system(
                         }
                     } else {
                         session.selected_cvs = vec![ij];
+                        session.selected_extrude_side = None;
                     }
                     redraw.write(RequestRedraw);
-                } else if !shift && !session.selected_cvs.is_empty() {
-                    session.selected_cvs.clear();
-                    session.gizmo_hover = None;
+                } else if let Some(side) = session.hovered_boundary_side {
+                    // Clicked directly on a U0/U1/V0/V1 boundary edge -> select that side for Extrude (E)!
+                    wb.push_action(SurfaceAction::FreedomSelectBoundarySide(side));
+                    redraw.write(RequestRedraw);
+                } else {
+                    // Empty space click/drag -> Box Selection Marquee!
+                    session.box_select_start = Some(cursor);
+                    session.box_select_current = Some(cursor);
                     redraw.write(RequestRedraw);
                 }
             }
@@ -3484,6 +4416,7 @@ fn surface_viewport_interaction_system(
     match wb.tool {
         SurfaceToolKind::Blend
         | SurfaceToolKind::SuperSurface
+        | SurfaceToolKind::Fill
         | SurfaceToolKind::Stretch
         | SurfaceToolKind::MultisectionLoft
         | SurfaceToolKind::Grid
@@ -3503,6 +4436,7 @@ fn surface_viewport_interaction_system(
                 let effective_slot = if matches!(
                     wb.tool,
                     SurfaceToolKind::SuperSurface
+                        | SurfaceToolKind::Fill
                         | SurfaceToolKind::Grid
                         | SurfaceToolKind::MultisectionLoft
                 ) {
@@ -3895,40 +4829,130 @@ fn surface_viewport_interaction_system(
                 }
             }
         }
-        SurfaceToolKind::Select | SurfaceToolKind::FreedomNurbs => {
+        SurfaceToolKind::CurveOnSurfaceDatum => {
             wb.hovered_edge = None;
             wb.hovered_edge_screen = None;
-            // Double-click any Freedom NURBS / Stitched surface in viewport to enter explicit CV Edit mode!
             if mouse.just_pressed(MouseButton::Left)
                 && let Some(ray) = ray_opt
             {
-                let mut best_surf: Option<(f32, Entity)> = None;
-                for (ent, obj, tf, sd, _, topo) in surfaces_q.iter() {
-                    if !obj.visible || sd.recipe.is_parametric() {
+                let mut best_surf: Option<(f32, Entity, String)> = None;
+                for (ent, obj, tf, _, _, topo) in surfaces_q.iter() {
+                    if !obj.visible {
                         continue;
                     }
                     if let Some((t, _)) = raycast_surface_mesh(&ray, topo, tf)
                         && best_surf.as_ref().is_none_or(|b| t < b.0)
                     {
-                        best_surf = Some((t, ent));
+                        best_surf = Some((t, ent, obj.name.clone()));
                     }
                 }
-                let now = time.elapsed_secs_f64();
-                if let Some((_, hit_e)) = best_surf {
-                    if let Some((prev_e, prev_t)) = wb.last_click_surface
-                        && prev_e == hit_e
-                        && (now - prev_t) <= 0.38
-                    {
-                        wb.last_click_surface = None;
-                        wb.push_action(SurfaceAction::EnterFreedomEdit(hit_e));
-                        redraw.write(RequestRedraw);
-                    } else {
-                        wb.last_click_surface = Some((hit_e, now));
+                let mut best_plane: Option<(f32, Entity, String)> = None;
+                for (ent, obj, _, dp) in planes_q.iter() {
+                    if !obj.visible {
+                        continue;
                     }
-                } else {
-                    wb.last_click_surface = None;
+                    let (orig, rot) = dp.effective_frame();
+                    let n = rot * Vec3::Z;
+                    let denom = ray.direction.dot(n);
+                    if denom.abs() > 1e-4 {
+                        let t = (orig - ray.origin).dot(n) / denom;
+                        if t > 0.0 {
+                            let hit_p = ray.origin + ray.direction * t;
+                            let local = rot.inverse() * (hit_p - orig);
+                            let hw = (dp.size[0] * 0.5 * 1.15).max(0.5);
+                            let hh = (dp.size[1] * 0.5 * 1.15).max(0.5);
+                            if local.x.abs() <= hw
+                                && local.y.abs() <= hh
+                                && best_plane.as_ref().is_none_or(|b| t < b.0)
+                            {
+                                best_plane = Some((t, ent, obj.name.clone()));
+                            }
+                        }
+                    }
+                }
+
+                // Prefer picking whichever slot is still empty; otherwise pick the closer hit!
+                let pick_plane = match (&best_surf, &best_plane) {
+                    (None, Some(_)) => true,
+                    (Some(_), None) => false,
+                    (Some((ts, _, _)), Some((tp, _, _))) => {
+                        if wb.datum_curve_on_surf.target_surface.is_some()
+                            && wb.datum_curve_on_surf.target_plane.is_none()
+                        {
+                            true
+                        } else if wb.datum_curve_on_surf.target_surface.is_none()
+                            && wb.datum_curve_on_surf.target_plane.is_some()
+                        {
+                            false
+                        } else {
+                            tp < ts
+                        }
+                    }
+                    (None, None) => false,
+                };
+
+                let mut changed = false;
+                if pick_plane {
+                    if let Some((_, ent, nm)) = best_plane {
+                        wb.datum_curve_on_surf.target_plane = Some(ent);
+                        wb.datum_curve_on_surf.target_plane_name = nm.clone();
+                        changed = true;
+                        if wb.datum_curve_on_surf.target_surface.is_none() {
+                            tool.push_toast(
+                                format!("Datum Plane: {nm} — now click a Surface intersecting it"),
+                                ShredderAccent::Blue,
+                            );
+                        }
+                    }
+                } else if let Some((_, ent, nm)) = best_surf {
+                    wb.datum_curve_on_surf.target_surface = Some(ent);
+                    wb.datum_curve_on_surf.target_surface_name = nm.clone();
+                    changed = true;
+                    if wb.datum_curve_on_surf.target_plane.is_none() {
+                        tool.push_toast(
+                            format!("Surface: {nm} — now click a Datum Plane passing through it"),
+                            ShredderAccent::Blue,
+                        );
+                    }
+                }
+
+                if changed {
+                    wb.datum_curve_on_surf.preview_curves.clear();
+                    if let (Some(se), Some(pe)) = (
+                        wb.datum_curve_on_surf.target_surface,
+                        wb.datum_curve_on_surf.target_plane,
+                    ) && let (Ok((_, _, stf, ssd, _, _)), Ok((_, _, _, dp))) =
+                        (surfaces_q.get(se), planes_q.get(pe))
+                    {
+                        let (orig, rot) = dp.effective_frame();
+                        let curves =
+                            intersect_cad_surface_with_plane(&ssd, stf, orig, rot * Vec3::Z);
+                        let n_curves = curves.len();
+                        wb.datum_curve_on_surf.preview_curves = curves;
+                        if n_curves > 0 {
+                            tool.push_toast(
+                                format!(
+                                    "Found {n_curves} intersection curve(s) — press Enter or Confirm to create Sketch on Datum Plane"
+                                ),
+                                ShredderAccent::Green,
+                            );
+                        } else {
+                            tool.push_toast(
+                                "Datum Plane does not intersect the selected surface",
+                                ShredderAccent::Red,
+                            );
+                        }
+                    }
+                    redraw.write(RequestRedraw);
                 }
             }
+        }
+        SurfaceToolKind::Select | SurfaceToolKind::FreedomNurbs => {
+            // Clicking or double-clicking any surface in Surface Mode ONLY selects it — editing
+            // is ONLY entered explicitly via right-click -> "Edit in Surface Mode"!
+            wb.hovered_edge = None;
+            wb.hovered_edge_screen = None;
+            wb.last_click_surface = None;
         }
     }
 }
@@ -4556,10 +5580,55 @@ fn draw_surface_workbench_gizmos_system(
             draw_cv_screen_circle(&mut gizmos, origin, cam_right, cam_up, px_w * 8.0, c_col);
         }
 
+        // Highlight selectable U0/U1/V0/V1 boundary edges so the user can clearly see & pick which edge side to Extrude!
+        for side in SurfaceBoundarySide::ALL {
+            let is_selected_side = session.selected_extrude_side == Some(side);
+            let is_hovered_side = session.hovered_boundary_side == Some(side);
+            if is_selected_side || is_hovered_side {
+                let poly = freedom_boundary_polyline(&sd.nurbs, side, 28);
+                let col = if is_selected_side {
+                    Color::srgb(1.0, 0.72, 0.14)
+                } else {
+                    Color::srgb(0.24, 0.90, 1.0)
+                };
+                let eps = (cam_state.distance * 0.0018).clamp(0.002, 0.014);
+                for w in poly.windows(2) {
+                    let a = m.transform_point3(w[0]);
+                    let b = m.transform_point3(w[1]);
+                    gizmos.line(a, b, col);
+                    gizmos.line(a + cam_right * eps, b + cam_right * eps, col.with_alpha(0.65));
+                    gizmos.line(a + cam_up * eps, b + cam_up * eps, col.with_alpha(0.65));
+                }
+            }
+        }
+
         if let Some(ref lc) = wb.loop_cut {
             let cut_col = Color::srgb(0.95, 0.14, 0.78);
             for w in lc.curve_pts.windows(2) {
                 gizmos.line(m.transform_point3(w[0]), m.transform_point3(w[1]), cut_col);
+            }
+        }
+    }
+
+    // 7b. Curve on Surface using Datum Plane glowing intersection preview
+    if wb.tool == SurfaceToolKind::CurveOnSurfaceDatum
+        && !wb.datum_curve_on_surf.preview_curves.is_empty()
+    {
+        let main_col = Color::srgb(0.18, 0.94, 0.72);
+        let halo_col = Color::srgba(0.98, 0.24, 0.80, 0.65);
+        let halo_eps = (cam_state.distance * 0.0016).clamp(0.0018, 0.012);
+        for curve in &wb.datum_curve_on_surf.preview_curves {
+            if curve.len() < 2 {
+                continue;
+            }
+            for w in curve.windows(2) {
+                gizmos.line(w[0], w[1], main_col);
+                gizmos.line(w[0] + cam_right * halo_eps, w[1] + cam_right * halo_eps, halo_col);
+                gizmos.line(w[0] + cam_up * halo_eps, w[1] + cam_up * halo_eps, halo_col);
+            }
+            if let (Some(&p0), Some(&p1)) = (curve.first(), curve.last()) {
+                gizmos.sphere(Isometry3d::from_translation(p0), cv_r * 1.25, main_col);
+                gizmos.sphere(Isometry3d::from_translation(p1), cv_r * 1.25, main_col);
             }
         }
     }

@@ -295,6 +295,7 @@ pub fn render_viewport_toolbar(
         .fixed_pos(left_origin)
         .default_size(vec2(left_cluster_w, left_cluster_h))
         .show(ctx, |ui| {
+            ui.set_max_size(vec2(left_cluster_w, left_cluster_h));
             ui.allocate_ui_with_layout(
                 vec2(left_cluster_w, left_cluster_h),
                 Layout::left_to_right(Align::Center),
@@ -486,7 +487,8 @@ pub fn render_viewport_toolbar(
             );
         });
 
-    let right_area_w = avail_right;
+    let right_area_w =
+        actual_cube_d + if two_row_cols > 0 { cube_gap + rows_total_w } else { 0.0 };
     let right_origin_x = (bar_rect.right() - right_pad - right_area_w)
         .max(left_origin.x + left_cluster_w + center_gap);
     egui::Area::new("shredder_viewport_toolbar_right".into())
@@ -494,6 +496,7 @@ pub fn render_viewport_toolbar(
         .fixed_pos(pos2(right_origin_x, bar_rect.top()))
         .default_size(vec2(right_area_w, band_h))
         .show(ctx, |ui| {
+            ui.set_max_size(vec2(right_area_w, band_h));
             ui.allocate_ui_with_layout(
                 vec2(right_area_w, band_h),
                 Layout::right_to_left(Align::Min),

@@ -261,6 +261,8 @@ pub struct ViewportDisplayState {
     pub show_wireframe_edges: bool,
     pub show_boundary_edges: bool,
     pub show_vertices: bool,
+    /// When true (Zen Mode option), hides both the infinite ground/workplane grid and 3D axis gizmos.
+    pub hide_grid_and_axes: bool,
 }
 
 impl Default for ViewportDisplayState {
@@ -270,6 +272,7 @@ impl Default for ViewportDisplayState {
             show_wireframe_edges: false,
             show_boundary_edges: true,
             show_vertices: false,
+            hide_grid_and_axes: false,
         }
     }
 }
@@ -1008,32 +1011,8 @@ fn handle_viewport_navigation(
         .unwrap_or(false);
 
     if !egui_wants_kbd {
-        let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        if keys.just_pressed(KeyCode::Numpad1) || keys.just_pressed(KeyCode::Digit1) {
-            cam_state.snap_to(if ctrl {
-                ViewPreset::Back
-            } else {
-                ViewPreset::Front
-            });
-        }
-        if keys.just_pressed(KeyCode::Numpad3) || keys.just_pressed(KeyCode::Digit3) {
-            cam_state.snap_to(if ctrl {
-                ViewPreset::Left
-            } else {
-                ViewPreset::Right
-            });
-        }
-        if keys.just_pressed(KeyCode::Numpad7) || keys.just_pressed(KeyCode::Digit7) {
-            cam_state.snap_to(if ctrl {
-                ViewPreset::Bottom
-            } else {
-                ViewPreset::Top
-            });
-        }
-        if keys.just_pressed(KeyCode::Numpad5) || keys.just_pressed(KeyCode::Digit5) {
-            cam_state.orthographic = !cam_state.orthographic;
-        }
-        if keys.just_pressed(KeyCode::Home) || keys.just_pressed(KeyCode::NumpadDecimal) {
+        // Number keys are intentionally NOT bound to camera views so direct numeric entry never hijacks the camera.
+        if keys.just_pressed(KeyCode::Home) {
             cam_state.frame_cube();
         }
     }
@@ -1227,9 +1206,10 @@ fn sync_infinite_grid_and_theme(
         ),
     >,
     mut grid_query: Query<
-        (&mut Transform, &MeshMaterial3d<ThinGridMaterial>),
+        (&mut Transform, &MeshMaterial3d<ThinGridMaterial>, &mut Visibility),
         (With<InfiniteGridPlane>, Without<HdriBackdropTag>),
     >,
+    display: Res<ViewportDisplayState>,
     mut backdrop_query: Query<
         (&mut Transform, &MeshMaterial3d<HdriBackdropMaterial>, &mut Visibility),
         (With<HdriBackdropTag>, Without<InfiniteGridPlane>),
@@ -1388,7 +1368,18 @@ fn sync_infinite_grid_and_theme(
         (cp, rgb)
     };
 
-    for (mut tf, mat_handle) in &mut grid_query {
+    for (mut tf, mat_handle, mut grid_vis) in &mut grid_query {
+        let target_grid_vis = if display.hide_grid_and_axes {
+            Visibility::Hidden
+        } else {
+            Visibility::Visible
+        };
+        if *grid_vis != target_grid_vis {
+            *grid_vis = target_grid_vis;
+        }
+        if display.hide_grid_and_axes {
+            continue;
+        }
         let next_scale = Vec3::new(plane_size, 1.0, plane_size);
         if tf.translation != next_pos {
             tf.translation = next_pos;
@@ -1420,8 +1411,12 @@ fn draw_axis_gizmos(
     mut gizmos: Gizmos,
     cam_state: Res<ViewportCameraState>,
     theme: Res<ShredderThemeState>,
+    display: Res<ViewportDisplayState>,
     hdri: Option<Res<GlobalHdriState>>,
 ) {
+    if display.hide_grid_and_axes {
+        return;
+    }
     let plane_mode = cam_state.active_grid_plane_mode();
     let view_scale = cam_state.active_grid_view_scale();
     let half = (view_scale * 4.5).max(0.002);

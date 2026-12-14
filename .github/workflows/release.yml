@@ -43,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ pkg-config libx11-dev libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y g++ pkg-config libx11-dev libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libxkbcommon-dev libdbus-1-dev
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,7 +52,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Run unit tests
+        run: cargo test --release --locked --target ${{ matrix.target }}
 
       - name: Package artifact (Windows)
         if: runner.os == 'Windows'
@@ -63,25 +66,128 @@ jobs:
           if (Test-Path "assets") { Copy-Item -Recurse "assets" "dist/assets" }
           Compress-Archive -Path dist/* -DestinationPath "${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip"
 
-      - name: Package artifact (Linux)
+      - name: Package artifacts (Linux tarball & .deb)
         if: runner.os == 'Linux'
         run: |
+          APP_ID="io.github.shredder_software.Shredder"
+          PKG_VERSION=$(grep -m1 '^version =' Cargo.toml | cut -d'"' -f2)
+
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
           if [ -d "assets" ]; then cp -r assets dist/assets; fi
+          cp packaging/linux/install.sh dist/install.sh
+          chmod +x dist/install.sh
+          cp "packaging/linux/${APP_ID}.desktop" dist/
+          cp "packaging/linux/${APP_ID}.metainfo.xml" dist/
+          cp "packaging/linux/${APP_ID}.xml" dist/
+          cp "packaging/linux/${APP_ID}.png" dist/
           tar -czvf "${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.tar.gz" -C dist .
 
-      - name: Upload build artifact
+          rm -rf deb_root
+          install -Dm755 "target/${{ matrix.target }}/release/${{ matrix.bin }}" deb_root/usr/bin/shredder
+          if [ -d "assets" ]; then
+            mkdir -p deb_root/usr/share/shredder
+            cp -r assets deb_root/usr/share/shredder/assets
+          fi
+          install -Dm644 "packaging/linux/${APP_ID}.desktop" "deb_root/usr/share/applications/${APP_ID}.desktop"
+          install -Dm644 "packaging/linux/${APP_ID}.metainfo.xml" "deb_root/usr/share/metainfo/${APP_ID}.metainfo.xml"
+          install -Dm644 "packaging/linux/${APP_ID}.xml" "deb_root/usr/share/mime/packages/${APP_ID}.xml"
+          install -Dm644 "packaging/linux/${APP_ID}.png" "deb_root/usr/share/icons/hicolor/256x256/apps/${APP_ID}.png"
+          mkdir -p deb_root/DEBIAN
+          cat > deb_root/DEBIAN/control <<EOF
+          Package: shredder
+          Version: ${PKG_VERSION}
+          Section: graphics
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Shredder Software <https://github.com/shredder-software/Shredder>
+          Depends: libasound2t64 | libasound2, libc6, libdbus-1-3, libgcc-s1, libstdc++6, libudev1, libvulkan1, libwayland-client0, libx11-6, libxkbcommon0, libxkbcommon-x11-0, xdg-desktop-portal
+          Description: Native GPU-accelerated 3D CAD, Parametric Sketching & Class-A NURBS Modeler
+           SHREDDER is a native, GPU-accelerated 3D CAD, parametric sketching, and Class-A
+           NURBS surface modeling application built in pure Rust.
+          EOF
+          dpkg-deb --build --root-owner-group deb_root "${{ env.APP_NAME }}_${PKG_VERSION}_amd64.deb"
+
+      - name: Upload build artifact (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_NAME }}-${{ matrix.target }}
+          path: ${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip
+
+      - name: Upload build artifacts (Linux)
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.APP_NAME }}-${{ matrix.target }}
           path: |
-            ${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip
             ${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.tar.gz
+            *.deb
+
+  build_flatpak:
+    name: Build (Flatpak)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      options: --privileged
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain for cargo vendor
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Vendor Cargo crates for offline Flatpak build
+        run: |
+          mkdir -p .cargo
+          cargo vendor --locked vendor > .cargo/config.toml
+
+      - name: Build Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: ${{ env.APP_NAME }}-${{ env.VERSION }}-x86_64.flatpak
+          manifest-path: packaging/flatpak/io.github.shredder_software.Shredder.yml
+          cache: true
+
+      - name: Upload Flatpak artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_NAME }}-flatpak-x86_64
+          path: ${{ env.APP_NAME }}-${{ env.VERSION }}-x86_64.flatpak
+
+  build_arch:
+    name: Build (Arch Linux)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build Arch Linux package (.pkg.tar.zst)
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/workspace" -w /workspace archlinux:latest bash -euo pipefail -c '
+            pacman -Syu --noconfirm base-devel rust pkgconf alsa-lib dbus hicolor-icon-theme libx11 libxkbcommon libxkbcommon-x11 systemd-libs vulkan-icd-loader wayland xdg-desktop-portal
+            useradd -m builder
+            chown -R builder:builder /workspace
+            su builder -c "
+              set -euo pipefail
+              export CARGO_TARGET_DIR=/workspace/target-arch
+              cd /workspace/packaging/arch
+              makepkg -f --noconfirm
+              mv ./*.pkg.tar.zst /workspace/
+            "
+          '
+
+      - name: Upload Arch package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_NAME }}-arch-x86_64
+          path: '*.pkg.tar.zst'
 
   release:
     name: Create Release
-    needs: build
+    needs: [build, build_flatpak, build_arch]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:

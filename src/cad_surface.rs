@@ -27,8 +27,9 @@ use crate::cad_sketch::{
 use crate::class_a_kernel::{
     BezierSurface, BlendSurfaceSpec, DVec2, DVec3, EdgeRibbonSpec, ExactNurbsCurve, ExtrudeSpec,
     GridSurfaceSpec, KernelContinuity, NSidedPatch, NSidedPatchSpec, RevolveSpec, StretchFillMode,
-    SweepSpec, VariationalBSplineSurface, interpolate_bspline_grid_f64, order_and_orient_edge_loop,
-    refit_variational_edge_to_curve, solve_gordon_surface_kernel, solve_multisection_loft_kernel,
+    SweepSpec, VariationalBSplineSurface, extract_variational_surface_plane_intersections,
+    interpolate_bspline_grid_f64, order_and_orient_edge_loop, refit_variational_edge_to_curve,
+    solve_freecad_filling_kernel, solve_gordon_surface_kernel, solve_multisection_loft_kernel,
     solve_stretch_surface_kernel, solve_variational_nsided_surface, solve_variational_quad_surface,
     split_variational_surface_by_signed_distance, surface_mesh_to_bevy_mesh,
     tessellate_bezier_surface, tessellate_nsided_patch, tessellate_uv_surface,
@@ -339,6 +340,29 @@ pub enum SurfaceRecipe {
         fairness: f32,
         flatness: f32,
     },
+    /// 1:1 FreeCAD `"Surface::Filling"` (`BRepFill_Filling` / `GeomPlate_BuildPlateSurface`)
+    /// thin-plate filling surface with Boundary Edges, Non-Boundary Guide Rails, and Guide Points.
+    Fill {
+        edges: Vec<SurfaceEdgeBinding>,
+        guide_rails: Vec<SurfaceEdgeSource>,
+        /// Per-guide-rail influence in `0.0..=1.0` (0.0 = ignored, 1.0 = exact touch).
+        #[serde(default)]
+        guide_rail_influences: Vec<f32>,
+        guide_points: Vec<GuidePointRef>,
+        /// Plate surface polynomial degree (FreeCAD default `3`).
+        #[serde(default = "default_fill_degree")]
+        degree: u8,
+        /// Curve discretization points per boundary/guide curve (FreeCAD default `20`).
+        #[serde(default = "default_fill_nb_pts")]
+        nb_pts_on_cur: u8,
+        /// Iterative plate refinement passes (FreeCAD default `3`).
+        #[serde(default = "default_fill_nb_iter")]
+        nb_iter: u8,
+        /// Anisotropic UV scaling option matching FreeCAD's `Anisotropy` checkbox.
+        #[serde(default)]
+        anisotropy: bool,
+        align: bool,
+    },
     /// True Gordon Surface Grid supporting 2+ U-curves, 1..N V-rails, 4 boundaries, and M×N networks.
     Grid {
         edges: Vec<SurfaceEdgeBinding>,
@@ -425,11 +449,24 @@ impl Default for SurfaceRecipe {
     }
 }
 
+fn default_fill_degree() -> u8 {
+    3
+}
+
+fn default_fill_nb_pts() -> u8 {
+    20
+}
+
+fn default_fill_nb_iter() -> u8 {
+    3
+}
+
 impl SurfaceRecipe {
     pub fn kind_label(&self) -> &'static str {
         match self {
             Self::Blend { .. } => "Blend Surface",
             Self::SuperSurface { .. } => "SuperSurface",
+            Self::Fill { .. } => "Fill Surface",
             Self::Grid { .. } => "Gordon Grid",
             Self::Stretch { .. } => "Stretch Surface",
             Self::MultisectionLoft { .. } => "Multisection Loft",
@@ -479,6 +516,12 @@ impl SurfaceRecipe {
                 }
             }
             Self::SuperSurface {
+                edges,
+                guide_rails,
+                guide_points,
+                ..
+            }
+            | Self::Fill {
                 edges,
                 guide_rails,
                 guide_points,
@@ -545,6 +588,9 @@ impl SurfaceRecipe {
                 }
             }
             Self::SuperSurface {
+                edges, guide_rails, ..
+            }
+            | Self::Fill {
                 edges, guide_rails, ..
             }
             | Self::Grid {
@@ -3989,36 +4035,22 @@ pub fn solve_grid_surface(
             return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
         }
 
-        // Standard 4-sided quad: use exact Gordon Boolean Sum (pure Coons when 2x2) when no
-        // higher continuity/points override, or variational quad when G1..G5/weighted rails active!
+        // Always solve 4-sided Gordon Grid through the FreeCAD CurvesWB / TiGL Gordon kernel
+        // with boundary-locked interior displacement so edge-follow contact NEVER drifts when
+        // guide rails, guide points, or continuity ribbons are added!
         let extra_refs: Vec<(&ExactNurbsCurve, f64)> =
             extra_rails.iter().map(|(c, inf)| (c, *inf)).collect();
         let any_cont = ribbons.iter().any(|r| r.continuity.order() >= 1);
-        let var_surf = if any_cont || !extra_refs.is_empty() || !pt_targets.is_empty() {
-            solve_variational_quad_surface(
-                u0,
-                u1,
-                v0,
-                v1,
-                &ribbons,
-                &extra_refs,
-                &pt_targets,
-                fair,
-                0.25,
-                DVec3::ZERO,
-            )
-        } else {
-            solve_gordon_surface_kernel(
-                &[u0, u1],
-                &[0.0, 1.0],
-                &[v0, v1],
-                &[0.0, 1.0],
-                None,
-                &[],
-                &[],
-                fair,
-            )
-        };
+        let var_surf = solve_gordon_surface_kernel(
+            &[u0, u1],
+            &[0.0, 1.0],
+            &[v0, v1],
+            &[0.0, 1.0],
+            if any_cont { Some(&ribbons) } else { None },
+            &extra_refs,
+            &pt_targets,
+            fair,
+        );
         let nurbs = var_surf.to_cad_nurbs();
         return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
     }
@@ -4483,6 +4515,180 @@ pub fn solve_super_surface(
     (nurbs, Some(ExactSurfaceEval::Variational(var_surf)))
 }
 
+/// 1:1 FreeCAD `"Surface::Filling"` (`BRepFill_Filling` / `GeomPlate_BuildPlateSurface`) solver.
+///
+/// Handles 1 closed boundary loop, 2-edge closed boundary loops (such as a semicircular arc +
+/// dome arc joined at two poles, with an internal non-boundary guide curve!), and 3..24+ boundary
+/// edges with optional non-boundary guide rails, guide points, and per-edge G0/G1/G2 constraints.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_fill_surface(
+    raw_edges: &[SampledCurveWithFrame],
+    continuities: &[ContinuityOrder],
+    tangent_signs: &[f32],
+    guide_rails: &[SampledCurveWithFrame],
+    guide_rail_influences: &[f32],
+    guide_points: &[Vec3],
+    degree: u8,
+    nb_pts_on_cur: u8,
+    nb_iter: u8,
+    anisotropy: bool,
+    align: bool,
+) -> (NurbsSurface, Option<ExactSurfaceEval>) {
+    if raw_edges.is_empty() {
+        return (NurbsSurface::default_patch(2.0, 2.0), None);
+    }
+
+    let deg = (degree as usize).clamp(2, 5);
+    let nb_pts = (nb_pts_on_cur as usize).clamp(8, 48);
+    let iters = (nb_iter as usize).clamp(1, 6);
+
+    let rail_curves: Vec<(ExactNurbsCurve, f64)> = guide_rails
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let inf = guide_rail_influences
+                .get(i)
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f64;
+            (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 49), inf)
+        })
+        .collect();
+    let rail_refs: Vec<(&ExactNurbsCurve, f64)> =
+        rail_curves.iter().map(|(c, inf)| (c, *inf)).collect();
+    let pt_targets: Vec<DVec3> = guide_points.iter().map(|&p| DVec3::from_vec3(p)).collect();
+
+    // Normalize 1-edge closed loops and 2-edge closed loops into >= 4 trim boundary edges
+    // so the plate UV domain never has degenerate 1- or 2-vertex polygons.
+    let mut prepared_edges: Vec<SampledCurveWithFrame> = Vec::new();
+    let mut prepared_conts: Vec<ContinuityOrder> = Vec::new();
+    let mut prepared_signs: Vec<f32> = Vec::new();
+
+    if raw_edges.len() == 1 {
+        if let Some(sub_edges) = split_closed_curve_into_edges(&raw_edges[0], Some(24)) {
+            let has_frame = raw_edges[0].surface_normals.is_some();
+            let c0 = if has_frame {
+                continuities.first().copied().unwrap_or(ContinuityOrder::G1)
+            } else {
+                ContinuityOrder::G0
+            };
+            let s0 = tangent_signs.first().copied().unwrap_or(1.0);
+            for se in sub_edges {
+                prepared_edges.push(se);
+                prepared_conts.push(c0);
+                prepared_signs.push(s0);
+            }
+        } else {
+            return (NurbsSurface::default_patch(2.0, 2.0), None);
+        }
+    } else if raw_edges.len() == 2 {
+        // Bisect each boundary edge at its midpoint (handles both 2-edge closed dome loops like
+        // FreeCAD's Surface::Filling example and 2 open curves bridged cleanly via plate fill).
+        for (ei, edge) in raw_edges.iter().enumerate() {
+            let dense = if edge.points.len() < 25 {
+                edge.resample(25)
+            } else {
+                edge.clone()
+            };
+            let mid = dense.points.len() / 2;
+            let c_i = continuities.get(ei).copied().unwrap_or(ContinuityOrder::G0);
+            let s_i = tangent_signs.get(ei).copied().unwrap_or(1.0);
+            let slice_frame = |range: std::ops::RangeInclusive<usize>| SampledCurveWithFrame {
+                points: dense.points[range.clone()].to_vec(),
+                surface_normals: dense
+                    .surface_normals
+                    .as_ref()
+                    .map(|v| v[range.clone()].to_vec()),
+                cross_tangents: dense
+                    .cross_tangents
+                    .as_ref()
+                    .map(|v| v[range.clone()].to_vec()),
+                cross_curvatures: dense
+                    .cross_curvatures
+                    .as_ref()
+                    .map(|v| v[range.clone()].to_vec()),
+                cross_jerks: dense.cross_jerks.as_ref().map(|v| v[range].to_vec()),
+            };
+            prepared_edges.push(slice_frame(0..=mid));
+            prepared_edges.push(slice_frame(mid..=(dense.points.len() - 1)));
+            prepared_conts.push(c_i);
+            prepared_conts.push(c_i);
+            prepared_signs.push(s_i);
+            prepared_signs.push(s_i);
+        }
+    } else {
+        for (ei, edge) in raw_edges.iter().enumerate() {
+            prepared_edges.push(edge.clone());
+            prepared_conts.push(continuities.get(ei).copied().unwrap_or(ContinuityOrder::G0));
+            prepared_signs.push(tangent_signs.get(ei).copied().unwrap_or(1.0));
+        }
+    }
+
+    let items: Vec<(ExactNurbsCurve, usize)> = prepared_edges
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 49), i))
+        .collect();
+    let ordered = order_and_orient_edge_loop(items);
+    let n = ordered.len().max(1);
+
+    let mut centroid = DVec3::ZERO;
+    for (edge, _) in &ordered {
+        centroid = centroid + edge.evaluate(0.5);
+    }
+    centroid = centroid / (n as f64);
+
+    let mut edges = Vec::with_capacity(ordered.len());
+    let mut edge_ribbons = Vec::with_capacity(ordered.len());
+    for (edge, orig_idx) in ordered {
+        let raw_opt = prepared_edges.get(orig_idx);
+        let has_frame = raw_opt.is_some_and(|r| r.surface_normals.is_some());
+        let cont = if has_frame {
+            prepared_conts
+                .get(orig_idx)
+                .copied()
+                .unwrap_or(ContinuityOrder::G0)
+        } else {
+            ContinuityOrder::G0
+        };
+        let sign = prepared_signs.get(orig_idx).copied().unwrap_or(1.0);
+        let inward_tangent_curve = if cont.order() >= 1 {
+            raw_opt.and_then(|raw| build_inward_tangent_curve(&edge, raw, centroid, sign))
+        } else {
+            None
+        };
+        edge_ribbons.push(EdgeRibbonSpec {
+            continuity: cont.to_kernel(),
+            tension: if align { 1.0 } else { 0.85 },
+            inward_tangent_curve,
+            inward_curvature_curve: if cont.order() >= 2 {
+                raw_opt.and_then(build_inward_curvature_curve)
+            } else {
+                None
+            },
+            inward_jerk_curve: if cont.order() >= 3 {
+                raw_opt.and_then(|raw| build_inward_jerk_curve(raw, sign))
+            } else {
+                None
+            },
+        });
+        edges.push(edge);
+    }
+
+    let var_surf = solve_freecad_filling_kernel(
+        edges,
+        edge_ribbons,
+        &rail_refs,
+        &pt_targets,
+        deg,
+        nb_pts,
+        iters,
+        anisotropy,
+    );
+    let nurbs = var_surf.to_cad_nurbs();
+    (nurbs, Some(ExactSurfaceEval::Variational(var_surf)))
+}
+
 /// Builds an exact double-precision Extrude Surface along `direction` by `distance`.
 pub fn solve_extrude_surface(
     profile: &SampledCurveWithFrame,
@@ -4829,6 +5035,209 @@ pub fn build_independent_sketch_from_3d_curve(
         expanded: false,
     });
     Some(sk)
+}
+
+/// Computes exact 3D intersection polyline curve(s) between ANY `CadSurfaceData` and an infinite
+/// Datum Plane `(plane_origin, plane_normal)` in world space.
+pub fn intersect_cad_surface_with_plane(
+    target: &CadSurfaceData,
+    target_tf: &Transform,
+    plane_origin: Vec3,
+    plane_normal: Vec3,
+) -> Vec<Vec<Vec3>> {
+    let target_var = target.to_variational_surface(target_tf);
+    let raw_curves = extract_variational_surface_plane_intersections(
+        &target_var,
+        DVec3::from_vec3(plane_origin),
+        DVec3::from_vec3(plane_normal).normalize_or(DVec3::Z),
+    );
+    raw_curves
+        .into_iter()
+        .filter(|c| c.len() >= 2)
+        .map(|c| c.into_iter().map(|p| p.to_vec3()).collect())
+        .collect()
+}
+
+/// Builds a standard `SketchData` lying on the exact intersection curve(s) between a Surface and a
+/// Datum Plane, bound to `SketchPlaneSupport::CustomPlane { dependent: true, .. }` so it stays
+/// stuck to the Datum Plane while remaining a normal sketch that can be copied/duplicated out as
+/// a 3D sketch just like any other sketch.
+#[allow(clippy::too_many_arguments)]
+pub fn build_datum_plane_sketch_from_3d_curves(
+    curves: &[Vec<Vec3>],
+    plane_name: String,
+    plane_uid: u64,
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    normal: Vec3,
+) -> Option<SketchData> {
+    let n = normal.normalize_or(Vec3::Z);
+    let u = u_axis.normalize_or(Vec3::X);
+    let v = v_axis.normalize_or(n.cross(u).normalize_or(Vec3::Y));
+
+    let mut sk = SketchData {
+        support: SketchPlaneSupport::CustomPlane {
+            plane_name,
+            origin: origin.to_array(),
+            u_axis: u.to_array(),
+            v_axis: v.to_array(),
+            normal: n.to_array(),
+            plane_uid: Some(plane_uid),
+            dependent: true,
+        },
+        next_segment_id: 1,
+        ..Default::default()
+    };
+
+    for raw_pts in curves {
+        if raw_pts.len() < 2 {
+            continue;
+        }
+        // Project every point strictly onto the Datum Plane so there is zero off-plane drift.
+        let pts: Vec<Vec3> = raw_pts
+            .iter()
+            .map(|&p| p - n * (p - origin).dot(n))
+            .collect();
+        let total_len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+        if total_len < 1e-4 {
+            continue;
+        }
+        let is_closed = pts.len() >= 4
+            && pts.first().unwrap().distance(*pts.last().unwrap()) <= (total_len * 0.025).max(1e-3);
+
+        let mut bend = 0.0_f32;
+        for w in pts.windows(3) {
+            let d0 = (w[1] - w[0]).normalize_or_zero();
+            let d1 = (w[2] - w[1]).normalize_or_zero();
+            if d0.length_squared() > 0.5 && d1.length_squared() > 0.5 {
+                bend += d0.dot(d1).clamp(-1.0, 1.0).acos();
+            }
+        }
+        let target_anchors = if is_closed {
+            ((bend * 1.5).round() as usize).clamp(6, 16)
+        } else if bend < 0.06 {
+            2usize
+        } else {
+            ((bend * 1.8 + 2.5).round() as usize).clamp(4, 14)
+        };
+
+        let mut cum = Vec::with_capacity(pts.len());
+        cum.push(0.0_f32);
+        for w in pts.windows(2) {
+            cum.push(*cum.last().unwrap() + w[0].distance(w[1]));
+        }
+        let sample_at = |s_target: f32| -> Vec3 {
+            let s = s_target.clamp(0.0, total_len);
+            let mut idx = 0usize;
+            while idx + 1 < cum.len() - 1 && cum[idx + 1] < s {
+                idx += 1;
+            }
+            let d0 = cum[idx];
+            let d1 = cum[idx + 1];
+            let frac = if (d1 - d0) > 1e-6 {
+                ((s - d0) / (d1 - d0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            pts[idx].lerp(pts[idx + 1], frac)
+        };
+
+        let k_n = target_anchors;
+        let eps_s = (total_len * 0.008).max(1e-4);
+        let mut anchor_pos = Vec::with_capacity(k_n);
+        let mut anchor_tan = Vec::with_capacity(k_n);
+        for i in 0..k_n {
+            let s = if is_closed {
+                total_len * (i as f32 / k_n as f32)
+            } else {
+                total_len * (i as f32 / (k_n - 1).max(1) as f32)
+            };
+            let p = if !is_closed && i == 0 {
+                pts[0]
+            } else if !is_closed && i + 1 == k_n {
+                *pts.last().unwrap()
+            } else {
+                sample_at(s)
+            };
+            let p_prev = if is_closed {
+                sample_at((s - eps_s + total_len) % total_len)
+            } else {
+                sample_at((s - eps_s).max(0.0))
+            };
+            let p_next = if is_closed {
+                sample_at((s + eps_s) % total_len)
+            } else {
+                sample_at((s + eps_s).min(total_len))
+            };
+            let raw_t = p_next - p_prev;
+            let planar_t = (raw_t - n * raw_t.dot(n)).normalize_or_zero();
+            let t_dir = if planar_t.length_squared() > 0.25 {
+                planar_t
+            } else {
+                u
+            };
+            anchor_pos.push(p);
+            anchor_tan.push(t_dir);
+        }
+
+        let base_pt = sk.points.len();
+        let mut seg_point_indices = Vec::with_capacity(k_n);
+        let mut handles = Vec::with_capacity(k_n);
+        for i in 0..k_n {
+            let p_i = anchor_pos[i];
+            let t_i = anchor_tan[i];
+            let global_idx = base_pt + i;
+            sk.points.push(p_i.to_array());
+            sk.point_weights.push(1.0);
+            seg_point_indices.push(global_idx);
+
+            let in_offset = if is_closed || i > 0 {
+                let prev_idx = if i == 0 { k_n - 1 } else { i - 1 };
+                let d_prev = p_i.distance(anchor_pos[prev_idx]);
+                (-t_i * (d_prev / 3.0)).to_array()
+            } else {
+                [0.0; 3]
+            };
+            let out_offset = if is_closed || i + 1 < k_n {
+                let next_idx = (i + 1) % k_n;
+                let d_next = p_i.distance(anchor_pos[next_idx]);
+                (t_i * (d_next / 3.0)).to_array()
+            } else {
+                [0.0; 3]
+            };
+            handles.push(PointBezierHandle {
+                point_idx: global_idx,
+                mode: BezierHandleMode::Aligned,
+                in_offset,
+                out_offset,
+            });
+        }
+
+        let seg_id = sk.next_segment_id;
+        sk.next_segment_id += 1;
+        sk.segments.push(CurveSegment {
+            id: seg_id,
+            kind: CurvePrimitiveKind::BezierHandles,
+            point_indices: seg_point_indices,
+            closed: is_closed,
+            is_construction: false,
+            weights: vec![1.0; k_n],
+            bezier_degree: 3,
+            nurbs_degree: 3,
+            auto_degree: false,
+            nurbs_knots: Vec::new(),
+            handles,
+            plane_normal: Some(n.to_array()),
+            expanded: false,
+        });
+    }
+
+    if sk.segments.is_empty() {
+        None
+    } else {
+        Some(sk)
+    }
 }
 
 fn rdp_simplify_3d(pts: &[Vec3], eps: f32) -> Vec<Vec3> {
@@ -6114,19 +6523,6 @@ fn resample_vec_field(pts: &[Vec3], vals: &[Vec3], count: usize) -> Vec<Vec3> {
         out.push(vals[seg].lerp(vals[seg + 1], t));
     }
     out
-}
-
-fn signed_area_uv(poly: &[[f32; 2]]) -> f32 {
-    if poly.len() < 3 {
-        return 0.0;
-    }
-    let mut a = 0.0_f32;
-    for i in 0..poly.len() {
-        let p0 = poly[i];
-        let p1 = poly[(i + 1) % poly.len()];
-        a += p0[0] * p1[1] - p1[0] * p0[1];
-    }
-    a * 0.5
 }
 
 fn point_in_uv_polygon(pt: Vec2, poly: &[[f32; 2]]) -> bool {

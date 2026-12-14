@@ -7651,7 +7651,7 @@ mod tests {
             },
             |ui| {
                 render_bottom_tool_bar(ui.ctx(), bottom_rect, &mut tool);
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
             },
         );
         out_edit_idle.textures_delta.clear();
@@ -7682,7 +7682,7 @@ mod tests {
                 },
                 |ui| {
                     render_bottom_tool_bar(ui.ctx(), bottom_rect, &mut tool);
-                    render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                    render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
                     render_viewport_tool_overlays(ui.ctx(), &tool, Some(bottom_rect.top()), None);
                 },
             );
@@ -7723,7 +7723,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
             },
         );
         out_hover.textures_delta.clear();
@@ -7766,7 +7766,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
             },
         );
         out_pt.textures_delta.clear();
@@ -7796,7 +7796,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
             },
         );
         out_blend.textures_delta.clear();
@@ -7815,7 +7815,7 @@ mod tests {
             },
             |ui| {
                 render_bottom_tool_bar(ui.ctx(), bottom_rect, &mut tool);
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
             },
         );
         out_plane.textures_delta.clear();
@@ -7859,7 +7859,7 @@ mod tests {
             },
             |ui| {
                 render_bottom_tool_bar(ui.ctx(), bottom_rect, &mut tool);
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
                 render_viewport_tool_overlays(ui.ctx(), &tool, Some(bottom_rect.top()), None);
             },
         );
@@ -7954,7 +7954,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
                 inline_rect = render_inline_constraint_editor(ui.ctx(), &mut tool, None);
             },
         );
@@ -8040,7 +8040,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
             },
         );
         out_draw.textures_delta.clear();
@@ -8057,7 +8057,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[]);
+                render_right_tool_card(ui.ctx(), right_rect, &mut tool, &[], &[], &[]);
             },
         );
         out_ruler.textures_delta.clear();

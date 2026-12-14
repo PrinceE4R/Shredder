@@ -810,6 +810,11 @@ fn register_preview_texture(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn locate_hdris_directory() -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Some(assets_dir) = std::env::var_os("SHREDDER_ASSETS_DIR") {
+        let base = PathBuf::from(assets_dir);
+        candidates.push(base.join("hdris"));
+        candidates.push(base);
+    }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("assets").join("hdris"));
     }
@@ -819,10 +824,22 @@ pub fn locate_hdris_directory() -> Option<PathBuf> {
         candidates.push(parent.join("assets").join("hdris"));
         if let Some(grand) = parent.parent() {
             candidates.push(grand.join("assets").join("hdris"));
+            candidates.push(grand.join("share").join("shredder").join("assets").join("hdris"));
             if let Some(root) = grand.parent() {
                 candidates.push(root.join("assets").join("hdris"));
             }
         }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+            for dir in std::env::split_paths(&data_dirs) {
+                candidates.push(dir.join("shredder").join("assets").join("hdris"));
+            }
+        }
+        candidates.push(PathBuf::from("/app/share/shredder/assets/hdris"));
+        candidates.push(PathBuf::from("/usr/local/share/shredder/assets/hdris"));
+        candidates.push(PathBuf::from("/usr/share/shredder/assets/hdris"));
     }
     if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
         candidates.push(PathBuf::from(manifest).join("assets").join("hdris"));

@@ -12,6 +12,11 @@ use bevy::{prelude::*, window::PrimaryWindow};
 #[derive(Debug)]
 pub enum ExternalDropItem {
     FilePath(PathBuf),
+    /// Virtual file or downloaded web asset (images, OBJ/GLB/STL meshes, STEP, SVG, SHREDDER project).
+    FileBytes {
+        name: String,
+        bytes: Vec<u8>,
+    },
     ImageBytes {
         name: String,
         bytes: Vec<u8>,
@@ -24,6 +29,11 @@ pub enum ExternalDropItem {
     },
     Error(String),
 }
+
+/// Zero-sized `!Send` marker resource forcing `ensure_windows_drop_target_system` onto the main
+/// UI thread where `bevy::winit::WINIT_WINDOWS` lives.
+#[derive(Default)]
+pub struct WinDropMainThread(std::marker::PhantomData<*const ()>);
 
 #[derive(Resource)]
 pub struct ExternalDropChannel {
@@ -86,10 +96,22 @@ mod win32 {
     use windows_core::{HRESULT, PCWSTR, Ref, implement};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+    const CF_TEXT_ID: u16 = 1;
     const CF_UNICODETEXT_ID: u16 = 13;
     const CF_HDROP_ID: u16 = 15;
     const CF_DIB_ID: u16 = 8;
     const CF_DIBV5_ID: u16 = 17;
+
+    const WM_NULL: u32 = 0x0000;
+    const WM_COPYDATA: u32 = 0x004A;
+    const WM_COPYGLOBALDATA: u32 = 0x0049;
+    const WM_DROPFILES: u32 = 0x0233;
+    const MSGFLT_ALLOW: u32 = 1;
+
+    const INTERNET_OPEN_TYPE_PRECONFIG: u32 = 0;
+    const INTERNET_FLAG_RELOAD: u32 = 0x8000_0000;
+    const INTERNET_FLAG_SECURE: u32 = 0x0080_0000;
+    const INTERNET_FLAG_NO_UI: u32 = 0x0000_0200;
 
     #[link(name = "urlmon")]
     unsafe extern "system" {
@@ -102,9 +124,55 @@ mod win32 {
         ) -> HRESULT;
     }
 
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: *mut c_void,
+            message: u32,
+            action: u32,
+            pchangefilterstruct: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "wininet")]
+    unsafe extern "system" {
+        fn InternetOpenW(
+            lpszagent: *const u16,
+            dwaccesstype: u32,
+            lpszproxy: *const u16,
+            lpszproxybypass: *const u16,
+            dwflags: u32,
+        ) -> *mut c_void;
+        fn InternetOpenUrlW(
+            hinternet: *mut c_void,
+            lpszurl: *const u16,
+            lpszheaders: *const u16,
+            dwheaderslength: u32,
+            dwflags: u32,
+            dwcontext: usize,
+        ) -> *mut c_void;
+        fn InternetReadFile(
+            hfile: *mut c_void,
+            lpbuffer: *mut c_void,
+            dwnumberofbytestoread: u32,
+            lpdwnumberofbytesread: *mut u32,
+        ) -> i32;
+        fn InternetCloseHandle(hinternet: *mut c_void) -> i32;
+    }
+
+    fn wake_window(hwnd_raw: isize) {
+        if hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd_raw as *mut c_void, WM_NULL, 0, 0);
+            }
+        }
+    }
+
     #[implement(IDropTarget)]
     struct ShredderDropTarget {
         tx: mpsc::Sender<ExternalDropItem>,
+        hwnd_raw: isize,
     }
 
     impl IDropTarget_Impl for ShredderDropTarget_Impl {
@@ -151,7 +219,10 @@ mod win32 {
         ) -> windows_core::Result<()> {
             let mut accepted = false;
             if let Some(data_obj) = pdataobj.as_ref() {
-                accepted = handle_drop_data_object(data_obj, &self.tx);
+                accepted = handle_drop_data_object(data_obj, &self.tx, self.hwnd_raw);
+            }
+            if accepted {
+                wake_window(self.hwnd_raw);
             }
             unsafe {
                 if !pdweffect.is_null() {
@@ -184,10 +255,16 @@ mod win32 {
         };
 
         unsafe {
+            // Allow drag-and-drop messages across UIPI boundaries (e.g. Explorer/Browser -> elevated or standard window)
+            let _ = ChangeWindowMessageFilterEx(hwnd.0, WM_DROPFILES, MSGFLT_ALLOW, std::ptr::null_mut());
+            let _ = ChangeWindowMessageFilterEx(hwnd.0, WM_COPYDATA, MSGFLT_ALLOW, std::ptr::null_mut());
+            let _ = ChangeWindowMessageFilterEx(hwnd.0, WM_COPYGLOBALDATA, MSGFLT_ALLOW, std::ptr::null_mut());
+
             let _ = OleInitialize(None);
             let _ = RevokeDragDrop(hwnd);
             let target: IDropTarget = ShredderDropTarget {
                 tx: channel.sender(),
+                hwnd_raw: hwnd.0 as isize,
             }
             .into();
             if RegisterDragDrop(hwnd, &target).is_ok() {
@@ -216,25 +293,36 @@ mod win32 {
     }
 
     fn has_supported_format(obj: &IDataObject) -> bool {
-        let cf_fgd = reg_fmt("FileGroupDescriptorW");
+        let cf_fgd_w = reg_fmt("FileGroupDescriptorW");
+        let cf_fgd_a = reg_fmt("FileGroupDescriptor");
         let cf_fc = reg_fmt("FileContents");
         let cf_png = reg_fmt("PNG");
         let cf_img_png = reg_fmt("image/png");
         let cf_img_webp = reg_fmt("image/webp");
+        let cf_img_jpeg = reg_fmt("image/jpeg");
         let cf_html = reg_fmt("HTML Format");
+        let cf_text_html = reg_fmt("text/html");
+        let cf_uri_list = reg_fmt("text/uri-list");
         let cf_url_w = reg_fmt("UniformResourceLocatorW");
+        let cf_url_a = reg_fmt("UniformResourceLocator");
+        let h_or_s = (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32;
         query_has(obj, CF_HDROP_ID, TYMED_HGLOBAL.0 as u32)
-            || (query_has(obj, cf_fgd, TYMED_HGLOBAL.0 as u32)
-                && (query_has(obj, cf_fc, TYMED_ISTREAM.0 as u32)
-                    || query_has(obj, cf_fc, TYMED_HGLOBAL.0 as u32)))
-            || query_has(obj, cf_png, (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32)
-            || query_has(obj, cf_img_png, (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32)
-            || query_has(obj, cf_img_webp, (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32)
-            || query_has(obj, cf_html, TYMED_HGLOBAL.0 as u32)
+            || ((query_has(obj, cf_fgd_w, TYMED_HGLOBAL.0 as u32)
+                || query_has(obj, cf_fgd_a, TYMED_HGLOBAL.0 as u32))
+                && query_has(obj, cf_fc, h_or_s))
+            || query_has(obj, cf_png, h_or_s)
+            || query_has(obj, cf_img_png, h_or_s)
+            || query_has(obj, cf_img_webp, h_or_s)
+            || query_has(obj, cf_img_jpeg, h_or_s)
+            || query_has(obj, cf_html, h_or_s)
+            || query_has(obj, cf_text_html, h_or_s)
+            || query_has(obj, cf_uri_list, h_or_s)
             || query_has(obj, cf_url_w, TYMED_HGLOBAL.0 as u32)
+            || query_has(obj, cf_url_a, TYMED_HGLOBAL.0 as u32)
             || query_has(obj, CF_DIBV5_ID, TYMED_HGLOBAL.0 as u32)
             || query_has(obj, CF_DIB_ID, TYMED_HGLOBAL.0 as u32)
             || query_has(obj, CF_UNICODETEXT_ID, TYMED_HGLOBAL.0 as u32)
+            || query_has(obj, CF_TEXT_ID, TYMED_HGLOBAL.0 as u32)
     }
 
     fn get_data_bytes(obj: &IDataObject, cf: u16, lindex: i32) -> Option<Vec<u8>> {
@@ -310,7 +398,11 @@ mod win32 {
         }
     }
 
-    fn handle_drop_data_object(obj: &IDataObject, tx: &mpsc::Sender<ExternalDropItem>) -> bool {
+    fn handle_drop_data_object(
+        obj: &IDataObject,
+        tx: &mpsc::Sender<ExternalDropItem>,
+        hwnd_raw: isize,
+    ) -> bool {
         // 1. Explorer local files (CF_HDROP)
         let hdrop_fmt = FORMATETC {
             cfFormat: CF_HDROP_ID,
@@ -347,7 +439,7 @@ mod win32 {
             }
         }
 
-        // 2. Browser virtual file drop (FileGroupDescriptorW + FileContents)
+        // 2. Browser / archive virtual file drop (FileGroupDescriptorW + FileContents) — handles images AND meshes!
         let cf_fgd = reg_fmt("FileGroupDescriptorW");
         let cf_fc = reg_fmt("FileContents");
         if let Some(fgd_bytes) = get_data_bytes(obj, cf_fgd, -1)
@@ -356,7 +448,7 @@ mod win32 {
             let count = u32::from_le_bytes(fgd_bytes[0..4].try_into().unwrap_or([0; 4])) as usize;
             let fd_size = std::mem::size_of::<windows::Win32::UI::Shell::FILEDESCRIPTORW>();
             let mut sent_any = false;
-            for i in 0..count.min(16) {
+            for i in 0..count.min(32) {
                 let off = 4 + i * fd_size;
                 if off + fd_size > fgd_bytes.len() {
                     break;
@@ -372,14 +464,14 @@ mod win32 {
                     .unwrap_or(c_name.len());
                 let fname = String::from_utf16_lossy(&c_name[..name_end]);
                 let clean_name = if fname.is_empty() {
-                    "DroppedImage".to_owned()
+                    "DroppedFile".to_owned()
                 } else {
                     fname
                 };
                 if let Some(bytes) = get_data_bytes(obj, cf_fc, i as i32)
                     && !bytes.is_empty()
                 {
-                    let _ = tx.send(ExternalDropItem::ImageBytes {
+                    let _ = tx.send(ExternalDropItem::FileBytes {
                         name: clean_name,
                         bytes,
                     });
@@ -391,7 +483,7 @@ mod win32 {
             }
         }
 
-        // 3. Direct clipboard image MIME formats ("PNG", "image/png", "image/webp", "image/jpeg")
+        // 3. Direct clipboard image MIME formats ("PNG", "image/png", "image/webp", "image/jpeg", etc.)
         for fmt_name in [
             "PNG",
             "image/png",
@@ -412,31 +504,63 @@ mod win32 {
             }
         }
 
-        // 4. HTML Format (<img src="data:image/...;base64,..." or "https://...">) — Google Images!
-        let cf_html = reg_fmt("HTML Format");
-        if let Some(html_bytes) = get_data_bytes(obj, cf_html, -1) {
-            let raw = String::from_utf8_lossy(&html_bytes);
-            if let Some(src) = extract_img_src_from_html(&raw)
-                && handle_dropped_url_or_data(&src, tx)
-            {
+        // 4. HTML Format & text/html (<img src/data-src/srcset="data:image/..." or "https://...">) — Google Images / Chrome / Edge / Firefox!
+        for fmt_name in ["HTML Format", "text/html"] {
+            let cf_html = reg_fmt(fmt_name);
+            if let Some(html_bytes) = get_data_bytes(obj, cf_html, -1) {
+                let raw = String::from_utf8_lossy(&html_bytes);
+                for candidate in extract_candidate_urls_from_html(&raw) {
+                    if handle_dropped_url_or_data(&candidate, tx, hwnd_raw) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 5. text/uri-list (multi-file or URL drag from browsers / Linux-style apps)
+        let cf_uri_list = reg_fmt("text/uri-list");
+        if let Some(uri_bytes) = get_data_bytes(obj, cf_uri_list, -1) {
+            let raw = String::from_utf8_lossy(&uri_bytes);
+            let mut any = false;
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if handle_dropped_url_or_data(t, tx, hwnd_raw) {
+                    any = true;
+                }
+            }
+            if any {
                 return true;
             }
         }
 
-        // 5. UniformResourceLocatorW / CF_UNICODETEXT URL or local file path
+        // 6. UniformResourceLocatorW / CF_UNICODETEXT (UTF-16) and UniformResourceLocator / CF_TEXT (ANSI/UTF-8)
         let cf_url_w = reg_fmt("UniformResourceLocatorW");
         for cf in [cf_url_w, CF_UNICODETEXT_ID] {
             if let Some(bytes) = get_data_bytes(obj, cf, -1)
                 && let Some(text) = utf16_bytes_to_string(&bytes)
             {
                 let trimmed = text.trim();
-                if handle_dropped_url_or_data(trimmed, tx) {
+                if handle_dropped_url_or_data(trimmed, tx, hwnd_raw) {
+                    return true;
+                }
+            }
+        }
+        let cf_url_a = reg_fmt("UniformResourceLocator");
+        for cf in [cf_url_a, CF_TEXT_ID] {
+            if let Some(bytes) = get_data_bytes(obj, cf, -1) {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let text = String::from_utf8_lossy(&bytes[..end]);
+                let trimmed = text.trim();
+                if handle_dropped_url_or_data(trimmed, tx, hwnd_raw) {
                     return true;
                 }
             }
         }
 
-        // 6. CF_DIBV5 / CF_DIB bitmap fallback
+        // 7. CF_DIBV5 / CF_DIB bitmap fallback
         for cf in [CF_DIBV5_ID, CF_DIB_ID] {
             if let Some(dib_bytes) = get_data_bytes(obj, cf, -1)
                 && let Some((w, h, rgba)) = decode_dib_to_rgba(&dib_bytes)
@@ -469,47 +593,119 @@ mod win32 {
         Some(String::from_utf16_lossy(&u16s))
     }
 
-    fn extract_img_src_from_html(html: &str) -> Option<String> {
-        let lower = html.to_ascii_lowercase();
-        let img_pos = lower.find("<img")?;
-        let rest_lower = &lower[img_pos..];
-        let rest_orig = &html[img_pos..];
-        let tag_end = rest_lower.find('>')?;
-        let tag_lower = &rest_lower[..tag_end];
-        let tag_orig = &rest_orig[..tag_end];
+    fn unescape_html_attr(raw: &str) -> String {
+        raw.replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+    }
 
-        for pat in ["src=\"", "src='"] {
-            if let Some(p) = tag_lower.find(pat) {
-                let quote = pat.chars().last().unwrap();
-                let val_start = p + pat.len();
-                if let Some(rel_end) = tag_orig[val_start..].find(quote) {
-                    let raw_url = &tag_orig[val_start..val_start + rel_end];
-                    let unescaped = raw_url
-                        .replace("&amp;", "&")
-                        .replace("&quot;", "\"")
-                        .replace("&#39;", "'")
-                        .replace("&lt;", "<")
-                        .replace("&gt;", ">");
-                    if !unescaped.is_empty() {
-                        return Some(unescaped);
+    /// Scans HTML drag fragments for ALL image URLs (`<img data-iurl / data-src / src / srcset>`)
+    /// plus anchor `href=` links (including Google `imgres?imgurl=...` wrappers).
+    fn extract_candidate_urls_from_html(html: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let lower = html.to_ascii_lowercase();
+
+        let extract_attr = |tag_lower: &str, tag_orig: &str, attr: &str| -> Option<String> {
+            for quote in ['"', '\''] {
+                let pat = format!("{attr}={quote}");
+                if let Some(p) = tag_lower.find(&pat) {
+                    let val_start = p + pat.len();
+                    if let Some(rel_end) = tag_orig[val_start..].find(quote) {
+                        let v = unescape_html_attr(tag_orig[val_start..val_start + rel_end].trim());
+                        if !v.is_empty() {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        // Pass 1: Every <img ...> tag (prefer full-res data-iurl / data-src / src, then srcset)
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find("<img") {
+            let start = search_from + rel;
+            let Some(end_rel) = lower[start..].find('>') else {
+                break;
+            };
+            let tag_lower = &lower[start..start + end_rel];
+            let tag_orig = &html[start..start + end_rel];
+            for attr in ["data-iurl", "data-src", "src"] {
+                if let Some(u) = extract_attr(tag_lower, tag_orig, attr) {
+                    out.push(u);
+                }
+            }
+            if let Some(srcset) = extract_attr(tag_lower, tag_orig, "srcset") {
+                // Pick the highest-resolution (last) URL in srcset
+                if let Some(last_entry) = srcset.split(',').rev().find(|e| !e.trim().is_empty())
+                    && let Some(u) = last_entry.split_whitespace().next()
+                {
+                    out.push(u.to_owned());
+                }
+            }
+            search_from = start + end_rel + 1;
+        }
+
+        // Pass 2: Any <a href=...> (catches Google Images wrapped links)
+        search_from = 0;
+        while let Some(rel) = lower[search_from..].find("<a ") {
+            let start = search_from + rel;
+            let Some(end_rel) = lower[start..].find('>') else {
+                break;
+            };
+            let tag_lower = &lower[start..start + end_rel];
+            let tag_orig = &html[start..start + end_rel];
+            if let Some(u) = extract_attr(tag_lower, tag_orig, "href") {
+                out.push(u);
+            }
+            search_from = start + end_rel + 1;
+        }
+
+        out
+    }
+
+    /// Unwraps Google Images (`imgres?imgurl=...`), Google redirect (`url?url=...`),
+    /// Bing Images (`mediaurl=...`), and DuckDuckGo (`uddg=...`) URLs into the direct image URL.
+    fn unwrap_search_engine_image_url(url: &str) -> String {
+        let Some((_, query)) = url.split_once('?') else {
+            return url.to_owned();
+        };
+        for param_key in ["imgurl=", "mediaurl=", "url=", "uddg="] {
+            for part in query.split('&') {
+                if let Some(val) = part.strip_prefix(param_key) {
+                    let decoded = percent_decode(val);
+                    if decoded.starts_with("http://") || decoded.starts_with("https://") {
+                        return decoded;
                     }
                 }
             }
         }
-        None
+        url.to_owned()
     }
 
-    fn handle_dropped_url_or_data(src: &str, tx: &mpsc::Sender<ExternalDropItem>) -> bool {
-        let s = src.trim().trim_matches('"');
+    fn handle_dropped_url_or_data(
+        src: &str,
+        tx: &mpsc::Sender<ExternalDropItem>,
+        hwnd_raw: isize,
+    ) -> bool {
+        let s = src.trim().trim_matches('"').trim();
         if s.is_empty() {
             return false;
         }
         if let Some(rest) = s.strip_prefix("data:") {
-            // data:image/png;base64,...
+            // data:image/png;base64,... or data:image/svg+xml,...
             if let Some((meta, payload)) = rest.split_once(',') {
                 let meta_l = meta.to_ascii_lowercase();
-                if meta_l.contains("image/") && meta_l.contains("base64") {
-                    if let Some(bytes) = decode_base64(payload) {
+                if meta_l.contains("image/") {
+                    let bytes_opt = if meta_l.contains("base64") {
+                        decode_base64(payload)
+                    } else {
+                        Some(percent_decode(payload).into_bytes())
+                    };
+                    if let Some(bytes) = bytes_opt {
                         let ext = if meta_l.contains("svg") {
                             "svg"
                         } else if meta_l.contains("jpeg") || meta_l.contains("jpg") {
@@ -538,25 +734,41 @@ mod win32 {
             }
             return false;
         }
-        if s.starts_with("http://") || s.starts_with("https://") {
-            let url = s.to_owned();
+        if let Some(file_unc) = s.strip_prefix("file://") {
+            let decoded = format!(r"\\{}", percent_decode(file_unc).replace('/', "\\"));
+            let p = PathBuf::from(decoded);
+            if p.is_file() {
+                let _ = tx.send(ExternalDropItem::FilePath(p));
+                return true;
+            }
+            return false;
+        }
+        let normalized = if s.starts_with("//") {
+            format!("https:{s}")
+        } else {
+            s.to_owned()
+        };
+        if normalized.starts_with("http://") || normalized.starts_with("https://") {
+            let direct_url = unwrap_search_engine_image_url(&normalized);
             let tx_bg = tx.clone();
             std::thread::spawn(move || {
-                match download_url_bytes(&url) {
+                match download_url_bytes(&direct_url) {
                     Ok(bytes) => {
-                        let name = url
+                        let name = direct_url
                             .split('?')
                             .next()
                             .and_then(|u| u.rsplit('/').next())
-                            .filter(|n| !n.is_empty() && n.len() <= 64)
-                            .unwrap_or("WebImage")
-                            .to_owned();
-                        let _ = tx_bg.send(ExternalDropItem::ImageBytes { name, bytes });
+                            .map(percent_decode)
+                            .filter(|n| !n.is_empty() && n.len() <= 96)
+                            .unwrap_or_else(|| "WebDrop".to_owned());
+                        let _ = tx_bg.send(ExternalDropItem::FileBytes { name, bytes });
                     }
                     Err(err) => {
                         let _ = tx_bg.send(ExternalDropItem::Error(err));
                     }
                 }
+                // Wake Bevy's reactive_low_power loop immediately when the async download finishes!
+                wake_window(hwnd_raw);
             });
             return true;
         }
@@ -568,7 +780,79 @@ mod win32 {
         false
     }
 
+    fn download_via_wininet(url: &str) -> Result<Vec<u8>, String> {
+        let agent: Vec<u16> =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36\0"
+                .encode_utf16()
+                .collect();
+        let wide_url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let headers: Vec<u16> = "Accept: image/webp,image/png,image/jpeg,image/*,*/*;q=0.8\r\n\0"
+            .encode_utf16()
+            .collect();
+
+        unsafe {
+            let h_inet = InternetOpenW(
+                agent.as_ptr(),
+                INTERNET_OPEN_TYPE_PRECONFIG,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            );
+            if h_inet.is_null() {
+                return Err("WinINet initialization failed".to_owned());
+            }
+            let mut flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_UI;
+            if url.starts_with("https://") {
+                flags |= INTERNET_FLAG_SECURE;
+            }
+            let h_url = InternetOpenUrlW(
+                h_inet,
+                wide_url.as_ptr(),
+                headers.as_ptr(),
+                (headers.len().saturating_sub(1)) as u32,
+                flags,
+                0,
+            );
+            if h_url.is_null() {
+                let _ = InternetCloseHandle(h_inet);
+                return Err("WinINet could not open dropped URL".to_owned());
+            }
+
+            let mut out = Vec::new();
+            let mut buf = [0u8; 32768];
+            loop {
+                let mut bytes_read: u32 = 0;
+                let ok = InternetReadFile(
+                    h_url,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut bytes_read,
+                );
+                if ok == 0 || bytes_read == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..bytes_read as usize]);
+                if out.len() > 128 * 1024 * 1024 {
+                    break;
+                }
+            }
+            let _ = InternetCloseHandle(h_url);
+            let _ = InternetCloseHandle(h_inet);
+            if out.is_empty() {
+                Err("Downloaded web resource was empty".to_owned())
+            } else {
+                Ok(out)
+            }
+        }
+    }
+
     fn download_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+        // Prefer WinINet with browser User-Agent (handles Google/CDN TLS + User-Agent checks reliably),
+        // then fall back to urlmon's URLOpenBlockingStreamW.
+        if let Ok(bytes) = download_via_wininet(url) {
+            return Ok(bytes);
+        }
+
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -594,10 +878,10 @@ mod win32 {
             )
         };
         if hr.is_err() {
-            return Err(format!("Failed downloading dropped web image ({hr:?})"));
+            return Err(format!("Failed downloading dropped web asset ({hr:?})"));
         }
         let stream = stream_opt.ok_or_else(|| "Empty download stream".to_owned())?;
-        read_istream_all(&stream).ok_or_else(|| "Downloaded web image was empty".to_owned())
+        read_istream_all(&stream).ok_or_else(|| "Downloaded web asset was empty".to_owned())
     }
 
     fn percent_decode(s: &str) -> String {
@@ -762,7 +1046,10 @@ mod win32 {
     }
 }
 
+/// Runs strictly on the main UI thread (via `NonSend<WinDropMainThread>`) so `WINIT_WINDOWS`
+/// is always populated when registering our Windows OLE `IDropTarget`.
 pub fn ensure_windows_drop_target_system(
+    _main_thread: NonSend<WinDropMainThread>,
     primary_q: Query<Entity, With<PrimaryWindow>>,
     mut channel: ResMut<ExternalDropChannel>,
 ) {

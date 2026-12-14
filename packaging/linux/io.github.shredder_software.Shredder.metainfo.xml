@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.shredder_software.Shredder</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>SHREDDER</name>
+  <summary>GPU-accelerated 3D CAD, Parametric Sketching &amp; Class-A NURBS Modeler</summary>
+  <description>
+    <p>
+      SHREDDER is a native, GPU-accelerated 3D CAD, parametric sketching, and Class-A NURBS
+      surface modeling application built in pure Rust with a double-precision geometry kernel
+      and real-time wgpu rendering.
+    </p>
+    <p>
+      Features include Setup Mode reference calibration and SVG/mesh/STEP import, 3D and planar
+      parametric sketching with a damped Levenberg-Marquardt constraint solver, Class-A G0-G5
+      NURBS surfacing tools (SuperSurface, Fill, Stretch, Multisection Loft, Gordon Grid, Blend,
+      Extrude, Revolve, Sweep, Freedom NURBS), HDRI studio lighting, and .shred project archives.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.shredder_software.Shredder.desktop</launchable>
+  <provides>
+    <binary>shredder</binary>
+    <mediatype>application/x-shredder</mediatype>
+  </provides>
+  <url type="homepage">https://github.com/shredder-software/Shredder</url>
+  <url type="bugtracker">https://github.com/shredder-software/Shredder/issues</url>
+  <developer id="io.github.shredder_software">
+    <name>Shredder Software</name>
+  </developer>
+  <releases>
+    <release version="27.1.0" date="2026-12-14"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

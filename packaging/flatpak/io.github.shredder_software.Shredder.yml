@@ -1,0 +1,41 @@
+app-id: io.github.shredder_software.Shredder
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: shredder
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=home
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/shredder/cargo
+    CARGO_NET_OFFLINE: 'true'
+    PKG_CONFIG_PATH: /usr/lib/x86_64-linux-gnu/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig
+modules:
+  - name: shredder
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline --locked
+      - install -Dm755 target/release/shredder /app/bin/shredder
+      - mkdir -p /app/share/shredder
+      - cp -r assets /app/share/shredder/assets
+      - install -Dm644 packaging/linux/io.github.shredder_software.Shredder.desktop /app/share/applications/io.github.shredder_software.Shredder.desktop
+      - install -Dm644 packaging/linux/io.github.shredder_software.Shredder.metainfo.xml /app/share/metainfo/io.github.shredder_software.Shredder.metainfo.xml
+      - install -Dm644 packaging/linux/io.github.shredder_software.Shredder.xml /app/share/mime/packages/io.github.shredder_software.Shredder.xml
+      - install -Dm644 packaging/linux/io.github.shredder_software.Shredder.png /app/share/icons/hicolor/256x256/apps/io.github.shredder_software.Shredder.png
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - target
+          - .flatpak-builder
+          - dist
+          - artifacts

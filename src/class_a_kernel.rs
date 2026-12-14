@@ -78,6 +78,16 @@ impl DVec2 {
             Self::ZERO
         }
     }
+
+    #[inline]
+    pub fn normalize_or(self, fallback: Self) -> Self {
+        let len = self.length();
+        if len > 1e-12 {
+            Self::new(self.x / len, self.y / len)
+        } else {
+            fallback
+        }
+    }
 }
 
 impl Add for DVec2 {
@@ -4562,10 +4572,69 @@ fn compute_pca_frame(pts: &[DVec3]) -> (DVec3, DVec3, DVec3, DVec3) {
     (centroid, eu, ev, en)
 }
 
+/// Affine 3D-to-UV projection frame produced by `embed_loop_into_uv_trim_with_projector`.
+#[derive(Clone, Copy)]
+struct UvLoopProjector {
+    centroid: DVec3,
+    eu: DVec3,
+    ev: DVec3,
+    sx: f64,
+    sy: f64,
+    ox: f64,
+    oy: f64,
+}
+
+impl UvLoopProjector {
+    fn project(&self, p: DVec3) -> DVec2 {
+        let d = p - self.centroid;
+        DVec2::new(
+            (d.dot(self.eu) * self.sx + self.ox).clamp(0.02, 0.98),
+            (d.dot(self.ev) * self.sy + self.oy).clamp(0.02, 0.98),
+        )
+    }
+}
+
+/// Computes the Newell area-weighted normal frame `(centroid, eu, ev, normal)` of a closed 3D
+/// polygon loop — ideal for non-planar 3D domes (such as a 90° horizontal semicircle + vertical
+/// arch) where PCA can pick a foreshortened axis while Newell points squarely out of the dome!
+fn compute_newell_frame(pts: &[DVec3]) -> Option<(DVec3, DVec3, DVec3, DVec3)> {
+    let m = pts.len();
+    if m < 3 {
+        return None;
+    }
+    let mut c = DVec3::ZERO;
+    for &p in pts {
+        c = c + p;
+    }
+    c = c / (m as f64);
+
+    let mut n = DVec3::ZERO;
+    for i in 0..m {
+        let a = pts[i] - c;
+        let b = pts[(i + 1) % m] - c;
+        n.x += (a.y - b.y) * (a.z + b.z);
+        n.y += (a.z - b.z) * (a.x + b.x);
+        n.z += (a.x - b.x) * (a.y + b.y);
+    }
+    let n_len = n.length();
+    if n_len < 1e-9 {
+        return None;
+    }
+    let normal = n / n_len;
+    let ref_v = if normal.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
+    let eu = (ref_v - normal * ref_v.dot(normal)).normalize_or(DVec3::X);
+    let ev = normal.cross(eu).normalize_or(DVec3::Y);
+    Some((c, eu, ev, normal))
+}
+
 /// Embeds an ordered closed 3D boundary loop (`N >= 3` curves) into a clean, guaranteed-simple CCW
-/// 2D trim loop inside `[0.08, 0.92]^2`, preserving exact 3D angles via PCA projection whenever the
-/// projection is simple, or falling back to a perimeter-proportioned convex N-gon for extreme folds.
-fn embed_loop_into_uv_trim(edges: &[ExactNurbsCurve]) -> Vec<TrimmedBoundaryEdge> {
+/// 2D trim loop inside `[0.08, 0.92]^2`, evaluating BOTH the **Newell area-weighted normal**
+/// (exact FreeCAD `GeomPlate_BuildPlateSurface` initial plane behavior on 3D dome loops) and the
+/// **PCA plane**, picking the highest-quality non-self-intersecting projection, or falling back to
+/// a perimeter-proportioned convex N-gon for extreme >135° folds.
+fn embed_loop_into_uv_trim_with_projector(
+    edges: &[ExactNurbsCurve],
+) -> (Vec<TrimmedBoundaryEdge>, Option<UvLoopProjector>) {
     let n = edges.len();
     let per_edge_samples = 16usize;
 
@@ -4576,78 +4645,83 @@ fn embed_loop_into_uv_trim(edges: &[ExactNurbsCurve]) -> Vec<TrimmedBoundaryEdge
         }
     }
 
-    let (centroid, eu, ev, _) = compute_pca_frame(&all_3d);
-    let mut proj_poly: Vec<DVec2> = all_3d
-        .iter()
-        .map(|&p| {
-            let d = p - centroid;
-            DVec2::new(d.dot(eu), d.dot(ev))
-        })
-        .collect();
+    let mut candidates: Vec<(DVec3, DVec3, DVec3)> = Vec::with_capacity(2);
+    if let Some((nc, neu, nev, _)) = compute_newell_frame(&all_3d) {
+        candidates.push((nc, neu, nev));
+    }
+    let (pc, peu, pev, _) = compute_pca_frame(&all_3d);
+    candidates.push((pc, peu, pev));
 
-    // Ensure CCW winding
-    if signed_area_2d(&proj_poly) < 0.0 {
-        for p in &mut proj_poly {
-            p.y = -p.y;
+    let mut best_proj: Option<(f64, UvLoopProjector)> = None;
+
+    for (centroid, eu, ev_raw) in candidates {
+        let mut proj_poly: Vec<DVec2> = all_3d
+            .iter()
+            .map(|&p| {
+                let d = p - centroid;
+                DVec2::new(d.dot(eu), d.dot(ev_raw))
+            })
+            .collect();
+
+        let ev = if signed_area_2d(&proj_poly) < 0.0 {
+            for p in &mut proj_poly {
+                p.y = -p.y;
+            }
+            -ev_raw
+        } else {
+            ev_raw
+        };
+
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &p in &proj_poly {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
         }
-    }
-    let ev_oriented = if signed_area_2d(&all_3d
-        .iter()
-        .map(|&p| {
-            let d = p - centroid;
-            DVec2::new(d.dot(eu), d.dot(ev))
-        })
-        .collect::<Vec<_>>())
-        < 0.0
-    {
-        -ev
-    } else {
-        ev
-    };
+        let span_x = (max_x - min_x).max(1e-9);
+        let span_y = (max_y - min_y).max(1e-9);
+        let bbox_area = span_x * span_y;
+        let area = signed_area_2d(&proj_poly);
+        let aspect = (span_x / span_y).max(span_y / span_x);
 
-    // Test simplicity & non-degeneracy of the PCA 2D projection
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for &p in &proj_poly {
-        min_x = min_x.min(p.x);
-        max_x = max_x.max(p.x);
-        min_y = min_y.min(p.y);
-        max_y = max_y.max(p.y);
-    }
-    let span_x = (max_x - min_x).max(1e-9);
-    let span_y = (max_y - min_y).max(1e-9);
-    let bbox_area = span_x * span_y;
-    let area = signed_area_2d(&proj_poly);
-    let aspect = (span_x / span_y).max(span_y / span_x);
+        if area <= bbox_area * 0.05 || aspect >= 8.0 {
+            continue;
+        }
 
-    let mut is_simple = area > bbox_area * 0.05 && aspect < 8.0;
-    // Guard against steep Datum Plane 3D folds: if ANY boundary edge is severely foreshortened
-    // when projected onto the PCA plane (< 38% of its true 3D arc length), fall back to the
-    // perimeter-proportioned convex N-gon UV embedding so derivatives never explode or bend awkwardly!
-    if is_simple {
+        let mut min_edge_ratio = 1.0_f64;
+        let mut foreshortened = false;
         for e in edges {
             let mut len3 = 0.0_f64;
             let mut len2 = 0.0_f64;
             let mut prev3 = e.evaluate(0.0);
-            let mut prev2 = DVec2::new((prev3 - centroid).dot(eu), (prev3 - centroid).dot(ev_oriented));
+            let mut prev2 = DVec2::new((prev3 - centroid).dot(eu), (prev3 - centroid).dot(ev));
             for k in 1..=8 {
                 let cur3 = e.evaluate(k as f64 / 8.0);
-                let cur2 = DVec2::new((cur3 - centroid).dot(eu), (cur3 - centroid).dot(ev_oriented));
+                let cur2 = DVec2::new((cur3 - centroid).dot(eu), (cur3 - centroid).dot(ev));
                 len3 += prev3.dist(cur3);
                 len2 += prev2.dist(cur2);
                 prev3 = cur3;
                 prev2 = cur2;
             }
-            if len3 > 1e-4 && (len2 / len3) < 0.38 {
-                is_simple = false;
-                break;
+            if len3 > 1e-4 {
+                let ratio = len2 / len3;
+                min_edge_ratio = min_edge_ratio.min(ratio);
+                if ratio < 0.30 {
+                    foreshortened = true;
+                    break;
+                }
             }
         }
-    }
-    if is_simple {
+        if foreshortened {
+            continue;
+        }
+
         let m = proj_poly.len();
+        let mut self_intersects = false;
         'outer: for i in 0..m {
             let a = proj_poly[i];
             let b = proj_poly[(i + 1) % m];
@@ -4658,15 +4732,15 @@ fn embed_loop_into_uv_trim(edges: &[ExactNurbsCurve]) -> Vec<TrimmedBoundaryEdge
                 let c = proj_poly[j];
                 let d = proj_poly[(j + 1) % m];
                 if segments_strictly_intersect_2d(a, b, c, d) {
-                    is_simple = false;
+                    self_intersects = true;
                     break 'outer;
                 }
             }
         }
-    }
+        if self_intersects {
+            continue;
+        }
 
-    if is_simple {
-        // Uniformly map bounding box into [0.08, 0.92]^2 (preserving true aspect ratio unless extreme)
         let pad = 0.08_f64;
         let avail = 1.0 - 2.0 * pad;
         let use_uniform = aspect <= 2.6;
@@ -4683,14 +4757,29 @@ fn embed_loop_into_uv_trim(edges: &[ExactNurbsCurve]) -> Vec<TrimmedBoundaryEdge
             (sx, sy, ox, oy)
         };
 
+        let score = min_edge_ratio * 2.0 + (area / bbox_area) - 0.08 * (aspect - 1.0).max(0.0);
+        if best_proj.is_none_or(|(bs, _)| score > bs) {
+            best_proj = Some((
+                score,
+                UvLoopProjector {
+                    centroid,
+                    eu,
+                    ev,
+                    sx,
+                    sy,
+                    ox,
+                    oy,
+                },
+            ));
+        }
+    }
+
+    if let Some((_, proj)) = best_proj {
         let map_3d_to_uv = |p: DVec3| -> DVec3 {
-            let d = p - centroid;
-            let u = (d.dot(eu) * sx + ox).clamp(0.02, 0.98);
-            let v = (d.dot(ev_oriented) * sy + oy).clamp(0.02, 0.98);
-            DVec3::new(u, v, 0.0)
+            let uv = proj.project(p);
+            DVec3::new(uv.x, uv.y, 0.0)
         };
 
-        // Shared 2D corner points
         let mut corners_2d = Vec::with_capacity(n);
         for e in edges {
             corners_2d.push(map_3d_to_uv(e.evaluate(0.0)));
@@ -4712,10 +4801,10 @@ fn embed_loop_into_uv_trim(edges: &[ExactNurbsCurve]) -> Vec<TrimmedBoundaryEdge
                 curve_uv,
             });
         }
-        return out;
+        return (out, Some(proj));
     }
 
-    // Fallback for extreme >120° deeply folded 3D loops: perimeter-proportioned convex N-gon in [0.10, 0.90]^2
+    // Fallback for extreme >135° deeply folded 3D loops: perimeter-proportioned convex N-gon in [0.10, 0.90]^2
     let mut lengths = Vec::with_capacity(n);
     let mut total_len = 0.0;
     for e in edges {
@@ -4753,17 +4842,49 @@ fn embed_loop_into_uv_trim(edges: &[ExactNurbsCurve]) -> Vec<TrimmedBoundaryEdge
             curve_uv,
         });
     }
-    out
+    (out, None)
 }
 
-/// Solves an XNurbs-style Trimmed N-Sided Variational B-Spline Surface (`N = 3`, `N = 5..24+`)
-/// with:
-/// - Exact ordered closed boundary loop & shared corners
-/// - Smart PCA / convex N-gon 2D UV trim domain embedding
-/// - Exact two-term thin-plate + membrane fairness energy (`w1, w2` from flatness)
-/// - Dense boundary G0 + exact corner pinning + G1 cross-boundary tangent constraints
-/// - Iterative closest-point projection for **1, 2, or N guide rails** and **guide points**
-/// - Automatic adaptive grid refinement (`14x14` -> `18x18`) on heavily bent boundaries!
+#[allow(dead_code)]
+fn embed_loop_into_uv_trim(edges: &[ExactNurbsCurve]) -> Vec<TrimmedBoundaryEdge> {
+    embed_loop_into_uv_trim_with_projector(edges).0
+}
+
+/// Clamps an arbitrary UV point safely inside `trim_poly` (pulling slightly inward along the
+/// centroid ray if the initial 3D projection landed just outside).
+fn clamp_uv_inside_trim(uv: DVec2, trim_poly: &[DVec2]) -> DVec2 {
+    if trim_poly.len() < 3 || point_in_poly_2d(uv, trim_poly) {
+        return DVec2::new(uv.x.clamp(0.03, 0.97), uv.y.clamp(0.03, 0.97));
+    }
+    let mut cx = 0.0_f64;
+    let mut cy = 0.0_f64;
+    for &p in trim_poly {
+        cx += p.x;
+        cy += p.y;
+    }
+    let center = DVec2::new(cx / trim_poly.len() as f64, cy / trim_poly.len() as f64);
+    let mut best_p = center;
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..trim_poly.len() {
+        let (_, q, d2) = closest_on_seg_2d(uv, trim_poly[i], trim_poly[(i + 1) % trim_poly.len()]);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_p = q;
+        }
+    }
+    let inward = (center - best_p).normalize_or(DVec2::ZERO);
+    let p = best_p + inward * 0.018;
+    DVec2::new(p.x.clamp(0.03, 0.97), p.y.clamp(0.03, 0.97))
+}
+
+/// Solves an **xNURBS-style Class-A Variational Energy-Minimization N-Sided Surface** (`N >= 3`):
+/// - Newell/PCA optimal UV trim embedding (zero foreshortening on 3D dome loops)
+/// - Full isotropic 1st + 2nd + 3rd order Class-A fairness energy:
+///   `w1 (S_u^2 + S_v^2) + w2 (S_uu^2 + 2 S_uv^2 + S_vv^2) + w3 (S_uuu^2 + 3 S_uuv^2 + 3 S_uvv^2 + S_vvv^2)`
+/// - Newell-seeded initial UV projection for interior guide rails & guide points (so Pass 0
+///   already captures full dome elevation instead of pinching!)
+/// - Augmented-Lagrangian boundary-lock duals + guide duals so boundary curves stay razor-tight
+///   even under strong interior guide rails and guide points!
 #[allow(clippy::too_many_arguments)]
 pub fn solve_variational_nsided_surface(
     ordered_edges: Vec<ExactNurbsCurve>,
@@ -4774,7 +4895,7 @@ pub fn solve_variational_nsided_surface(
     flatness: f64,
 ) -> VariationalBSplineSurface {
     let n = ordered_edges.len().max(3);
-    let trim_edges = embed_loop_into_uv_trim(&ordered_edges);
+    let (trim_edges, uv_projector) = embed_loop_into_uv_trim_with_projector(&ordered_edges);
 
     // Build dense 2D trim polygon for inside/outside containment & boundary distance taper
     let mut trim_poly = Vec::with_capacity(n * 12);
@@ -4807,14 +4928,12 @@ pub fn solve_variational_nsided_surface(
         best_d2.sqrt()
     };
 
-    // Active rails with influence > 0
     let active_rails: Vec<(&ExactNurbsCurve, f64)> = guide_rails
         .iter()
         .copied()
         .filter(|(_, inf)| *inf > 1e-4)
         .collect();
 
-    // Measure 3D loop bounding diagonal for adaptive tolerance checking
     let mut bmin = DVec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut bmax = DVec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for e in &ordered_edges {
@@ -4858,16 +4977,15 @@ pub fn solve_variational_nsided_surface(
         let (g0u, g1u, g2u, g3u) = assemble_fairness_gram_1d(nu, deg_u, &knots_u);
         let (g0v, g1v, g2v, g3v) = assemble_fairness_gram_1d(nv, deg_v, &knots_v);
         let (w1, w2) = xnurbs_flatness_weights(flatness);
-        // Normalize 3rd-order term across grid resolutions so g3 (~nu^5) never fights G0 edges
+        // Full isotropic 3rd-order Class-A jerk energy (S_uuu^2 + 3 S_uuv^2 + 3 S_uvv^2 + S_vvv^2)
+        // normalized across grid resolution so fairness stays curvature-smooth without pinching.
         let res_scale = (12.0 / nu as f64).powi(3);
-        let w3 = 0.012 * w2 * res_scale;
+        let w3 = 0.018 * w2 * res_scale;
 
         let total_cps = nu * nv;
         let idx = |i: usize, j: usize| i * nv + j;
 
-        let mut h_base = vec![vec![0.0_f64; total_cps]; total_cps];
-        let mut rhs_base = vec![DVec3::ZERO; total_cps];
-
+        let mut h_energy = vec![vec![0.0_f64; total_cps]; total_cps];
         let fair_scale = fairness.clamp(0.05, 1.5);
         for i1 in 0..nu {
             for j1 in 0..nv {
@@ -4880,13 +4998,15 @@ pub fn solve_variational_nsided_surface(
                                     + 2.0 * g1u[i1][i2] * g1v[j1][j2]
                                     + g0u[i1][i2] * g2v[j1][j2])
                                 + w3 * (g3u[i1][i2] * g0v[j1][j2]
+                                    + 3.0 * g2u[i1][i2] * g1v[j1][j2]
+                                    + 3.0 * g1u[i1][i2] * g2v[j1][j2]
                                     + g0u[i1][i2] * g3v[j1][j2]));
                         if kval.abs() > 1e-15 {
-                            h_base[row][idx(i2, j2)] += kval;
+                            h_energy[row][idx(i2, j2)] += kval;
                         }
                     }
                 }
-                h_base[row][row] += 1e-8;
+                h_energy[row][row] += 1e-8;
             }
         }
 
@@ -4917,7 +5037,6 @@ pub fn solve_variational_nsided_surface(
                 }
             };
 
-        // General directional derivative constraint of order 1, 2, or 3 along unit UV vector `dir_uv`
         let add_dir_deriv_order_cst = |h: &mut [Vec<f64>],
                                        rhs: &mut [DVec3],
                                        u: f64,
@@ -4970,16 +5089,20 @@ pub fn solve_variational_nsided_surface(
             }
         };
 
-        // Dense G0 boundary constraints + extra corner weight + true G1..G5 directional derivative constraints
-        let w_g0 = 1.6e5;
-        let w_corner = 6.4e5;
+        // Pre-sample boundary G0 samples so Augmented-Lagrangian boundary-lock duals can tighten
+        // every boundary edge to <1e-4 watertight accuracy even under steep interior rails!
+        let w_g0 = 2.4e5;
+        let w_corner = 9.0e5;
         let w_g1 = 55.0;
         let w_g2 = 12.0;
         let w_g3 = 1.4;
         let edge_samples = if n <= 6 { 32usize } else if n <= 12 { 24 } else { 18 };
 
+        let mut h_base = h_energy;
+        let mut rhs_ribbons = vec![DVec3::ZERO; total_cps];
+        let mut boundary_samples: Vec<(DVec2, DVec3, f64)> = Vec::new();
+
         for (ei, te) in trim_edges.iter().enumerate() {
-            // Compute average UV-to-3D metric along this edge to prevent local UV speed spikes
             let mut metric_sum = 0.0_f64;
             let mut metric_cnt = 0usize;
             for k in 1..edge_samples {
@@ -5004,16 +5127,9 @@ pub fn solve_variational_nsided_surface(
                 let uv3 = te.curve_uv.evaluate(s);
                 let pt3 = te.curve_3d.evaluate(s);
                 let is_corner = k == 0 || k == edge_samples;
-                add_pos_cst(
-                    &mut h_base,
-                    &mut rhs_base,
-                    uv3.x,
-                    uv3.y,
-                    pt3,
-                    if is_corner { w_corner } else { w_g0 },
-                );
+                let bw = if is_corner { w_corner } else { w_g0 };
+                boundary_samples.push((DVec2::new(uv3.x, uv3.y), pt3, bw));
 
-                // Optional G1..G5 inward cross-boundary directional derivative constraints
                 if !is_corner {
                     if let Some(rib) = edge_ribbons.get(ei) {
                         let ord = rib.continuity.order();
@@ -5024,8 +5140,8 @@ pub fn solve_variational_nsided_surface(
                             let t2_len = t2.length();
                             let c3_len = c3_ev.d1.length();
                             if t2_len > 1e-6 && c3_len > 1e-6 {
-                                // Signed-area-verified inward normal in UV space
-                                let n_in = DVec2::new(-t2.y / t2_len, t2.x / t2_len) * trim_inward_sign;
+                                let n_in =
+                                    DVec2::new(-t2.y / t2_len, t2.x / t2_len) * trim_inward_sign;
                                 let local_metric = (c3_len / t2_len)
                                     .clamp(avg_metric * 0.4, avg_metric * 2.5);
                                 let eff_ten = (rib.tension.clamp(0.2, 1.8) * 0.68).min(1.05);
@@ -5038,7 +5154,7 @@ pub fn solve_variational_nsided_surface(
                                         let boost = 1.0 + 0.12 * (ord.saturating_sub(1)) as f64;
                                         add_dir_deriv_order_cst(
                                             &mut h_base,
-                                            &mut rhs_base,
+                                            &mut rhs_ribbons,
                                             uv3.x,
                                             uv3.y,
                                             n_in,
@@ -5048,7 +5164,6 @@ pub fn solve_variational_nsided_surface(
                                         );
                                     }
                                 }
-
                                 if ord >= 2
                                     && let Some(ref cc) = rib.inward_curvature_curve
                                 {
@@ -5056,19 +5171,17 @@ pub fn solve_variational_nsided_surface(
                                     let max_c = 2.5 / diag.max(0.05);
                                     let len = raw.length();
                                     let cl = if len > max_c { raw * (max_c / len) } else { raw };
-                                    let target_d2 = cl * (metric * metric);
                                     add_dir_deriv_order_cst(
                                         &mut h_base,
-                                        &mut rhs_base,
+                                        &mut rhs_ribbons,
                                         uv3.x,
                                         uv3.y,
                                         n_in,
                                         2,
-                                        target_d2,
+                                        cl * (metric * metric),
                                         w_g2 * win,
                                     );
                                 }
-
                                 if ord >= 3
                                     && let Some(ref jc) = rib.inward_jerk_curve
                                 {
@@ -5076,16 +5189,15 @@ pub fn solve_variational_nsided_surface(
                                     let max_j = 5.0 / (diag * diag).max(0.01);
                                     let len = raw.length();
                                     let cl = if len > max_j { raw * (max_j / len) } else { raw };
-                                    let target_d3 = cl * (metric * metric * metric);
                                     let boost3 = if ord >= 4 { 1.25 } else { 1.0 };
                                     add_dir_deriv_order_cst(
                                         &mut h_base,
-                                        &mut rhs_base,
+                                        &mut rhs_ribbons,
                                         uv3.x,
                                         uv3.y,
                                         n_in,
                                         3,
-                                        target_d3,
+                                        cl * (metric * metric * metric),
                                         w_g3 * boost3 * win,
                                     );
                                 }
@@ -5096,13 +5208,20 @@ pub fn solve_variational_nsided_surface(
             }
         }
 
-        // Pass 0: Solve smooth boundary-constrained variational surface
-        let mut cps = vec![vec![DVec3::ZERO; nv]; nu];
-        if let Some(sol) = cholesky_solve_dvec3(&h_base, &rhs_base) {
-            for i in 0..nu {
-                for j in 0..nv {
-                    cps[i][j] = sol[idx(i, j)];
-                }
+        // Accumulate boundary LHS once into h_base; RHS uses boundary_duals per pass
+        let mut rhs_b0 = rhs_ribbons.clone();
+        for &(uv, pt3, bw) in &boundary_samples {
+            add_pos_cst(&mut h_base, &mut rhs_b0, uv.x, uv.y, pt3, bw);
+        }
+
+        // Prepare interior guide rail & guide point targets
+        let samples_per_rail = 23usize;
+        let mut rail_targets: Vec<(DVec3, f64)> = Vec::new();
+        for &(r, inf) in &active_rails {
+            let inf_c = inf.clamp(0.0, 1.0);
+            for k in 0..samples_per_rail {
+                let t = k as f64 / (samples_per_rail - 1) as f64;
+                rail_targets.push((r.evaluate(t), inf_c));
             }
         }
 
@@ -5111,85 +5230,139 @@ pub fn solve_variational_nsided_surface(
             degree_v: deg_v,
             knots_u: knots_u.clone(),
             knots_v: knots_v.clone(),
-            control_points: cps,
+            control_points: vec![vec![DVec3::ZERO; nv]; nu],
             trim_edges: Some(trim_edges.clone()),
         };
 
-        // Pass 1..4: Smooth Zero-Bulge Guide Rail & Point Solver with Per-Rail Influence [0..1]
-        if !active_rails.is_empty() || !guide_points.is_empty() {
-            let max_dual = diag * 0.16;
-            let samples_per_rail = 21usize;
-
-            let mut rail_targets: Vec<(DVec3, f64)> = Vec::new();
-            for &(r, inf) in &active_rails {
-                let inf_c = inf.clamp(0.0, 1.0);
-                for k in 0..samples_per_rail {
-                    let t = k as f64 / (samples_per_rail - 1) as f64;
-                    rail_targets.push((r.evaluate(t), inf_c));
-                }
-            }
-            let mut rail_duals = vec![DVec3::ZERO; rail_targets.len()];
-            let mut pt_duals = vec![DVec3::ZERO; guide_points.len()];
-
-            let any_exact = active_rails.iter().any(|(_, inf)| *inf >= 0.985) || !guide_points.is_empty();
-            let num_passes = if any_exact { 4usize } else { 2usize };
-
-            for pass in 0..num_passes {
-                let mut h_iter = h_base.clone();
-                let mut rhs_iter = rhs_base.clone();
-
-                for (m, &(q, inf)) in rail_targets.iter().enumerate() {
-                    let (uv, _) = surf.closest_uv(q, Some(&trim_poly));
+        // Pass 0: Solve initial surface — if Newell/PCA projector is available, include initial
+        // projected guide rails & points RIGHT ON PASS 0 so 3D domes start cleanly inflated!
+        {
+            let mut h0 = h_base.clone();
+            let mut rhs0 = rhs_b0.clone();
+            if let Some(proj) = uv_projector {
+                for &(q, inf) in &rail_targets {
+                    let uv = clamp_uv_inside_trim(proj.project(q), &trim_poly);
                     let d_edge = dist_to_trim_boundary(uv);
                     if d_edge < 0.012 {
                         continue;
                     }
                     let t_edge = ((d_edge - 0.012) / 0.068).clamp(0.0, 1.0);
                     let edge_fade = t_edge * t_edge * (3.0 - 2.0 * t_edge);
-
-                    let (w_rail, target_q) = if inf >= 0.985 {
-                        if pass > 0 {
-                            let res = q - surf.evaluate(uv.x, uv.y);
-                            let mut next_d = rail_duals[m] + res * 0.40;
-                            let dlen = next_d.length();
-                            if dlen > max_dual {
-                                next_d = next_d * (max_dual / dlen);
-                            }
-                            rail_duals[m] = next_d;
-                        }
-                        ((2200.0 + 1800.0 * pass as f64) * edge_fade, q + rail_duals[m])
+                    let w0 = if inf >= 0.985 {
+                        3400.0 * edge_fade
                     } else {
-                        let spring = (inf * inf) / (1.0 - 0.86 * inf);
-                        ((45.0 + 1150.0 * spring) * edge_fade, q)
+                        (60.0 + 1400.0 * inf * inf) * edge_fade
                     };
-                    add_pos_cst(&mut h_iter, &mut rhs_iter, uv.x, uv.y, target_q, w_rail);
+                    add_pos_cst(&mut h0, &mut rhs0, uv.x, uv.y, q, w0);
                 }
-                for (m, &gp) in guide_points.iter().enumerate() {
-                    let (uv, _) = surf.closest_uv(gp, Some(&trim_poly));
+                for &gp in guide_points {
+                    let uv = clamp_uv_inside_trim(proj.project(gp), &trim_poly);
                     let d_edge = dist_to_trim_boundary(uv);
-                    if d_edge < 0.010 {
-                        continue;
+                    if d_edge >= 0.010 {
+                        let t_edge = ((d_edge - 0.010) / 0.050).clamp(0.0, 1.0);
+                        let edge_fade = t_edge * t_edge * (3.0 - 2.0 * t_edge);
+                        add_pos_cst(&mut h0, &mut rhs0, uv.x, uv.y, gp, 4800.0 * edge_fade);
                     }
-                    let t_edge = ((d_edge - 0.010) / 0.050).clamp(0.0, 1.0);
-                    let edge_fade = t_edge * t_edge * (3.0 - 2.0 * t_edge);
-                    if pass > 0 {
-                        let res = gp - surf.evaluate(uv.x, uv.y);
-                        let mut next_d = pt_duals[m] + res * 0.45;
-                        let dlen = next_d.length();
-                        if dlen > max_dual {
-                            next_d = next_d * (max_dual / dlen);
-                        }
-                        pt_duals[m] = next_d;
-                    }
-                    let w_pt = (3800.0 + 2600.0 * pass as f64) * edge_fade;
-                    add_pos_cst(&mut h_iter, &mut rhs_iter, uv.x, uv.y, gp + pt_duals[m], w_pt);
                 }
+            }
+            if let Some(sol) = cholesky_solve_dvec3(&h0, &rhs0) {
+                for i in 0..nu {
+                    for j in 0..nv {
+                        surf.control_points[i][j] = sol[idx(i, j)];
+                    }
+                }
+            }
+        }
 
-                if let Some(sol) = cholesky_solve_dvec3(&h_iter, &rhs_iter) {
-                    for i in 0..nu {
-                        for j in 0..nv {
-                            surf.control_points[i][j] = sol[idx(i, j)];
+        // Iterative xNURBS UV re-projection + Augmented-Lagrangian boundary & guide locking
+        let max_dual = diag * 0.14;
+        let max_bdual = diag * 0.04;
+        let mut boundary_duals = vec![DVec3::ZERO; boundary_samples.len()];
+        let mut rail_duals = vec![DVec3::ZERO; rail_targets.len()];
+        let mut pt_duals = vec![DVec3::ZERO; guide_points.len()];
+
+        let has_guides = !rail_targets.is_empty() || !guide_points.is_empty();
+        let num_passes = if has_guides { 4usize } else { 1usize };
+
+        for pass in 0..num_passes {
+            // Update boundary Augmented-Lagrangian duals to eliminate any boundary pull-away
+            for (bi, &(uv, pt3, _)) in boundary_samples.iter().enumerate() {
+                let err = pt3 - surf.evaluate(uv.x, uv.y);
+                let mut next_d = boundary_duals[bi] + err * 0.55;
+                let dlen = next_d.length();
+                if dlen > max_bdual {
+                    next_d = next_d * (max_bdual / dlen);
+                }
+                boundary_duals[bi] = next_d;
+            }
+
+            let mut h_iter = h_base.clone();
+            let mut rhs_iter = rhs_ribbons.clone();
+            for (bi, &(uv, pt3, bw)) in boundary_samples.iter().enumerate() {
+                // Only add RHS (LHS already in h_base!)
+                let (su_span, bu, _, _) = bspline_basis_derivs2_stack(deg_u, &knots_u, nu, uv.x);
+                let (sv_span, bv, _, _) = bspline_basis_derivs2_stack(deg_v, &knots_v, nv, uv.y);
+                let tgt = pt3 + boundary_duals[bi];
+                for a in 0..=deg_u {
+                    let iu = su_span + a - deg_u;
+                    for b in 0..=deg_v {
+                        let iv = sv_span + b - deg_v;
+                        let c = bu[a] * bv[b];
+                        if c.abs() > 1e-14 {
+                            rhs_iter[idx(iu, iv)] = rhs_iter[idx(iu, iv)] + tgt * (bw * c);
                         }
+                    }
+                }
+            }
+
+            for (m, &(q, inf)) in rail_targets.iter().enumerate() {
+                let (uv, _) = surf.closest_uv(q, Some(&trim_poly));
+                let d_edge = dist_to_trim_boundary(uv);
+                if d_edge < 0.012 {
+                    continue;
+                }
+                let t_edge = ((d_edge - 0.012) / 0.068).clamp(0.0, 1.0);
+                let edge_fade = t_edge * t_edge * (3.0 - 2.0 * t_edge);
+
+                let (w_rail, target_q) = if inf >= 0.985 {
+                    let res = q - surf.evaluate(uv.x, uv.y);
+                    let mut next_d = rail_duals[m] + res * 0.42;
+                    let dlen = next_d.length();
+                    if dlen > max_dual {
+                        next_d = next_d * (max_dual / dlen);
+                    }
+                    rail_duals[m] = next_d;
+                    ((2800.0 + 2200.0 * pass as f64) * edge_fade, q + rail_duals[m])
+                } else {
+                    let spring = (inf * inf) / (1.0 - 0.86 * inf);
+                    ((55.0 + 1350.0 * spring) * edge_fade, q)
+                };
+                add_pos_cst(&mut h_iter, &mut rhs_iter, uv.x, uv.y, target_q, w_rail);
+            }
+
+            for (m, &gp) in guide_points.iter().enumerate() {
+                let (uv, _) = surf.closest_uv(gp, Some(&trim_poly));
+                let d_edge = dist_to_trim_boundary(uv);
+                if d_edge < 0.010 {
+                    continue;
+                }
+                let t_edge = ((d_edge - 0.010) / 0.050).clamp(0.0, 1.0);
+                let edge_fade = t_edge * t_edge * (3.0 - 2.0 * t_edge);
+                let res = gp - surf.evaluate(uv.x, uv.y);
+                let mut next_d = pt_duals[m] + res * 0.48;
+                let dlen = next_d.length();
+                if dlen > max_dual {
+                    next_d = next_d * (max_dual / dlen);
+                }
+                pt_duals[m] = next_d;
+                let w_pt = (4400.0 + 3000.0 * pass as f64) * edge_fade;
+                add_pos_cst(&mut h_iter, &mut rhs_iter, uv.x, uv.y, gp + pt_duals[m], w_pt);
+            }
+
+            if let Some(sol) = cholesky_solve_dvec3(&h_iter, &rhs_iter) {
+                for i in 0..nu {
+                    for j in 0..nv {
+                        surf.control_points[i][j] = sol[idx(i, j)];
                     }
                 }
             }
@@ -5200,13 +5373,12 @@ pub fn solve_variational_nsided_surface(
 
     let has_guides = !active_rails.is_empty() || !guide_points.is_empty();
     let init_n = if max_bend > 1.4 || n >= 8 || has_guides || deg >= 4 {
-        17usize
+        18usize
     } else {
-        14usize
+        15usize
     };
     let mut surf = solve_at_res(init_n);
 
-    // Measure max boundary & exact-rail deviation; auto-refine up to 24x24 when needed!
     let mut max_err = 0.0_f64;
     for te in &trim_edges {
         for k in 0..=12 {
@@ -5228,8 +5400,462 @@ pub fn solve_variational_nsided_surface(
             max_err = max_err.max(p_surf.dist(q));
         }
     }
-    if max_err > diag * 0.0008 && init_n < 24 {
+    if max_err > diag * 0.0007 && init_n < 24 {
         surf = solve_at_res(24);
+    }
+
+    surf
+}
+
+/// 1:1 FreeCAD **Surface Filling** (`BRepFill_Filling` / `GeomPlate_BuildPlateSurface`) kernel:
+/// - Constructs an optimal initial plane via the Newell area-weighted normal / PCA of ALL
+///   boundary edges (and non-boundary guide curves)
+/// - Minimizes the exact thin-plate biharmonic bending functional
+///   `iint (S_uu^2 + 2 S_uv^2 + S_vv^2) du dv` (with optional `anisotropy` scaling)
+/// - Supports 2-edge closed loops, 1 closed loop, or 3..24+ boundary edges with per-edge G0/G1/G2
+///   continuity, non-boundary guide rails (`guide_rails`), and free guide points (`guide_points`)
+/// - Runs `nb_iter` Gauss-Newton UV re-projection & watertight boundary-lock passes!
+#[allow(clippy::too_many_arguments)]
+pub fn solve_freecad_filling_kernel(
+    ordered_edges: Vec<ExactNurbsCurve>,
+    edge_ribbons: Vec<EdgeRibbonSpec>,
+    guide_rails: &[(&ExactNurbsCurve, f64)],
+    guide_points: &[DVec3],
+    degree: usize,
+    nb_pts_on_cur: usize,
+    nb_iter: usize,
+    anisotropy: bool,
+) -> VariationalBSplineSurface {
+    let n = ordered_edges.len().max(3);
+    let (trim_edges, uv_projector) = embed_loop_into_uv_trim_with_projector(&ordered_edges);
+
+    let mut trim_poly = Vec::with_capacity(n * 12);
+    for te in &trim_edges {
+        for k in 0..12 {
+            let p = te.curve_uv.evaluate(k as f64 / 12.0);
+            trim_poly.push(DVec2::new(p.x, p.y));
+        }
+    }
+    let mut trim_area2 = 0.0_f64;
+    for i in 0..trim_poly.len() {
+        let a = trim_poly[i];
+        let b = trim_poly[(i + 1) % trim_poly.len()];
+        trim_area2 += a.x * b.y - b.x * a.y;
+    }
+    let trim_inward_sign = if trim_area2 >= 0.0 { 1.0 } else { -1.0 };
+
+    let dist_to_trim_boundary = |uv: DVec2| -> f64 {
+        let m = trim_poly.len();
+        if m < 2 {
+            return uv.x.min(1.0 - uv.x).min(uv.y).min(1.0 - uv.y);
+        }
+        let mut best_d2 = f64::INFINITY;
+        for i in 0..m {
+            let (_, _, d2) = closest_on_seg_2d(uv, trim_poly[i], trim_poly[(i + 1) % m]);
+            if d2 < best_d2 {
+                best_d2 = d2;
+            }
+        }
+        best_d2.sqrt()
+    };
+
+    let active_rails: Vec<(&ExactNurbsCurve, f64)> = guide_rails
+        .iter()
+        .copied()
+        .filter(|(_, inf)| *inf > 1e-4)
+        .collect();
+
+    let mut bmin = DVec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut bmax = DVec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for e in &ordered_edges {
+        for k in 0..=8 {
+            let p = e.evaluate(k as f64 / 8.0);
+            bmin.x = bmin.x.min(p.x);
+            bmin.y = bmin.y.min(p.y);
+            bmin.z = bmin.z.min(p.z);
+            bmax.x = bmax.x.max(p.x);
+            bmax.y = bmax.y.max(p.y);
+            bmax.z = bmax.z.max(p.z);
+        }
+    }
+    let diag = (bmax - bmin).length().max(0.1);
+    let deg = degree.clamp(2, 5);
+    let edge_samples = nb_pts_on_cur.clamp(10, 40);
+    let iters = nb_iter.clamp(1, 6);
+
+    let (aniso_u, aniso_v) = if anisotropy {
+        if let Some(proj) = uv_projector {
+            let ratio = (proj.sy / proj.sx.max(1e-6)).clamp(0.4, 2.5);
+            (ratio, 1.0 / ratio)
+        } else {
+            (1.0, 1.0)
+        }
+    } else {
+        (1.0, 1.0)
+    };
+
+    let solve_plate = |grid_n: usize| -> VariationalBSplineSurface {
+        let nu = grid_n.max(deg + 10);
+        let nv = grid_n.max(deg + 10);
+        let knots_u = clamped_uniform_knots_f64(nu, deg);
+        let knots_v = clamped_uniform_knots_f64(nv, deg);
+        let (g0u, g1u, g2u, _) = assemble_fairness_gram_1d(nu, deg, &knots_u);
+        let (g0v, g1v, g2v, _) = assemble_fairness_gram_1d(nv, deg, &knots_v);
+
+        let total_cps = nu * nv;
+        let idx = |i: usize, j: usize| i * nv + j;
+
+        // Pure FreeCAD GeomPlate thin-plate bending energy + tiny membrane stabilizer
+        let mut h_base = vec![vec![0.0_f64; total_cps]; total_cps];
+        let mut rhs_ribbons = vec![DVec3::ZERO; total_cps];
+        let w_plate = 1.0_f64;
+        let w_mem = 0.015_f64;
+        for i1 in 0..nu {
+            for j1 in 0..nv {
+                let row = idx(i1, j1);
+                for i2 in 0..nu {
+                    for j2 in 0..nv {
+                        let kval = w_plate
+                            * (aniso_u * aniso_u * g2u[i1][i2] * g0v[j1][j2]
+                                + 2.0 * g1u[i1][i2] * g1v[j1][j2]
+                                + aniso_v * aniso_v * g0u[i1][i2] * g2v[j1][j2])
+                            + w_mem * (g1u[i1][i2] * g0v[j1][j2] + g0u[i1][i2] * g1v[j1][j2]);
+                        if kval.abs() > 1e-15 {
+                            h_base[row][idx(i2, j2)] += kval;
+                        }
+                    }
+                }
+                h_base[row][row] += 1e-8;
+            }
+        }
+
+        let add_pos_cst =
+            |h: &mut [Vec<f64>], rhs: &mut [DVec3], u: f64, v: f64, target: DVec3, w: f64| {
+                let (su_span, bu, _, _) = bspline_basis_derivs2_stack(deg, &knots_u, nu, u);
+                let (sv_span, bv, _, _) = bspline_basis_derivs2_stack(deg, &knots_v, nv, v);
+                let mut active = [(0usize, 0.0_f64); 36];
+                let mut count = 0usize;
+                for a in 0..=deg {
+                    let iu = su_span + a - deg;
+                    for b in 0..=deg {
+                        let iv = sv_span + b - deg;
+                        let c = bu[a] * bv[b];
+                        if c.abs() > 1e-14 {
+                            active[count] = (idx(iu, iv), c);
+                            count += 1;
+                        }
+                    }
+                }
+                for p1 in 0..count {
+                    let (r_i, r_c) = active[p1];
+                    rhs[r_i] = rhs[r_i] + target * (w * r_c);
+                    for p2 in 0..count {
+                        let (c_i, c_c) = active[p2];
+                        h[r_i][c_i] += w * r_c * c_c;
+                    }
+                }
+            };
+
+        let add_dir_deriv = |h: &mut [Vec<f64>],
+                             rhs: &mut [DVec3],
+                             u: f64,
+                             v: f64,
+                             dir_uv: DVec2,
+                             order: usize,
+                             target_deriv: DVec3,
+                             w: f64| {
+            if w <= 1e-12 || order > deg {
+                return;
+            }
+            let (su_span, du) = bspline_basis_derivs_stack(deg, &knots_u, nu, u, order);
+            let (sv_span, dv) = bspline_basis_derivs_stack(deg, &knots_v, nv, v, order);
+            let nx = dir_uv.x;
+            let ny = dir_uv.y;
+            let mut active = [(0usize, 0.0_f64); 36];
+            let mut count = 0usize;
+            for a in 0..=deg {
+                let iu = su_span + a - deg;
+                for b in 0..=deg {
+                    let iv = sv_span + b - deg;
+                    let c = match order {
+                        1 => nx * du[1][a] * dv[0][b] + ny * du[0][a] * dv[1][b],
+                        2 => {
+                            nx * nx * du[2][a] * dv[0][b]
+                                + 2.0 * nx * ny * du[1][a] * dv[1][b]
+                                + ny * ny * du[0][a] * dv[2][b]
+                        }
+                        _ => 0.0,
+                    };
+                    if c.abs() > 1e-14 {
+                        active[count] = (idx(iu, iv), c);
+                        count += 1;
+                    }
+                }
+            }
+            for p1 in 0..count {
+                let (r_i, r_c) = active[p1];
+                rhs[r_i] = rhs[r_i] + target_deriv * (w * r_c);
+                for p2 in 0..count {
+                    let (c_i, c_c) = active[p2];
+                    h[r_i][c_i] += w * r_c * c_c;
+                }
+            }
+        };
+
+        // Strong boundary constraints (exact watertight FreeCAD BRepFill_Filling boundary edges)
+        let w_g0 = 5.0e5;
+        let w_corner = 1.6e6;
+        let mut boundary_samples: Vec<(DVec2, DVec3, f64)> = Vec::new();
+        for (ei, te) in trim_edges.iter().enumerate() {
+            let mut metric_sum = 0.0_f64;
+            let mut metric_cnt = 0usize;
+            for k in 1..edge_samples {
+                let s = k as f64 / edge_samples as f64;
+                let uv_ev = te.curve_uv.evaluate_derivatives(s);
+                let c3_ev = te.curve_3d.evaluate_derivatives(s);
+                let t2_len = DVec2::new(uv_ev.d1.x, uv_ev.d1.y).length();
+                let c3_len = c3_ev.d1.length();
+                if t2_len > 1e-6 && c3_len > 1e-6 {
+                    metric_sum += c3_len / t2_len;
+                    metric_cnt += 1;
+                }
+            }
+            let avg_metric = if metric_cnt > 0 {
+                metric_sum / metric_cnt as f64
+            } else {
+                diag
+            };
+
+            for k in 0..=edge_samples {
+                let s = k as f64 / edge_samples as f64;
+                let uv3 = te.curve_uv.evaluate(s);
+                let pt3 = te.curve_3d.evaluate(s);
+                let is_corner = k == 0 || k == edge_samples;
+                let bw = if is_corner { w_corner } else { w_g0 };
+                boundary_samples.push((DVec2::new(uv3.x, uv3.y), pt3, bw));
+
+                if !is_corner
+                    && let Some(rib) = edge_ribbons.get(ei)
+                {
+                    let ord = rib.continuity.order();
+                    if ord >= 1 && rib.inward_tangent_curve.is_some() {
+                        let uv_ev = te.curve_uv.evaluate_derivatives(s);
+                        let c3_ev = te.curve_3d.evaluate_derivatives(s);
+                        let t2 = DVec2::new(uv_ev.d1.x, uv_ev.d1.y);
+                        let t2_len = t2.length();
+                        let c3_len = c3_ev.d1.length();
+                        if t2_len > 1e-6 && c3_len > 1e-6 {
+                            let n_in = DVec2::new(-t2.y / t2_len, t2.x / t2_len) * trim_inward_sign;
+                            let metric = (c3_len / t2_len).clamp(avg_metric * 0.4, avg_metric * 2.5);
+                            let win = (4.0 * s * (1.0 - s)).powf(1.2);
+                            if let Some(ref tc) = rib.inward_tangent_curve {
+                                let t_dir = tc.evaluate(s).normalize_or(DVec3::ZERO);
+                                if t_dir.length_sq() > 0.5 {
+                                    add_dir_deriv(
+                                        &mut h_base,
+                                        &mut rhs_ribbons,
+                                        uv3.x,
+                                        uv3.y,
+                                        n_in,
+                                        1,
+                                        t_dir * metric,
+                                        80.0 * win,
+                                    );
+                                }
+                            }
+                            if ord >= 2
+                                && let Some(ref cc) = rib.inward_curvature_curve
+                            {
+                                let raw = cc.evaluate(s);
+                                let max_c = 2.5 / diag.max(0.05);
+                                let len = raw.length();
+                                let cl = if len > max_c { raw * (max_c / len) } else { raw };
+                                add_dir_deriv(
+                                    &mut h_base,
+                                    &mut rhs_ribbons,
+                                    uv3.x,
+                                    uv3.y,
+                                    n_in,
+                                    2,
+                                    cl * (metric * metric),
+                                    16.0 * win,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Accumulate boundary LHS into h_base once
+        let mut rhs_b0 = rhs_ribbons.clone();
+        for &(uv, pt3, bw) in &boundary_samples {
+            add_pos_cst(&mut h_base, &mut rhs_b0, uv.x, uv.y, pt3, bw);
+        }
+
+        // Sample all non-boundary guide rails
+        let mut rail_targets: Vec<(DVec3, f64)> = Vec::new();
+        for &(r, inf) in &active_rails {
+            let inf_c = inf.clamp(0.0, 1.0);
+            for k in 0..edge_samples {
+                let t = k as f64 / (edge_samples - 1).max(1) as f64;
+                rail_targets.push((r.evaluate(t), inf_c));
+            }
+        }
+
+        let mut surf = VariationalBSplineSurface {
+            degree_u: deg,
+            degree_v: deg,
+            knots_u: knots_u.clone(),
+            knots_v: knots_v.clone(),
+            control_points: vec![vec![DVec3::ZERO; nv]; nu],
+            trim_edges: Some(trim_edges.clone()),
+        };
+
+        // Pass 0: Solve initial GeomPlate on the best-fit plane WITH all non-boundary guide curves & points!
+        {
+            let mut h0 = h_base.clone();
+            let mut rhs0 = rhs_b0;
+            if let Some(proj) = uv_projector {
+                for &(q, inf) in &rail_targets {
+                    let uv = clamp_uv_inside_trim(proj.project(q), &trim_poly);
+                    let d_edge = dist_to_trim_boundary(uv);
+                    if d_edge >= 0.008 {
+                        let t_edge = ((d_edge - 0.008) / 0.045).clamp(0.0, 1.0);
+                        let fade = t_edge * t_edge * (3.0 - 2.0 * t_edge);
+                        let w = (12000.0 * inf * inf) * fade;
+                        add_pos_cst(&mut h0, &mut rhs0, uv.x, uv.y, q, w);
+                    }
+                }
+                for &gp in guide_points {
+                    let uv = clamp_uv_inside_trim(proj.project(gp), &trim_poly);
+                    let d_edge = dist_to_trim_boundary(uv);
+                    if d_edge >= 0.008 {
+                        let t_edge = ((d_edge - 0.008) / 0.045).clamp(0.0, 1.0);
+                        let fade = t_edge * t_edge * (3.0 - 2.0 * t_edge);
+                        add_pos_cst(&mut h0, &mut rhs0, uv.x, uv.y, gp, 18000.0 * fade);
+                    }
+                }
+            }
+            if let Some(sol) = cholesky_solve_dvec3(&h0, &rhs0) {
+                for i in 0..nu {
+                    for j in 0..nv {
+                        surf.control_points[i][j] = sol[idx(i, j)];
+                    }
+                }
+            }
+        }
+
+        // Passes 1..=nb_iter: Exact GeomPlate UV re-projection & watertight boundary lock!
+        let max_dual = diag * 0.14;
+        let max_bdual = diag * 0.035;
+        let mut boundary_duals = vec![DVec3::ZERO; boundary_samples.len()];
+        let mut rail_duals = vec![DVec3::ZERO; rail_targets.len()];
+        let mut pt_duals = vec![DVec3::ZERO; guide_points.len()];
+
+        for pass in 0..iters {
+            for (bi, &(uv, pt3, _)) in boundary_samples.iter().enumerate() {
+                let err = pt3 - surf.evaluate(uv.x, uv.y);
+                let mut next_d = boundary_duals[bi] + err * 0.60;
+                let dlen = next_d.length();
+                if dlen > max_bdual {
+                    next_d = next_d * (max_bdual / dlen);
+                }
+                boundary_duals[bi] = next_d;
+            }
+
+            let mut h_iter = h_base.clone();
+            let mut rhs_iter = rhs_ribbons.clone();
+            for (bi, &(uv, pt3, bw)) in boundary_samples.iter().enumerate() {
+                let (su_span, bu, _, _) = bspline_basis_derivs2_stack(deg, &knots_u, nu, uv.x);
+                let (sv_span, bv, _, _) = bspline_basis_derivs2_stack(deg, &knots_v, nv, uv.y);
+                let tgt = pt3 + boundary_duals[bi];
+                for a in 0..=deg {
+                    let iu = su_span + a - deg;
+                    for b in 0..=deg {
+                        let iv = sv_span + b - deg;
+                        let c = bu[a] * bv[b];
+                        if c.abs() > 1e-14 {
+                            rhs_iter[idx(iu, iv)] = rhs_iter[idx(iu, iv)] + tgt * (bw * c);
+                        }
+                    }
+                }
+            }
+
+            for (m, &(q, inf)) in rail_targets.iter().enumerate() {
+                let (uv, _) = surf.closest_uv(q, Some(&trim_poly));
+                let d_edge = dist_to_trim_boundary(uv);
+                if d_edge < 0.008 {
+                    continue;
+                }
+                let t_edge = ((d_edge - 0.008) / 0.045).clamp(0.0, 1.0);
+                let fade = t_edge * t_edge * (3.0 - 2.0 * t_edge);
+                let (w_rail, target_q) = if inf >= 0.985 {
+                    let res = q - surf.evaluate(uv.x, uv.y);
+                    let mut next_d = rail_duals[m] + res * 0.50;
+                    let dlen = next_d.length();
+                    if dlen > max_dual {
+                        next_d = next_d * (max_dual / dlen);
+                    }
+                    rail_duals[m] = next_d;
+                    ((12000.0 + 8000.0 * pass as f64) * fade, q + rail_duals[m])
+                } else {
+                    let spring = (inf * inf) / (1.0 - 0.85 * inf);
+                    ((120.0 + 3200.0 * spring) * fade, q)
+                };
+                add_pos_cst(&mut h_iter, &mut rhs_iter, uv.x, uv.y, target_q, w_rail);
+            }
+
+            for (m, &gp) in guide_points.iter().enumerate() {
+                let (uv, _) = surf.closest_uv(gp, Some(&trim_poly));
+                let d_edge = dist_to_trim_boundary(uv);
+                if d_edge < 0.008 {
+                    continue;
+                }
+                let t_edge = ((d_edge - 0.008) / 0.045).clamp(0.0, 1.0);
+                let fade = t_edge * t_edge * (3.0 - 2.0 * t_edge);
+                let res = gp - surf.evaluate(uv.x, uv.y);
+                let mut next_d = pt_duals[m] + res * 0.55;
+                let dlen = next_d.length();
+                if dlen > max_dual {
+                    next_d = next_d * (max_dual / dlen);
+                }
+                pt_duals[m] = next_d;
+                let w_pt = (16000.0 + 10000.0 * pass as f64) * fade;
+                add_pos_cst(&mut h_iter, &mut rhs_iter, uv.x, uv.y, gp + pt_duals[m], w_pt);
+            }
+
+            if let Some(sol) = cholesky_solve_dvec3(&h_iter, &rhs_iter) {
+                for i in 0..nu {
+                    for j in 0..nv {
+                        surf.control_points[i][j] = sol[idx(i, j)];
+                    }
+                }
+            }
+        }
+
+        surf
+    };
+
+    let init_n = if !active_rails.is_empty() || !guide_points.is_empty() || n >= 6 {
+        19usize
+    } else {
+        16usize
+    };
+    let mut surf = solve_plate(init_n);
+
+    let mut max_err = 0.0_f64;
+    for te in &trim_edges {
+        for k in 0..=12 {
+            let s = k as f64 / 12.0;
+            let uv3 = te.curve_uv.evaluate(s);
+            let p_surf = surf.evaluate(uv3.x, uv3.y);
+            let p_edge = te.curve_3d.evaluate(s);
+            max_err = max_err.max(p_surf.dist(p_edge));
+        }
+    }
+    if max_err > diag * 0.0006 && init_n < 24 {
+        surf = solve_plate(24);
     }
 
     surf
@@ -6407,15 +7033,143 @@ pub fn split_variational_surface_by_signed_distance<F: Fn(DVec3) -> f64>(
         }
     }
 
-    // Pick the longest chain passing through the interior of the active UV trim domain
-    let best_chain = chains
+    // Keep chains that pass through the interior (or span right across the boundary) of the active UV trim domain
+    let mut interior_chains: Vec<Vec<DVec2>> = chains
         .into_iter()
-        .filter(|ch| ch.iter().any(|&p| point_in_poly_2d(p, &domain)))
-        .max_by(|a, b| {
-            let la: f64 = a.windows(2).map(|w| w[0].dist(w[1])).sum();
-            let lb: f64 = b.windows(2).map(|w| w[0].dist(w[1])).sum();
-            la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        .filter(|ch| {
+            ch.iter().any(|&p| point_in_poly_2d(p, &domain))
+                || (ch.len() >= 2
+                    && point_in_poly_2d((ch[0] + ch[ch.len() - 1]) * 0.5, &domain))
+        })
+        .collect();
+    if interior_chains.is_empty() {
+        return None;
+    }
+    interior_chains.sort_by(|a, b| {
+        let la: f64 = a.windows(2).map(|w| w[0].dist(w[1])).sum();
+        let lb: f64 = b.windows(2).map(|w| w[0].dist(w[1])).sum();
+        lb.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Special case: closed/tubular surfaces (e.g. closed Multi-Section Loft) sliced longitudinally
+    // produce TWO separate open UV chains (at u ≈ u1 and u ≈ u2) spanning v=0..1!
+    let is_closed_u_tube = surf.trim_edges.is_none()
+        && interior_chains.len() >= 2
+        && (0..5).all(|k| {
+            let v = k as f64 / 4.0;
+            surf.evaluate(0.0, v).distance(surf.evaluate(1.0, v)) < 1e-2
+        });
+    if is_closed_u_tube {
+        let mut c0 = interior_chains[0].clone();
+        let mut c1 = interior_chains[1].clone();
+        // Orient both chains from v=0 -> v=1 if they span V cleanly
+        let c0_spans_v = (c0.first().unwrap().y - c0.last().unwrap().y).abs() > 0.65;
+        let c1_spans_v = (c1.first().unwrap().y - c1.last().unwrap().y).abs() > 0.65;
+        if c0_spans_v && c1_spans_v {
+            if c0.first().unwrap().y > c0.last().unwrap().y {
+                c0.reverse();
+            }
+            if c1.first().unwrap().y > c1.last().unwrap().y {
+                c1.reverse();
+            }
+            // Sort by mean U so c_left is at lower U and c_right is at higher U
+            let u_mean = |ch: &[DVec2]| ch.iter().map(|p| p.x).sum::<f64>() / ch.len() as f64;
+            let (mut c_left, mut c_right) = if u_mean(&c0) <= u_mean(&c1) {
+                (c0, c1)
+            } else {
+                (c1, c0)
+            };
+            // Pin endpoints strictly onto v=0 and v=1
+            let pin_v = |ch: &mut Vec<DVec2>| {
+                if let Some(first) = ch.first_mut() {
+                    first.y = 0.0;
+                    first.x = first.x.clamp(0.0, 1.0);
+                }
+                if let Some(last) = ch.last_mut() {
+                    last.y = 1.0;
+                    last.x = last.x.clamp(0.0, 1.0);
+                }
+            };
+            pin_v(&mut c_left);
+            pin_v(&mut c_right);
+            let u_l0 = c_left.first().unwrap().x;
+            let u_l1 = c_left.last().unwrap().x;
+            let u_r0 = c_right.first().unwrap().x;
+            let u_r1 = c_right.last().unwrap().x;
+            if u_r0 > u_l0 + 0.02 && u_r1 > u_l1 + 0.02 {
+                // Half 1: middle strip between c_left and c_right:
+                // bottom (u_l0..u_r0 at v=0) -> c_right (v=0..1) -> top (u_r1..u_l1 at v=1) -> c_left rev (v=1..0)
+                let bot_1: Vec<DVec2> = (0..=12)
+                    .map(|k| DVec2::new(u_l0 + (u_r0 - u_l0) * (k as f64 / 12.0), 0.0))
+                    .collect();
+                let top_1: Vec<DVec2> = (0..=12)
+                    .map(|k| DVec2::new(u_r1 + (u_l1 - u_r1) * (k as f64 / 12.0), 1.0))
+                    .collect();
+                let c_left_rev: Vec<DVec2> = c_left.iter().copied().rev().collect();
+                if let (Some(e_b1), Some(e_r1), Some(e_t1), Some(e_l1)) = (
+                    uv_run_to_trim_edge(surf, &bot_1),
+                    uv_run_to_trim_edge(surf, &c_right),
+                    uv_run_to_trim_edge(surf, &top_1),
+                    uv_run_to_trim_edge(surf, &c_left_rev),
+                ) {
+                    // Half 2: complementary wrapped strip around the seam u=1 -> u=0!
+                    // Reparameterize the closed tube with seam shifted to c_right? Even cleaner:
+                    // build a seam-rotated copy of `surf` shifted by `u_shift = 0.5*(u_l0 + u_r0)`
+                    // so Half 2 is a single contiguous non-wrapped strip in `[0,1]^2`!
+                    let u_mid = 0.5 * (u_l0 + u_r0);
+                    let nu_s = surf.nu();
+                    let nv_s = surf.nv();
+                    let mut rot_grid = vec![vec![DVec3::ZERO; nv_s]; nu_s];
+                    for i in 0..nu_s {
+                        let u = (u_mid + i as f64 / (nu_s - 1) as f64).rem_euclid(1.0);
+                        for j in 0..nv_s {
+                            let v = j as f64 / (nv_s - 1) as f64;
+                            rot_grid[i][j] = surf.evaluate(u, v);
+                        }
+                    }
+                    let mut rot_surf = interpolate_bspline_grid_f64(
+                        &rot_grid,
+                        surf.degree_u.min(3),
+                        surf.degree_v.min(3),
+                    );
+                    let map_shift = |p: DVec2| DVec2::new((p.x - u_mid).rem_euclid(1.0), p.y);
+                    let mut r_left: Vec<DVec2> = c_right.iter().map(|&p| map_shift(p)).collect();
+                    let mut r_right: Vec<DVec2> = c_left.iter().map(|&p| map_shift(p)).collect();
+                    pin_v(&mut r_left);
+                    pin_v(&mut r_right);
+                    let rl0 = r_left.first().unwrap().x;
+                    let rl1 = r_left.last().unwrap().x;
+                    let rr0 = r_right.first().unwrap().x;
+                    let rr1 = r_right.last().unwrap().x;
+                    let bot_2: Vec<DVec2> = (0..=12)
+                        .map(|k| DVec2::new(rl0 + (rr0 - rl0) * (k as f64 / 12.0), 0.0))
+                        .collect();
+                    let top_2: Vec<DVec2> = (0..=12)
+                        .map(|k| DVec2::new(rr1 + (rl1 - rr1) * (k as f64 / 12.0), 1.0))
+                        .collect();
+                    let r_left_rev: Vec<DVec2> = r_left.iter().copied().rev().collect();
+                    if let (Some(e_b2), Some(e_r2), Some(e_t2), Some(e_l2)) = (
+                        uv_run_to_trim_edge(&rot_surf, &bot_2),
+                        uv_run_to_trim_edge(&rot_surf, &r_right),
+                        uv_run_to_trim_edge(&rot_surf, &top_2),
+                        uv_run_to_trim_edge(&rot_surf, &r_left_rev),
+                    ) {
+                        let mut surf_1 = surf.clone();
+                        surf_1.trim_edges = Some(vec![e_b1, e_r1, e_t1, e_l1]);
+                        rot_surf.trim_edges = Some(vec![e_b2, e_r2, e_t2, e_l2]);
+                        let s_mid = sdist_fn(surf.evaluate(u_mid, 0.5));
+                        return if s_mid >= 0.0 {
+                            Some((surf_1, rot_surf))
+                        } else {
+                            Some((rot_surf, surf_1))
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    let best_chain = interior_chains.into_iter().next()?;
 
     // 5. Find exact intersections of `best_chain` against tagged `orig_edges` segments
     // Tuple: (chain_seg_idx, chain_t, orig_edge_idx, edge_s, uv_pt, p3_pt)
@@ -7112,16 +7866,55 @@ fn is_exact_curve_closed(c: &ExactNurbsCurve) -> bool {
     len > 1e-4 && c.evaluate(0.0).distance(c.evaluate(1.0)) < (len * 0.03).max(1e-3)
 }
 
-/// Aligns `cur` to `prev` without twisting: handles both open curves (direction flip) and closed
-/// loops (direction flip + optimal cyclic seam parameter rotation).
+/// Resamples an `ExactNurbsCurve` strictly by 3D arc length so mixed section types (circles,
+/// sharp rectangles/polygons, open arcs, splines, split pieces) share uniform parametric speed!
+fn resample_exact_curve_arc_length(c: &ExactNurbsCurve, n_samples: usize) -> Vec<DVec3> {
+    let dense = 160usize;
+    let mut pts = Vec::with_capacity(dense + 1);
+    let mut cum = Vec::with_capacity(dense + 1);
+    let mut acc = 0.0_f64;
+    let p0 = c.evaluate(0.0);
+    pts.push(p0);
+    cum.push(0.0);
+    for k in 1..=dense {
+        let p = c.evaluate(k as f64 / dense as f64);
+        acc += pts[k - 1].distance(p);
+        pts.push(p);
+        cum.push(acc);
+    }
+    let count = n_samples.max(4);
+    if acc < 1e-9 {
+        return vec![p0; count];
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut seg = 0usize;
+    for i in 0..count {
+        let target = acc * (i as f64 / (count - 1) as f64);
+        while seg + 1 < dense && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let d0 = cum[seg];
+        let d1 = cum[seg + 1];
+        let alpha = if (d1 - d0).abs() > 1e-12 {
+            ((target - d0) / (d1 - d0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out.push(pts[seg] * (1.0 - alpha) + pts[seg + 1] * alpha);
+    }
+    out
+}
+
+/// Aligns `cur` to `prev` without twisting: handles open->open, closed->closed, AND mixed
+/// open<->closed transitions (by rotating any closed loop seam to minimize 3D correspondence cost)!
 fn align_loft_section_to_prev(prev: &ExactNurbsCurve, cur: &ExactNurbsCurve) -> ExactNurbsCurve {
-    let closed_prev = is_exact_curve_closed(prev);
     let closed_cur = is_exact_curve_closed(cur);
 
-    if closed_prev && closed_cur {
-        let m = 48usize;
-        let prev_pts: Vec<DVec3> = (0..m).map(|i| prev.evaluate(i as f64 / m as f64)).collect();
-        let cur_pts: Vec<DVec3> = (0..m).map(|i| cur.evaluate(i as f64 / m as f64)).collect();
+    if closed_cur {
+        let m = 64usize;
+        let prev_pts = resample_exact_curve_arc_length(prev, m + 1);
+        let cur_arc = resample_exact_curve_arc_length(cur, m + 1);
+        let cur_pts = &cur_arc[..m];
         let mut best_cost = f64::INFINITY;
         let mut best_shift = 0usize;
         let mut best_rev = false;
@@ -7136,6 +7929,9 @@ fn align_loft_section_to_prev(prev: &ExactNurbsCurve, cur: &ExactNurbsCurve) -> 
                     };
                     cost += (prev_pts[i] - cur_pts[idx]).length_sq();
                 }
+                // Extra endpoint correspondence check for open->closed alignment
+                let end_idx = if rev { shift % m } else { shift % m };
+                cost += 0.25 * (prev_pts[m] - cur_pts[end_idx]).length_sq();
                 if cost < best_cost {
                     best_cost = cost;
                     best_shift = shift;
@@ -7152,22 +7948,29 @@ fn align_loft_section_to_prev(prev: &ExactNurbsCurve, cur: &ExactNurbsCurve) -> 
             };
             aligned_pts.push(cur_pts[idx]);
         }
-        let mut out = ExactNurbsCurve::interpolate_polyline(&aligned_pts, 49);
+        let mut out = ExactNurbsCurve::interpolate_polyline(&aligned_pts, 65);
         out.pin_endpoints(Some(aligned_pts[0]), Some(aligned_pts[0]));
         return out;
     }
 
+    let prev_arc = resample_exact_curve_arc_length(prev, 33);
+    let cur_arc = resample_exact_curve_arc_length(cur, 33);
     let mut d_fwd = 0.0_f64;
     let mut d_rev = 0.0_f64;
-    for k in 0..7 {
-        let t = k as f64 / 6.0;
-        d_fwd += prev.evaluate(t).distance(cur.evaluate(t));
-        d_rev += prev.evaluate(t).distance(cur.evaluate(1.0 - t));
+    for k in 0..33 {
+        d_fwd += (prev_arc[k] - cur_arc[k]).length_sq();
+        d_rev += (prev_arc[k] - cur_arc[32 - k]).length_sq();
     }
     if d_rev + 1e-6 < d_fwd {
-        cur.reversed()
+        let mut rev_pts = cur_arc;
+        rev_pts.reverse();
+        let mut out = ExactNurbsCurve::interpolate_polyline(&rev_pts, 49);
+        out.pin_endpoints(Some(rev_pts[0]), Some(*rev_pts.last().unwrap()));
+        out
     } else {
-        cur.clone()
+        let mut out = ExactNurbsCurve::interpolate_polyline(&cur_arc, 49);
+        out.pin_endpoints(Some(cur_arc[0]), Some(*cur_arc.last().unwrap()));
+        out
     }
 }
 
@@ -7437,13 +8240,21 @@ pub fn solve_multisection_loft_kernel(
         return VariationalBSplineSurface::default_flat();
     }
 
-    // 1. Align every consecutive section cleanly (direction + closed-loop seam rotation)
+    // 1. Arc-length normalize section 0 & align every consecutive section (open, closed, or mixed!)
     let mut sections: Vec<ExactNurbsCurve> = Vec::with_capacity(raw_sections.len() + 1);
-    sections.push(raw_sections[0].clone());
+    let sec0_arc = resample_exact_curve_arc_length(&raw_sections[0], 65);
+    let mut sec0 = ExactNurbsCurve::interpolate_polyline(&sec0_arc, 65);
+    if is_exact_curve_closed(&raw_sections[0]) {
+        sec0.pin_endpoints(Some(sec0_arc[0]), Some(sec0_arc[0]));
+    } else {
+        sec0.pin_endpoints(Some(sec0_arc[0]), Some(*sec0_arc.last().unwrap()));
+    }
+    sections.push(sec0);
     for s in raw_sections.iter().skip(1) {
         let aligned = align_loft_section_to_prev(sections.last().unwrap(), s);
         sections.push(aligned);
     }
+    let all_closed = sections.iter().all(is_exact_curve_closed);
     if closed_loft && sections.len() >= 3 {
         let wrap = align_loft_section_to_prev(sections.last().unwrap(), &sections[0]);
         sections.push(wrap);
@@ -7454,20 +8265,26 @@ pub fn solve_multisection_loft_kernel(
         .iter()
         .map(curve_total_bend_rad)
         .fold(0.0_f64, f64::max);
-    let nu = if max_bend > 2.6 {
-        27
+    let nu = if all_closed || max_bend > 2.6 {
+        33
     } else if max_bend > 1.3 {
-        21
+        25
     } else {
-        17
+        21
     };
     let deg_u = 3usize.min(nu - 1);
     let knots_u = clamped_uniform_knots_f64(nu, deg_u);
 
-    // 2. Interpolate every section onto the shared U knot vector
+    // 2. Interpolate every arc-length-normalized section onto the shared U knot vector
     let mut sec_cps: Vec<Vec<DVec3>> = Vec::with_capacity(m);
     for sec in &sections {
-        sec_cps.push(interpolate_curve_onto_knots(sec, nu, deg_u, &knots_u));
+        let mut cps_u = interpolate_curve_onto_knots(sec, nu, deg_u, &knots_u);
+        if is_exact_curve_closed(sec) {
+            let seam = (cps_u[0] + cps_u[nu - 1]) * 0.5;
+            cps_u[0] = seam;
+            cps_u[nu - 1] = seam;
+        }
+        sec_cps.push(cps_u);
     }
 
     // 3. Chord-length V-parameterization across sections (Piegl & Tiller Section 10.3)
@@ -7475,11 +8292,11 @@ pub fn solve_multisection_loft_kernel(
     let mut total_v = 0.0_f64;
     for k in 1..m {
         let mut avg_d = 0.0_f64;
-        for s in 0..9 {
-            let u = s as f64 / 8.0;
+        for s in 0..17 {
+            let u = s as f64 / 16.0;
             avg_d += sections[k].evaluate(u).distance(sections[k - 1].evaluate(u));
         }
-        total_v += (avg_d / 9.0).max(1e-4);
+        total_v += (avg_d / 17.0).max(1e-4);
         v_params[k] = total_v;
     }
     if total_v > 1e-8 {
@@ -7493,7 +8310,6 @@ pub fn solve_multisection_loft_kernel(
     }
     v_params[0] = 0.0;
     v_params[m - 1] = 1.0;
-    // Guarantee strictly increasing V parameters so cubic interpolation matrix is never singular
     for k in 1..(m - 1) {
         let min_v = v_params[k - 1] + 1e-4;
         let max_v = 1.0 - (m - 1 - k) as f64 * 1e-4;
@@ -7501,8 +8317,7 @@ pub fn solve_multisection_loft_kernel(
     }
 
     // 4. Skin along V (Ruled linear OR Smooth exact cubic B-spline interpolation)
-    let base_surf = if !smooth_sections {
-        // Crisp Ruled Loft through every section (deg_v = 1)
+    let mut base_surf = if !smooth_sections {
         let mut knots_v = Vec::with_capacity(m + 2);
         knots_v.push(0.0);
         knots_v.extend_from_slice(&v_params);
@@ -7522,7 +8337,6 @@ pub fn solve_multisection_loft_kernel(
             trim_edges: None,
         }
     } else if m == 2 {
-        // 2-section smooth loft -> cubic in V (ready for ribbons/rails!)
         let nv = 4usize;
         let deg_v = 3usize;
         let knots_v = clamped_uniform_knots_f64(nv, deg_v);
@@ -7542,7 +8356,6 @@ pub fn solve_multisection_loft_kernel(
             trim_edges: None,
         }
     } else {
-        // 3..32+ sections -> exact chord-length cubic B-spline skinning (passes through EVERY section!)
         let deg_v = (m - 1).min(3);
         let knots_v = knot_averaged_vector_f64(&v_params, deg_v);
         let mut av = vec![vec![0.0_f64; m]; m];
@@ -7571,6 +8384,15 @@ pub fn solve_multisection_loft_kernel(
         }
     };
 
+    if all_closed {
+        let nv_cur = base_surf.nv();
+        for j in 0..nv_cur {
+            let seam = (base_surf.control_points[0][j] + base_surf.control_points[nu - 1][j]) * 0.5;
+            base_surf.control_points[0][j] = seam;
+            base_surf.control_points[nu - 1][j] = seam;
+        }
+    }
+
     // 5. Apply optional Guide Rails (0..100%), Guide Points, or start/end G1..G5 continuity ribbons!
     let has_rails = guide_rails.iter().any(|(_, inf)| *inf > 1e-4);
     let has_ribbons = start_ribbon.is_some_and(|r| {
@@ -7586,7 +8408,7 @@ pub fn solve_multisection_loft_kernel(
             .copied()
             .zip(sections.iter())
             .collect();
-        return variational_refine_surface(
+        let mut refined = variational_refine_surface(
             &base_surf,
             &pinned_v,
             &[],
@@ -7596,15 +8418,481 @@ pub fn solve_multisection_loft_kernel(
             guide_points,
             0.35,
         );
+        if all_closed {
+            let nu_r = refined.nu();
+            let nv_r = refined.nv();
+            for j in 0..nv_r {
+                let seam =
+                    (refined.control_points[0][j] + refined.control_points[nu_r - 1][j]) * 0.5;
+                refined.control_points[0][j] = seam;
+                refined.control_points[nu_r - 1][j] = seam;
+            }
+        }
+        return refined;
     }
 
     base_surf
 }
 
-/// True **Gordon Surface** Boolean Sum kernel (`S_Gordon(u, v) = L_U(u, v) + L_V(u, v) - T_UV(u, v)`),
-/// interpolating an arbitrary compatible network of `M >= 2` U-curves (`v = v_vals[a]`) and `N >= 2`
-/// V-curves (`u = u_vals[b]`), plus optional extra weighted guide rails, guide points, and `G0..G5`
-/// boundary ribbons! Works identically on XY sketches, 3D Datum Plane sketches, and surface edges.
+/// Finds the exact closest-approach parameter pair `(t_u, t_v)` between two 3D NURBS curves
+/// using a 33×33 global grid scan followed by 12-iteration damped Gauss-Newton refinement
+/// (identical to TiGL / FreeCAD Curves Workbench `CTiglInterpolateCurveNetwork::computeIntersections`).
+fn closest_curve_curve_intersection(
+    u_curve: &ExactNurbsCurve,
+    v_curve: &ExactNurbsCurve,
+) -> (f64, f64, DVec3) {
+    let samples = 33usize;
+    let u_pts: Vec<DVec3> = (0..samples)
+        .map(|i| u_curve.evaluate(i as f64 / (samples - 1) as f64))
+        .collect();
+    let v_pts: Vec<DVec3> = (0..samples)
+        .map(|j| v_curve.evaluate(j as f64 / (samples - 1) as f64))
+        .collect();
+
+    let mut best_tu = 0.0_f64;
+    let mut best_tv = 0.0_f64;
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..samples {
+        for j in 0..samples {
+            let d2 = (u_pts[i] - v_pts[j]).length_sq();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_tu = i as f64 / (samples - 1) as f64;
+                best_tv = j as f64 / (samples - 1) as f64;
+            }
+        }
+    }
+
+    let mut tu = best_tu;
+    let mut tv = best_tv;
+    for _ in 0..12 {
+        let eu = u_curve.evaluate_derivatives(tu);
+        let ev = v_curve.evaluate_derivatives(tv);
+        let r = eu.point - ev.point;
+        let j00 = eu.d1.dot(eu.d1) + 1e-10;
+        let j01 = -eu.d1.dot(ev.d1);
+        let j11 = ev.d1.dot(ev.d1) + 1e-10;
+        let b0 = -r.dot(eu.d1);
+        let b1 = r.dot(ev.d1);
+        let det = j00 * j11 - j01 * j01;
+        if det.abs() < 1e-14 {
+            break;
+        }
+        let dtu = (j11 * b0 - j01 * b1) / det;
+        let dtv = (-j01 * b0 + j00 * b1) / det;
+        let n_tu = (tu + dtu).clamp(0.0, 1.0);
+        let n_tv = (tv + dtv).clamp(0.0, 1.0);
+        let cur_d2 = r.length_sq();
+        let next_d2 = (u_curve.evaluate(n_tu) - v_curve.evaluate(n_tv)).length_sq();
+        if next_d2 <= cur_d2 + 1e-14 {
+            tu = n_tu;
+            tv = n_tv;
+            if dtu.abs() + dtv.abs() < 1e-8 {
+                break;
+            }
+        } else {
+            // Backtrack step
+            let h_tu = (tu + 0.5 * dtu).clamp(0.0, 1.0);
+            let h_tv = (tv + 0.5 * dtv).clamp(0.0, 1.0);
+            if (u_curve.evaluate(h_tu) - v_curve.evaluate(h_tv)).length_sq() < cur_d2 {
+                tu = h_tu;
+                tv = h_tv;
+            } else {
+                break;
+            }
+        }
+    }
+    let mid = (u_curve.evaluate(tu) + v_curve.evaluate(tv)) * 0.5;
+    (tu, tv, mid)
+}
+
+/// Strictly monotone **Fritsch-Carlson PCHIP** (Piecewise Cubic Hermite Interpolating Polynomial)
+/// mapping `xs[k] -> ys[k]` (`0 = xs[0] < ... < xs[n-1] = 1`, `0 = ys[0] < ... < ys[n-1] = 1`),
+/// matching TiGL / FreeCAD Curves Workbench `CTiglInterpolateCurveNetwork` reparameterization!
+fn eval_monotone_pchip(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n < 2 {
+        return x.clamp(0.0, 1.0);
+    }
+    if x <= xs[0] {
+        return ys[0];
+    }
+    if x >= xs[n - 1] {
+        return ys[n - 1];
+    }
+    if n == 2 {
+        let t = ((x - xs[0]) / (xs[1] - xs[0]).max(1e-12)).clamp(0.0, 1.0);
+        return ys[0] + t * (ys[1] - ys[0]);
+    }
+
+    // Compute secant slopes delta[k]
+    let mut h = vec![0.0_f64; n - 1];
+    let mut delta = vec![0.0_f64; n - 1];
+    for k in 0..(n - 1) {
+        h[k] = (xs[k + 1] - xs[k]).max(1e-10);
+        delta[k] = (ys[k + 1] - ys[k]) / h[k];
+    }
+    // Fritsch-Carlson weighted harmonic mean slopes
+    let mut m = vec![0.0_f64; n];
+    m[0] = delta[0];
+    m[n - 1] = delta[n - 2];
+    for k in 1..(n - 1) {
+        if delta[k - 1] * delta[k] <= 0.0 {
+            m[k] = 0.0;
+        } else {
+            let w1 = 2.0 * h[k] + h[k - 1];
+            let w2 = h[k] + 2.0 * h[k - 1];
+            m[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k]);
+        }
+    }
+    // Enforce Fritsch-Carlson monotonicity bound (alpha^2 + beta^2 <= 9)
+    for k in 0..(n - 1) {
+        if delta[k].abs() < 1e-12 {
+            m[k] = 0.0;
+            m[k + 1] = 0.0;
+        } else {
+            let alpha = m[k] / delta[k];
+            let beta = m[k + 1] / delta[k];
+            let s2 = alpha * alpha + beta * beta;
+            if s2 > 9.0 {
+                let tau = 3.0 / s2.sqrt();
+                m[k] = tau * alpha * delta[k];
+                m[k + 1] = tau * beta * delta[k];
+            }
+        }
+    }
+
+    let mut seg = 0usize;
+    while seg + 1 < n - 1 && xs[seg + 1] < x {
+        seg += 1;
+    }
+    let hk = h[seg];
+    let t = ((x - xs[seg]) / hk).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    (h00 * ys[seg] + h10 * hk * m[seg] + h01 * ys[seg + 1] + h11 * hk * m[seg + 1]).clamp(0.0, 1.0)
+}
+
+/// Solves a **strictly boundary-clamped interior displacement field** `Delta S(u, v)` on top of
+/// an exact Gordon surface `base` so ALL 4 outer boundary control-point rings (`i = 0, nu-1` and
+/// `j = 0, nv-1`) have `Delta P = 0` identically (**ZERO edge-follow loss!**), while smoothly
+/// fitting any non-spanning extra guide rails, interior guide points, and optional G1..G2 ribbons!
+#[allow(clippy::too_many_arguments)]
+fn apply_boundary_locked_gordon_displacement(
+    base: &VariationalBSplineSurface,
+    pinned_v_sections: &[(f64, &ExactNurbsCurve)],
+    pinned_u_curves: &[(f64, &ExactNurbsCurve)],
+    ribbons: Option<&[EdgeRibbonSpec; 4]>,
+    extra_rails: &[(&ExactNurbsCurve, f64)],
+    guide_points: &[DVec3],
+    fairness: f64,
+) -> VariationalBSplineSurface {
+    let nu = base.nu().clamp(17, 27);
+    let nv = base.nv().clamp(17, 27);
+    let deg_u = 3usize.min(nu - 1);
+    let deg_v = 3usize.min(nv - 1);
+
+    let mut init_grid = vec![vec![DVec3::ZERO; nv]; nu];
+    for i in 0..nu {
+        let u = i as f64 / (nu - 1) as f64;
+        for j in 0..nv {
+            let v = j as f64 / (nv - 1) as f64;
+            init_grid[i][j] = base.evaluate(u, v);
+        }
+    }
+    let resampled = interpolate_bspline_grid_f64(&init_grid, deg_u, deg_v);
+    let knots_u = resampled.knots_u.clone();
+    let knots_v = resampled.knots_v.clone();
+
+    // Only INTERIOR control points `i in 1..nu-1, j in 1..nv-1` are free unknowns!
+    // Boundary CPs (`i == 0`, `i == nu-1`, `j == 0`, `j == nv-1`) have Delta = 0 identically,
+    // mathematically guaranteeing 0.000000 boundary gap (exact edge-follow contact)!
+    let iu_cnt = nu.saturating_sub(2);
+    let iv_cnt = nv.saturating_sub(2);
+    if iu_cnt == 0 || iv_cnt == 0 {
+        return resampled;
+    }
+    let n_free = iu_cnt * iv_cnt;
+    let free_idx = |i: usize, j: usize| -> Option<usize> {
+        if i == 0 || i + 1 == nu || j == 0 || j + 1 == nv {
+            None
+        } else {
+            Some((i - 1) * iv_cnt + (j - 1))
+        }
+    };
+
+    let mut ata = vec![vec![0.0_f64; n_free]; n_free];
+    let mut atb = vec![DVec3::ZERO; n_free];
+
+    let add_eq =
+        |ata: &mut [Vec<f64>], atb: &mut [DVec3], terms: &[(usize, f64)], target: DVec3, w: f64| {
+            if w <= 1e-12 || terms.is_empty() {
+                return;
+            }
+            for &(ia, ca) in terms {
+                let wca = w * ca;
+                atb[ia] = atb[ia] + target * wca;
+                for &(ib, cb) in terms {
+                    ata[ia][ib] += wca * cb;
+                }
+            }
+        };
+
+    // 1. Thin-plate bending energy on Delta_P (keeps deformation C2 smooth & bulge-free)
+    let fair_w = fairness.clamp(0.1, 1.5) * 0.45;
+    let damp_w = 0.015;
+    for i in 1..(nu - 1) {
+        for j in 1..(nv - 1) {
+            if let Some(k) = free_idx(i, j) {
+                ata[k][k] += damp_w;
+            }
+        }
+    }
+    for i in 1..(nu - 1) {
+        for j in 1..(nv - 1) {
+            let mut tu = Vec::with_capacity(3);
+            if let Some(a) = free_idx(i - 1, j) {
+                tu.push((a, 1.0));
+            }
+            if let Some(b) = free_idx(i, j) {
+                tu.push((b, -2.0));
+            }
+            if let Some(c) = free_idx(i + 1, j) {
+                tu.push((c, 1.0));
+            }
+            add_eq(&mut ata, &mut atb, &tu, DVec3::ZERO, fair_w);
+
+            let mut tv = Vec::with_capacity(3);
+            if let Some(a) = free_idx(i, j - 1) {
+                tv.push((a, 1.0));
+            }
+            if let Some(b) = free_idx(i, j) {
+                tv.push((b, -2.0));
+            }
+            if let Some(c) = free_idx(i, j + 1) {
+                tv.push((c, 1.0));
+            }
+            add_eq(&mut ata, &mut atb, &tv, DVec3::ZERO, fair_w);
+        }
+    }
+    for i in 0..(nu - 1) {
+        for j in 0..(nv - 1) {
+            let mut tw = Vec::with_capacity(4);
+            if let Some(k) = free_idx(i, j) {
+                tw.push((k, 1.0));
+            }
+            if let Some(k) = free_idx(i + 1, j) {
+                tw.push((k, -1.0));
+            }
+            if let Some(k) = free_idx(i, j + 1) {
+                tw.push((k, -1.0));
+            }
+            if let Some(k) = free_idx(i + 1, j + 1) {
+                tw.push((k, 1.0));
+            }
+            add_eq(&mut ata, &mut atb, &tw, DVec3::ZERO, fair_w * 0.7);
+        }
+    }
+
+    let eval_free_terms = |u: f64, v: f64| -> Vec<(usize, f64)> {
+        let (su, bu, _, _) = bspline_basis_derivs2_stack(deg_u, &knots_u, nu, u);
+        let (sv, bv, _, _) = bspline_basis_derivs2_stack(deg_v, &knots_v, nv, v);
+        let mut terms = Vec::with_capacity(16);
+        for a in 0..=deg_u {
+            let iu = su + a - deg_u;
+            if iu >= nu {
+                continue;
+            }
+            for b in 0..=deg_v {
+                let iv = sv + b - deg_v;
+                if iv >= nv {
+                    continue;
+                }
+                if let Some(fi) = free_idx(iu, iv) {
+                    let w = bu[a] * bv[b];
+                    if w.abs() > 1e-12 {
+                        terms.push((fi, w));
+                    }
+                }
+            }
+        }
+        terms
+    };
+
+    // 2. Pin internal Gordon network curves tightly (Delta = 0 along every internal U/V network curve!)
+    for &(vk, _) in pinned_v_sections {
+        if vk > 0.02 && vk < 0.98 {
+            for s in 1..24 {
+                let u = s as f64 / 24.0;
+                let terms = eval_free_terms(u, vk);
+                add_eq(&mut ata, &mut atb, &terms, DVec3::ZERO, 1.5e5);
+            }
+        }
+    }
+    for &(uk, _) in pinned_u_curves {
+        if uk > 0.02 && uk < 0.98 {
+            for s in 1..24 {
+                let v = s as f64 / 24.0;
+                let terms = eval_free_terms(uk, v);
+                add_eq(&mut ata, &mut atb, &terms, DVec3::ZERO, 1.5e5);
+            }
+        }
+    }
+
+    // 3. Optional G1 boundary ribbons (adjusts 2nd CP ring only; outer boundary stays locked!)
+    if let Some(rs) = ribbons {
+        let span_u = resampled
+            .evaluate(0.0, 0.5)
+            .distance(resampled.evaluate(1.0, 0.5))
+            .max(0.1);
+        let span_v = resampled
+            .evaluate(0.5, 0.0)
+            .distance(resampled.evaluate(0.5, 1.0))
+            .max(0.1);
+        let apply_v_edge =
+            |ata: &mut [Vec<f64>], atb: &mut [DVec3], v_edge: f64, sign: f64, rib: &EdgeRibbonSpec| {
+                if rib.continuity.order() < 1 {
+                    return;
+                }
+                let Some(ref tc) = rib.inward_tangent_curve else {
+                    return;
+                };
+                let scale = (rib.tension.clamp(0.2, 1.8) * 0.68).min(1.05) * span_v;
+                for s in 1..18 {
+                    let u = s as f64 / 18.0;
+                    let dir = tc.evaluate(u).normalize_or(DVec3::ZERO);
+                    if dir.length_sq() < 0.5 {
+                        continue;
+                    }
+                    let ev_base = resampled.evaluate_derivatives(u, v_edge);
+                    let target_ddv = dir * (sign * scale) - ev_base.sv;
+                    let (su, bu, _, _) = bspline_basis_derivs2_stack(deg_u, &knots_u, nu, u);
+                    let (sv, _, dbv, _) = bspline_basis_derivs2_stack(deg_v, &knots_v, nv, v_edge);
+                    let mut terms = Vec::with_capacity(16);
+                    for a in 0..=deg_u {
+                        let iu = su + a - deg_u;
+                        for b in 0..=deg_v {
+                            let iv = sv + b - deg_v;
+                            if let Some(fi) = free_idx(iu, iv) {
+                                let c = bu[a] * dbv[b];
+                                if c.abs() > 1e-12 {
+                                    terms.push((fi, c));
+                                }
+                            }
+                        }
+                    }
+                    let win = (4.0 * u * (1.0 - u)).powf(1.2);
+                    add_eq(ata, atb, &terms, target_ddv, 180.0 * win);
+                }
+            };
+        apply_v_edge(&mut ata, &mut atb, 0.0, 1.0, &rs[0]);
+        apply_v_edge(&mut ata, &mut atb, 1.0, -1.0, &rs[2]);
+
+        let apply_u_edge =
+            |ata: &mut [Vec<f64>], atb: &mut [DVec3], u_edge: f64, sign: f64, rib: &EdgeRibbonSpec| {
+                if rib.continuity.order() < 1 {
+                    return;
+                }
+                let Some(ref tc) = rib.inward_tangent_curve else {
+                    return;
+                };
+                let scale = (rib.tension.clamp(0.2, 1.8) * 0.68).min(1.05) * span_u;
+                for s in 1..18 {
+                    let v = s as f64 / 18.0;
+                    let dir = tc.evaluate(v).normalize_or(DVec3::ZERO);
+                    if dir.length_sq() < 0.5 {
+                        continue;
+                    }
+                    let ev_base = resampled.evaluate_derivatives(u_edge, v);
+                    let target_ddu = dir * (sign * scale) - ev_base.su;
+                    let (su, _, dbu, _) = bspline_basis_derivs2_stack(deg_u, &knots_u, nu, u_edge);
+                    let (sv, bv, _, _) = bspline_basis_derivs2_stack(deg_v, &knots_v, nv, v);
+                    let mut terms = Vec::with_capacity(16);
+                    for a in 0..=deg_u {
+                        let iu = su + a - deg_u;
+                        for b in 0..=deg_v {
+                            let iv = sv + b - deg_v;
+                            if let Some(fi) = free_idx(iu, iv) {
+                                let c = dbu[a] * bv[b];
+                                if c.abs() > 1e-12 {
+                                    terms.push((fi, c));
+                                }
+                            }
+                        }
+                    }
+                    let win = (4.0 * v * (1.0 - v)).powf(1.2);
+                    add_eq(ata, atb, &terms, target_ddu, 180.0 * win);
+                }
+            };
+        apply_u_edge(&mut ata, &mut atb, 1.0, -1.0, &rs[1]);
+        apply_u_edge(&mut ata, &mut atb, 0.0, 1.0, &rs[3]);
+    }
+
+    // 4. Non-spanning interior guide rails (boundary-faded so corners stay silky smooth)
+    for &(rail, raw_inf) in extra_rails {
+        let inf = raw_inf.clamp(0.0, 1.0);
+        if inf <= 1e-4 {
+            continue;
+        }
+        let r_samples = 25usize;
+        for k in 0..r_samples {
+            let t = k as f64 / (r_samples - 1) as f64;
+            let p_rail = rail.evaluate(t);
+            let (uv, _) = resampled.closest_uv(p_rail, None);
+            let d_edge = uv.x.min(1.0 - uv.x).min(uv.y).min(1.0 - uv.y);
+            if d_edge < 0.015 {
+                continue;
+            }
+            let te = ((d_edge - 0.015) / 0.065).clamp(0.0, 1.0);
+            let fade = te * te * (3.0 - 2.0 * te);
+            let delta = (p_rail - resampled.evaluate(uv.x, uv.y)) * inf;
+            let terms = eval_free_terms(uv.x, uv.y);
+            add_eq(&mut ata, &mut atb, &terms, delta, 4200.0 * inf * inf * fade);
+        }
+    }
+
+    // 5. Interior guide points
+    for &gp in guide_points {
+        let (uv, _) = resampled.closest_uv(gp, None);
+        let d_edge = uv.x.min(1.0 - uv.x).min(uv.y).min(1.0 - uv.y);
+        if d_edge < 0.012 {
+            continue;
+        }
+        let te = ((d_edge - 0.012) / 0.055).clamp(0.0, 1.0);
+        let fade = te * te * (3.0 - 2.0 * te);
+        let delta = gp - resampled.evaluate(uv.x, uv.y);
+        let terms = eval_free_terms(uv.x, uv.y);
+        add_eq(&mut ata, &mut atb, &terms, delta, 6500.0 * fade);
+    }
+
+    let mut out = resampled;
+    if let Some(sol) = cholesky_solve_dvec3(&ata, &atb) {
+        for i in 1..(nu - 1) {
+            for j in 1..(nv - 1) {
+                if let Some(fi) = free_idx(i, j) {
+                    out.control_points[i][j] = out.control_points[i][j] + sol[fi];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True **FreeCAD Curves Workbench / TiGL Gordon Surface** (`CTiglInterpolateCurveNetwork`) kernel:
+/// 1. Computes the exact pairwise curve-curve closest-intersection matrix `(t_u[a][b], t_v[b][a])`
+///    via global scan + damped Gauss-Newton
+/// 2. Averages global intersection parameters `(u_avg[b], v_avg[a])`
+/// 3. Reparameterizes every U-curve and V-curve with strictly monotone **Fritsch-Carlson PCHIP**
+///    so every curve passes through its exact intersection at `(u_avg[b], v_avg[a])`
+/// 4. Applies smooth compatibility correction + exact B-spline Boolean sum
+///    `S_Gordon(u, v) = L_U(u, v) + L_V(u, v) - T_UV(u, v)`
+/// 5. For any extra non-spanning guide rails, guide points, or G1..G5 ribbons, applies a
+///    **strictly boundary-clamped displacement field** (`Delta_P = 0` on all 4 boundary rings)
+///    so edge-follow contact error is identically zero!
 #[allow(clippy::too_many_arguments)]
 pub fn solve_gordon_surface_kernel(
     u_curves: &[ExactNurbsCurve],
@@ -7622,30 +8910,112 @@ pub fn solve_gordon_surface_kernel(
         return VariationalBSplineSurface::default_flat();
     }
 
-    // 1. Build exact averaged intersection matrix Q[a][b] at (u_vals[b], v_vals[a])
+    // 1. Exact TiGL / FreeCAD CurvesWB pairwise intersection matrix `(t_u[a][b], t_v[b][a])`
+    let mut t_u = vec![vec![0.0_f64; n]; m];
+    let mut t_v = vec![vec![0.0_f64; m]; n];
+    let mut q_raw = vec![vec![DVec3::ZERO; n]; m];
+
+    for a in 0..m {
+        for b in 0..n {
+            let (tu, tv, mid) = closest_curve_curve_intersection(&u_curves[a], &v_curves[b]);
+            t_u[a][b] = tu;
+            t_v[b][a] = tv;
+            q_raw[a][b] = mid;
+        }
+        // Pin endpoints & enforce strict monotonicity along U-curve `a`
+        t_u[a][0] = 0.0;
+        t_u[a][n - 1] = 1.0;
+        for b in 1..(n - 1) {
+            let lo = t_u[a][b - 1] + 1e-4;
+            let hi = 1.0 - (n - 1 - b) as f64 * 1e-4;
+            t_u[a][b] = t_u[a][b].clamp(lo, hi.max(lo));
+        }
+    }
+    for b in 0..n {
+        t_v[b][0] = 0.0;
+        t_v[b][m - 1] = 1.0;
+        for a in 1..(m - 1) {
+            let lo = t_v[b][a - 1] + 1e-4;
+            let hi = 1.0 - (m - 1 - a) as f64 * 1e-4;
+            t_v[b][a] = t_v[b][a].clamp(lo, hi.max(lo));
+        }
+    }
+
+    // 2. Global averaged intersection parameters `u_avg[b]` and `v_avg[a]`
+    let mut u_avg = vec![0.0_f64; n];
+    for b in 0..n {
+        u_avg[b] = (0..m).map(|a| t_u[a][b]).sum::<f64>() / (m as f64);
+    }
+    u_avg[0] = 0.0;
+    u_avg[n - 1] = 1.0;
+    for b in 1..(n - 1) {
+        let lo = u_avg[b - 1] + 1e-4;
+        let hi = 1.0 - (n - 1 - b) as f64 * 1e-4;
+        u_avg[b] = u_avg[b].clamp(lo, hi.max(lo));
+    }
+
+    let mut v_avg = vec![0.0_f64; m];
+    for a in 0..m {
+        v_avg[a] = (0..n).map(|b| t_v[b][a]).sum::<f64>() / (n as f64);
+    }
+    v_avg[0] = 0.0;
+    v_avg[m - 1] = 1.0;
+    for a in 1..(m - 1) {
+        let lo = v_avg[a - 1] + 1e-4;
+        let hi = 1.0 - (m - 1 - a) as f64 * 1e-4;
+        v_avg[a] = v_avg[a].clamp(lo, hi.max(lo));
+    }
+
+    // 3. Monotone Fritsch-Carlson PCHIP reparameterization of every U-curve & V-curve!
+    let mut u_reparam = Vec::with_capacity(m);
+    for a in 0..m {
+        let mut pts = Vec::with_capacity(41);
+        for k in 0..=40 {
+            let u = k as f64 / 40.0;
+            let tu_mapped = eval_monotone_pchip(&u_avg, &t_u[a], u);
+            pts.push(u_curves[a].evaluate(tu_mapped));
+        }
+        let mut c = ExactNurbsCurve::interpolate_polyline(&pts, 41);
+        c.pin_endpoints(Some(u_curves[a].evaluate(0.0)), Some(u_curves[a].evaluate(1.0)));
+        u_reparam.push(c);
+    }
+
+    let mut v_reparam = Vec::with_capacity(n);
+    for b in 0..n {
+        let mut pts = Vec::with_capacity(41);
+        for k in 0..=40 {
+            let v = k as f64 / 40.0;
+            let tv_mapped = eval_monotone_pchip(&v_avg, &t_v[b], v);
+            pts.push(v_curves[b].evaluate(tv_mapped));
+        }
+        let mut c = ExactNurbsCurve::interpolate_polyline(&pts, 41);
+        c.pin_endpoints(Some(v_curves[b].evaluate(0.0)), Some(v_curves[b].evaluate(1.0)));
+        v_reparam.push(c);
+    }
+
+    // 4. Exact averaged intersection matrix Q[a][b] at (u_avg[b], v_avg[a]) + smooth compatibility
     let mut q_mat = vec![vec![DVec3::ZERO; n]; m];
     for a in 0..m {
         for b in 0..n {
-            let pu = u_curves[a].evaluate(u_vals[b]);
-            let pv = v_curves[b].evaluate(v_vals[a]);
+            let pu = u_reparam[a].evaluate(u_avg[b]);
+            let pv = v_reparam[b].evaluate(v_avg[a]);
+            let _ = q_raw[a][b];
             q_mat[a][b] = (pu + pv) * 0.5;
         }
     }
 
-    // 2. Smoothly correct tiny intersection discrepancies on each U-curve and V-curve so
-    //    L_U(u_b, v_a) == L_V(u_b, v_a) == T_UV(u_b, v_a) == Q[a][b] identically!
     let mut u_compat = Vec::with_capacity(m);
     for a in 0..m {
         let errs: Vec<DVec3> = (0..n)
-            .map(|b| q_mat[a][b] - u_curves[a].evaluate(u_vals[b]))
+            .map(|b| q_mat[a][b] - u_reparam[a].evaluate(u_avg[b]))
             .collect();
-        let (edeg, eknots, ecps) = interpolate_1d_at_params(&errs, u_vals, 3);
-        let mut pts = Vec::with_capacity(33);
-        for k in 0..33 {
-            let u = k as f64 / 32.0;
-            pts.push(u_curves[a].evaluate(u) + eval_bspline_1d_dvec3(&ecps, edeg, &eknots, u));
+        let (edeg, eknots, ecps) = interpolate_1d_at_params(&errs, &u_avg, (n - 1).min(3));
+        let mut pts = Vec::with_capacity(41);
+        for k in 0..=40 {
+            let u = k as f64 / 40.0;
+            pts.push(u_reparam[a].evaluate(u) + eval_bspline_1d_dvec3(&ecps, edeg, &eknots, u));
         }
-        let mut c = ExactNurbsCurve::interpolate_polyline(&pts, 33);
+        let mut c = ExactNurbsCurve::interpolate_polyline(&pts, 41);
         c.pin_endpoints(Some(q_mat[a][0]), Some(q_mat[a][n - 1]));
         u_compat.push(c);
     }
@@ -7653,72 +9023,67 @@ pub fn solve_gordon_surface_kernel(
     let mut v_compat = Vec::with_capacity(n);
     for b in 0..n {
         let errs: Vec<DVec3> = (0..m)
-            .map(|a| q_mat[a][b] - v_curves[b].evaluate(v_vals[a]))
+            .map(|a| q_mat[a][b] - v_reparam[b].evaluate(v_avg[a]))
             .collect();
-        let (edeg, eknots, ecps) = interpolate_1d_at_params(&errs, v_vals, 3);
-        let mut pts = Vec::with_capacity(33);
-        for k in 0..33 {
-            let v = k as f64 / 32.0;
-            pts.push(v_curves[b].evaluate(v) + eval_bspline_1d_dvec3(&ecps, edeg, &eknots, v));
+        let (edeg, eknots, ecps) = interpolate_1d_at_params(&errs, &v_avg, (m - 1).min(3));
+        let mut pts = Vec::with_capacity(41);
+        for k in 0..=40 {
+            let v = k as f64 / 40.0;
+            pts.push(v_reparam[b].evaluate(v) + eval_bspline_1d_dvec3(&ecps, edeg, &eknots, v));
         }
-        let mut c = ExactNurbsCurve::interpolate_polyline(&pts, 33);
+        let mut c = ExactNurbsCurve::interpolate_polyline(&pts, 41);
         c.pin_endpoints(Some(q_mat[0][b]), Some(q_mat[m - 1][b]));
         v_compat.push(c);
     }
 
-    // 3. Build 1D interpolation operators in U (for V-curves) and in V (for U-curves)
+    // 5. Exact B-spline Gordon Boolean Sum: S(u, v) = L_U(u, v) + L_V(u, v) - T_UV(u, v)
     let deg_u_net = (n - 1).min(3);
     let deg_v_net = (m - 1).min(3);
-    let knots_u_net = knot_averaged_vector_f64(u_vals, deg_u_net);
-    let knots_v_net = knot_averaged_vector_f64(v_vals, deg_v_net);
+    let knots_u_net = knot_averaged_vector_f64(&u_avg, deg_u_net);
+    let knots_v_net = knot_averaged_vector_f64(&v_avg, deg_v_net);
 
-    // Precompute exact Lagrange/B-spline cardinal basis weights at evaluation grid (nu x nv)
     let max_bend = u_compat
         .iter()
         .chain(v_compat.iter())
         .map(curve_total_bend_rad)
         .fold(0.0_f64, f64::max);
-    let nu = (if max_bend > 2.2 { 23 } else { 17 } + n.saturating_sub(2) * 2).min(27);
-    let nv = (if max_bend > 2.2 { 23 } else { 17 } + m.saturating_sub(2) * 2).min(27);
+    let nu = (if max_bend > 2.2 { 25 } else { 19 } + n.saturating_sub(2) * 2).min(29);
+    let nv = (if max_bend > 2.2 { 25 } else { 19 } + m.saturating_sub(2) * 2).min(29);
 
-    // Build L_U(u_i, v_j): for each grid u_i, interpolate [u_compat[a](u_i)] across v_vals
     let mut lu_grid = vec![vec![DVec3::ZERO; nv]; nu];
     for i in 0..nu {
         let u = i as f64 / (nu - 1) as f64;
         let pts_v: Vec<DVec3> = (0..m).map(|a| u_compat[a].evaluate(u)).collect();
-        let (_, _, cps_v) = interpolate_1d_at_params(&pts_v, v_vals, deg_v_net);
+        let (_, _, cps_v) = interpolate_1d_at_params(&pts_v, &v_avg, deg_v_net);
         for j in 0..nv {
             let v = j as f64 / (nv - 1) as f64;
             lu_grid[i][j] = eval_bspline_1d_dvec3(&cps_v, deg_v_net, &knots_v_net, v);
         }
     }
 
-    // Build L_V(u_i, v_j): for each grid v_j, interpolate [v_compat[b](v_j)] across u_vals
     let mut lv_grid = vec![vec![DVec3::ZERO; nv]; nu];
     for j in 0..nv {
         let v = j as f64 / (nv - 1) as f64;
         let pts_u: Vec<DVec3> = (0..n).map(|b| v_compat[b].evaluate(v)).collect();
-        let (_, _, cps_u) = interpolate_1d_at_params(&pts_u, u_vals, deg_u_net);
+        let (_, _, cps_u) = interpolate_1d_at_params(&pts_u, &u_avg, deg_u_net);
         for i in 0..nu {
             let u = i as f64 / (nu - 1) as f64;
             lv_grid[i][j] = eval_bspline_1d_dvec3(&cps_u, deg_u_net, &knots_u_net, u);
         }
     }
 
-    // Build T_UV(u_i, v_j): tensor product surface through Q[a][b] at (u_vals[b], v_vals[a])
     let mut q_u_cps = vec![vec![DVec3::ZERO; n]; m];
     for a in 0..m {
-        let (_, _, cps_u) = interpolate_1d_at_params(&q_mat[a], u_vals, deg_u_net);
+        let (_, _, cps_u) = interpolate_1d_at_params(&q_mat[a], &u_avg, deg_u_net);
         q_u_cps[a] = cps_u;
     }
     let mut q_uv_cps = vec![vec![DVec3::ZERO; m]; n];
     for b in 0..n {
         let col_v: Vec<DVec3> = (0..m).map(|a| q_u_cps[a][b]).collect();
-        let (_, _, cps_v) = interpolate_1d_at_params(&col_v, v_vals, deg_v_net);
+        let (_, _, cps_v) = interpolate_1d_at_params(&col_v, &v_avg, deg_v_net);
         q_uv_cps[b] = cps_v;
     }
 
-    // 4. Exact Gordon Boolean Sum: S(u, v) = L_U(u, v) + L_V(u, v) - T_UV(u, v)
     let mut gordon_grid = vec![vec![DVec3::ZERO; nv]; nu];
     for i in 0..nu {
         let u = i as f64 / (nu - 1) as f64;
@@ -7746,22 +9111,19 @@ pub fn solve_gordon_surface_kernel(
 
     let gordon_surf = interpolate_bspline_grid_f64(&gordon_grid, 3, 3);
 
-    // 5. Optional variational refinement for G1..G5 boundary ribbons, weighted rails, or guide points
+    // 6. Strictly boundary-locked interior displacement for non-spanning rails, guide points, or ribbons!
     let has_extra_rails = extra_rails.iter().any(|(_, inf)| *inf > 1e-4);
     let has_ribbons = ribbons.is_some_and(|rs| rs.iter().any(|r| r.continuity.order() >= 1));
     if has_extra_rails || !guide_points.is_empty() || has_ribbons {
         let pinned_v: Vec<(f64, &ExactNurbsCurve)> =
-            v_vals.iter().copied().zip(u_compat.iter()).collect();
+            v_avg.iter().copied().zip(u_compat.iter()).collect();
         let pinned_u: Vec<(f64, &ExactNurbsCurve)> =
-            u_vals.iter().copied().zip(v_compat.iter()).collect();
-        let r_start = ribbons.map(|rs| &rs[0]);
-        let r_end = ribbons.map(|rs| &rs[2]);
-        return variational_refine_surface(
+            u_avg.iter().copied().zip(v_compat.iter()).collect();
+        return apply_boundary_locked_gordon_displacement(
             &gordon_surf,
             &pinned_v,
             &pinned_u,
-            r_start,
-            r_end,
+            ribbons,
             extra_rails,
             guide_points,
             fairness,
@@ -7769,6 +9131,202 @@ pub fn solve_gordon_surface_kernel(
     }
 
     gordon_surf
+}
+
+/// Extracts exact 3D intersection curves between a `VariationalBSplineSurface` and an infinite
+/// Datum Plane `(plane_origin, plane_normal)` using Marching Squares + 14-step bisection +
+/// UV Newton zero-projection, clipped cleanly to any active surface trim domain!
+pub fn extract_variational_surface_plane_intersections(
+    surf: &VariationalBSplineSurface,
+    plane_origin: DVec3,
+    plane_normal: DVec3,
+) -> Vec<Vec<DVec3>> {
+    let n = plane_normal.normalize_or(DVec3::Z);
+    let signed_dist = |p: DVec3| -> f64 { (p - plane_origin).dot(n) };
+
+    let res = 64usize;
+    let mut sdist = vec![vec![0.0_f64; res + 1]; res + 1];
+    let mut min_s = f64::INFINITY;
+    let mut max_s = f64::NEG_INFINITY;
+    for i in 0..=res {
+        let u = i as f64 / res as f64;
+        for j in 0..=res {
+            let v = j as f64 / res as f64;
+            let s = signed_dist(surf.evaluate(u, v));
+            sdist[i][j] = s;
+            min_s = min_s.min(s);
+            max_s = max_s.max(s);
+        }
+    }
+    if min_s >= -1e-6 || max_s <= 1e-6 {
+        return Vec::new();
+    }
+
+    // Optional trim polygon to filter out points outside trimmed N-sided / Split surfaces
+    let trim_poly: Option<Vec<DVec2>> = surf.trim_edges.as_ref().map(|edges| {
+        let mut poly = Vec::new();
+        for te in edges {
+            for k in 0..16 {
+                let p = te.curve_uv.evaluate(k as f64 / 16.0);
+                poly.push(DVec2::new(p.x, p.y));
+            }
+        }
+        poly
+    });
+
+    let refine_zero = |a: DVec2, sa: f64, b: DVec2, sb: f64| -> DVec2 {
+        let mut lo = a;
+        let mut hi = b;
+        let mut slo = sa;
+        let mut shi = sb;
+        for _ in 0..14 {
+            let denom = shi - slo;
+            let t = if denom.abs() > 1e-14 {
+                (-slo / denom).clamp(0.05, 0.95)
+            } else {
+                0.5
+            };
+            let mid = lo + (hi - lo) * t;
+            let sm = signed_dist(surf.evaluate(mid.x, mid.y));
+            if (slo >= 0.0) == (sm >= 0.0) {
+                lo = mid;
+                slo = sm;
+            } else {
+                hi = mid;
+                shi = sm;
+            }
+        }
+        (lo + hi) * 0.5
+    };
+
+    let mut raw_segs: Vec<(DVec2, DVec2)> = Vec::new();
+    for i in 0..res {
+        let u0 = i as f64 / res as f64;
+        let u1 = (i + 1) as f64 / res as f64;
+        for j in 0..res {
+            let v0 = j as f64 / res as f64;
+            let v1 = (j + 1) as f64 / res as f64;
+            let p00 = DVec2::new(u0, v0);
+            let p10 = DVec2::new(u1, v0);
+            let p11 = DVec2::new(u1, v1);
+            let p01 = DVec2::new(u0, v1);
+            let s00 = sdist[i][j];
+            let s10 = sdist[i + 1][j];
+            let s11 = sdist[i + 1][j + 1];
+            let s01 = sdist[i][j + 1];
+
+            let mut crossings: [DVec2; 4] = [DVec2::ZERO; 4];
+            let mut cnt = 0usize;
+            if (s00 >= 0.0) != (s10 >= 0.0) {
+                crossings[cnt] = refine_zero(p00, s00, p10, s10);
+                cnt += 1;
+            }
+            if (s10 >= 0.0) != (s11 >= 0.0) {
+                crossings[cnt] = refine_zero(p10, s10, p11, s11);
+                cnt += 1;
+            }
+            if (s11 >= 0.0) != (s01 >= 0.0) {
+                crossings[cnt] = refine_zero(p11, s11, p01, s01);
+                cnt += 1;
+            }
+            if (s01 >= 0.0) != (s00 >= 0.0) {
+                crossings[cnt] = refine_zero(p01, s01, p00, s00);
+                cnt += 1;
+            }
+            if cnt == 2 {
+                let mid = (crossings[0] + crossings[1]) * 0.5;
+                if trim_poly
+                    .as_ref()
+                    .is_none_or(|poly| point_in_poly_2d(mid, poly))
+                {
+                    raw_segs.push((crossings[0], crossings[1]));
+                }
+            } else if cnt == 4 {
+                let pairs = if ((s00 + s10 + s11 + s01) * 0.25 >= 0.0) == (s00 >= 0.0) {
+                    [(crossings[0], crossings[1]), (crossings[2], crossings[3])]
+                } else {
+                    [(crossings[0], crossings[3]), (crossings[1], crossings[2])]
+                };
+                for (a, b) in pairs {
+                    let mid = (a + b) * 0.5;
+                    if trim_poly
+                        .as_ref()
+                        .is_none_or(|poly| point_in_poly_2d(mid, poly))
+                    {
+                        raw_segs.push((a, b));
+                    }
+                }
+            }
+        }
+    }
+    if raw_segs.is_empty() {
+        return Vec::new();
+    }
+
+    // Chain segments into continuous ordered UV polylines
+    let mut used = vec![false; raw_segs.len()];
+    let link_tol = 1.6 / (res as f64) * 0.35;
+    let mut uv_chains: Vec<Vec<DVec2>> = Vec::new();
+    for start_idx in 0..raw_segs.len() {
+        if used[start_idx] {
+            continue;
+        }
+        used[start_idx] = true;
+        let mut chain = vec![raw_segs[start_idx].0, raw_segs[start_idx].1];
+        for _dir in 0..2 {
+            loop {
+                let tail = *chain.last().unwrap();
+                let mut best: Option<(usize, bool, f64)> = None;
+                for (k, &(a, b)) in raw_segs.iter().enumerate() {
+                    if used[k] {
+                        continue;
+                    }
+                    let da = tail.dist(a);
+                    let db = tail.dist(b);
+                    let (d, flip) = if da <= db { (da, false) } else { (db, true) };
+                    if d < link_tol && best.is_none_or(|(_, _, bd)| d < bd) {
+                        best = Some((k, flip, d));
+                    }
+                }
+                if let Some((k, flip, _)) = best {
+                    used[k] = true;
+                    let next_p = if flip { raw_segs[k].0 } else { raw_segs[k].1 };
+                    if next_p.dist(tail) > 1e-6 {
+                        chain.push(next_p);
+                    }
+                } else {
+                    break;
+                }
+            }
+            chain.reverse();
+        }
+        if chain.len() >= 2 {
+            uv_chains.push(chain);
+        }
+    }
+
+    // Evaluate to 3D and project each point strictly onto the Datum Plane (zero numerical drift!)
+    let mut out_3d: Vec<Vec<DVec3>> = Vec::new();
+    for uv_ch in uv_chains {
+        let mut pts3 = Vec::with_capacity(uv_ch.len());
+        for uv in uv_ch {
+            let p = surf.evaluate(uv.x, uv.y);
+            let proj = p - n * (p - plane_origin).dot(n);
+            if pts3.last().is_none_or(|prev: &DVec3| prev.distance(proj) > 1e-5) {
+                pts3.push(proj);
+            }
+        }
+        if pts3.len() >= 2 {
+            out_3d.push(pts3);
+        }
+    }
+    // Sort longest contour first
+    out_3d.sort_by(|a, b| {
+        let la: f64 = a.windows(2).map(|w| w[0].distance(w[1])).sum();
+        let lb: f64 = b.windows(2).map(|w| w[0].distance(w[1])).sum();
+        lb.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out_3d
 }
 
 

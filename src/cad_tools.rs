@@ -10186,7 +10186,6 @@ pub fn draw_active_tool_overlays_and_gizmos(
         },
         1.0,
     );
-    let soft_wire_c = color32_to_srgba(lerp_color(pal.text_muted, pal.text_primary, 0.55), 0.72);
 
     let edit_obj: Option<&CadSceneObject> = tool
         .editing_entity()
@@ -16162,7 +16161,7 @@ mod tests {
         .unwrap();
         assert!((geom.bar_a.y + 0.75).abs() < 1e-4);
 
-        // Fixed constraint label outputs compact "Lock"
+        // Fixed constraint label outputs compact "Fix"
         let pts = s.data.vec3_points();
         let (_, lock_lbl) = constraint_world_label_anchor(
             &s.data.constraints[0],
@@ -16174,7 +16173,7 @@ mod tests {
             0.01,
         )
         .unwrap();
-        assert_eq!(lock_lbl, "Lock");
+        assert_eq!(lock_lbl, "Fix");
 
         // Snap hysteresis retains close vertex lock against edge jitter
         let mut proj = Projection::Perspective(PerspectiveProjection::default());

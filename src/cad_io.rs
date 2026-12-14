@@ -1300,6 +1300,8 @@ pub fn discover_system_fonts() -> Vec<SystemFontEntry> {
         {
             dirs.push(PathBuf::from("/usr/share/fonts"));
             dirs.push(PathBuf::from("/usr/local/share/fonts"));
+            dirs.push(PathBuf::from("/run/host/fonts"));
+            dirs.push(PathBuf::from("/run/host/user-fonts"));
             if let Ok(home) = std::env::var("HOME") {
                 let h = PathBuf::from(home);
                 dirs.push(h.join(".local").join("share").join("fonts"));
@@ -1594,7 +1596,7 @@ fn fallback_glyph_strokes(ch: char) -> Vec<Vec<[f32; 2]>> {
 // 4. TEXTURED MESH IMPORTER (OBJ+MTL, GLTF, GLB)
 // ============================================================================
 
-/// Imports a `.obj`, `.gltf`, or `.glb` file (including textures) into an `ImportedMeshPayload`.
+/// Imports a `.obj`, `.gltf`, `.glb`, or `.stl` file (including textures) into an `ImportedMeshPayload`.
 pub fn import_mesh_from_path(path: &Path) -> Result<ImportedMeshPayload, String> {
     let ext = path
         .extension()
@@ -1608,8 +1610,152 @@ pub fn import_mesh_from_path(path: &Path) -> Result<ImportedMeshPayload, String>
             import_glb_bytes(&bytes)
         }
         "gltf" => import_gltf_from_path(path),
-        _ => Err(format!("Unsupported mesh format '.{ext}' (use OBJ, GLTF, or GLB)")),
+        "stl" => {
+            let bytes = std::fs::read(path).map_err(|e| format!("Failed to read STL: {e}"))?;
+            import_stl_bytes(&bytes)
+        }
+        _ => Err(format!(
+            "Unsupported mesh format '.{ext}' (use OBJ, GLTF, GLB, or STL)"
+        )),
     }
+}
+
+/// Imports an in-memory `.glb`, `.stl`, or `.obj` mesh payload (used for virtual/web drag-and-drop).
+pub fn import_mesh_from_bytes(ext: &str, bytes: &[u8]) -> Result<ImportedMeshPayload, String> {
+    match ext.to_ascii_lowercase().as_str() {
+        "glb" => import_glb_bytes(bytes),
+        "stl" => import_stl_bytes(bytes),
+        "obj" => {
+            let tmp = std::env::temp_dir().join(format!(
+                "shredder_drop_{}.obj",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, bytes).map_err(|e| format!("Failed staging OBJ bytes: {e}"))?;
+            let res = import_obj_from_path(&tmp);
+            let _ = std::fs::remove_file(&tmp);
+            res
+        }
+        "gltf" => {
+            let tmp = std::env::temp_dir().join(format!(
+                "shredder_drop_{}.gltf",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, bytes).map_err(|e| format!("Failed staging GLTF bytes: {e}"))?;
+            let res = import_gltf_from_path(&tmp);
+            let _ = std::fs::remove_file(&tmp);
+            res
+        }
+        other => Err(format!("Unsupported mesh format '.{other}'")),
+    }
+}
+
+/// Parses binary or ASCII STL bytes into a single-primitive `ImportedMeshPayload`.
+pub fn import_stl_bytes(bytes: &[u8]) -> Result<ImportedMeshPayload, String> {
+    if bytes.len() < 84 {
+        return import_stl_ascii(bytes);
+    }
+    let tri_count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+    let expected_bin_len = 84usize.saturating_add(tri_count.saturating_mul(50));
+    if tri_count > 0 && expected_bin_len == bytes.len() {
+        let mut positions = Vec::with_capacity(tri_count * 3);
+        let mut normals = Vec::with_capacity(tri_count * 3);
+        let mut indices = Vec::with_capacity(tri_count * 3);
+        for t in 0..tri_count {
+            let off = 84 + t * 50;
+            let read_vec = |o: usize| -> [f32; 3] {
+                [
+                    f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]),
+                    f32::from_le_bytes([bytes[o + 4], bytes[o + 5], bytes[o + 6], bytes[o + 7]]),
+                    f32::from_le_bytes([bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11]]),
+                ]
+            };
+            let mut n = Vec3::from_array(read_vec(off));
+            let v0 = read_vec(off + 12);
+            let v1 = read_vec(off + 24);
+            let v2 = read_vec(off + 36);
+            if !n.is_finite() || n.length_squared() < 1e-10 {
+                n = (Vec3::from_array(v1) - Vec3::from_array(v0))
+                    .cross(Vec3::from_array(v2) - Vec3::from_array(v0))
+                    .normalize_or(Vec3::Z);
+            } else {
+                n = n.normalize();
+            }
+            let base = positions.len() as u32;
+            positions.push(v0);
+            positions.push(v1);
+            positions.push(v2);
+            normals.push(n.to_array());
+            normals.push(n.to_array());
+            normals.push(n.to_array());
+            indices.push(base);
+            indices.push(base + 1);
+            indices.push(base + 2);
+        }
+        let mut prim = MeshPrimitivePayload {
+            name: "STL Mesh".to_owned(),
+            positions,
+            normals,
+            uvs: Vec::new(),
+            indices,
+            ..Default::default()
+        };
+        prim.ensure_normals_and_uvs();
+        return Ok(ImportedMeshPayload {
+            source_format: "stl".to_owned(),
+            primitives: vec![prim],
+        });
+    }
+    import_stl_ascii(bytes)
+}
+
+fn import_stl_ascii(bytes: &[u8]) -> Result<ImportedMeshPayload, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Invalid STL file".to_owned())?;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    let mut cur_verts: Vec<[f32; 3]> = Vec::with_capacity(3);
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("vertex") {
+            let nums: Vec<f32> = rest
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f32>().ok())
+                .collect();
+            if nums.len() >= 3 {
+                cur_verts.push([nums[0], nums[1], nums[2]]);
+                if cur_verts.len() == 3 {
+                    let v0 = cur_verts[0];
+                    let v1 = cur_verts[1];
+                    let v2 = cur_verts[2];
+                    let n = (Vec3::from_array(v1) - Vec3::from_array(v0))
+                        .cross(Vec3::from_array(v2) - Vec3::from_array(v0))
+                        .normalize_or(Vec3::Z)
+                        .to_array();
+                    let base = positions.len() as u32;
+                    positions.extend_from_slice(&[v0, v1, v2]);
+                    normals.extend_from_slice(&[n, n, n]);
+                    indices.extend_from_slice(&[base, base + 1, base + 2]);
+                    cur_verts.clear();
+                }
+            }
+        }
+    }
+    if positions.is_empty() {
+        return Err("STL file contained no triangles".to_owned());
+    }
+    let mut prim = MeshPrimitivePayload {
+        name: "STL Mesh".to_owned(),
+        positions,
+        normals,
+        uvs: Vec::new(),
+        indices,
+        ..Default::default()
+    };
+    prim.ensure_normals_and_uvs();
+    Ok(ImportedMeshPayload {
+        source_format: "stl".to_owned(),
+        primitives: vec![prim],
+    })
 }
 
 #[derive(Clone, Debug)]

@@ -1,8 +1,14 @@
 # Rust / Cargo
 /target/
+/vendor/
 dist/
+artifacts/
 *.zip
 *.tar.gz
+*.deb
+*.flatpak
+*.pkg.tar.zst
+.flatpak-builder/
 **/*.rs.bk
 *.pdb
 

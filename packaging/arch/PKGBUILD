@@ -1,0 +1,74 @@
+# Maintainer: Shredder Software <https://github.com/shredder-software/Shredder>
+pkgname=shredder
+pkgver=27.1.0
+pkgrel=1
+pkgdesc='Native GPU-accelerated 3D CAD, Parametric Sketching & Class-A NURBS Modeler'
+arch=('x86_64')
+url='https://github.com/shredder-software/Shredder'
+license=('custom')
+depends=(
+  'alsa-lib'
+  'dbus'
+  'gcc-libs'
+  'glibc'
+  'hicolor-icon-theme'
+  'libx11'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'systemd-libs'
+  'vulkan-icd-loader'
+  'wayland'
+  'xdg-desktop-portal'
+)
+makedepends=(
+  'cargo'
+  'pkgconf'
+)
+optdepends=(
+  'xdg-desktop-portal-gtk: file dialog portal for GTK/XFCE/Sway/Hyprland'
+  'xdg-desktop-portal-gnome: file dialog portal for GNOME'
+  'xdg-desktop-portal-kde: file dialog portal for KDE Plasma'
+  'vulkan-driver: GPU Vulkan driver'
+)
+options=('!lto' '!debug')
+
+_repo_root() {
+  if [ -f "$startdir/../../Cargo.toml" ]; then
+    cd "$startdir/../.." && pwd
+  else
+    printf '%s\n' "$srcdir/Shredder-${pkgver}"
+  fi
+}
+
+prepare() {
+  cd "$(_repo_root)"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$(_repo_root)"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+  cargo build --frozen --release
+}
+
+package() {
+  local root
+  root="$(_repo_root)"
+  local target_dir="${CARGO_TARGET_DIR:-$srcdir/target}"
+  local app_id="io.github.shredder_software.Shredder"
+
+  install -Dm755 "$target_dir/release/shredder" "$pkgdir/usr/bin/shredder"
+  install -dm755 "$pkgdir/usr/share/shredder"
+  cp -a "$root/assets" "$pkgdir/usr/share/shredder/assets"
+
+  install -Dm644 "$root/packaging/linux/${app_id}.desktop" \
+    "$pkgdir/usr/share/applications/${app_id}.desktop"
+  install -Dm644 "$root/packaging/linux/${app_id}.metainfo.xml" \
+    "$pkgdir/usr/share/metainfo/${app_id}.metainfo.xml"
+  install -Dm644 "$root/packaging/linux/${app_id}.xml" \
+    "$pkgdir/usr/share/mime/packages/${app_id}.xml"
+  install -Dm644 "$root/packaging/linux/${app_id}.png" \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/${app_id}.png"
+}

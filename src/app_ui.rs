@@ -672,6 +672,7 @@ pub fn viewport_ui_system(
                 + 14.0;
             let mut left_cluster_end_x = top_rect.left() + left_pad;
             let mut theme_btn_resp: Option<egui::Response> = None;
+            let mut zen_btn_resp: Option<egui::Response> = None;
 
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
                 chrome.zen_mode = false;
@@ -792,7 +793,10 @@ pub fn viewport_ui_system(
                         top_interactive_rects.push(resp.rect);
                         theme_btn_resp = Some(resp);
 
-                        let zen_icon = if chrome.zen_mode {
+                        let zen_popup_id = Id::new(("shredder_top_bar", "zen_popup"));
+                        let zen_open = Popup::is_id_open(ctx, zen_popup_id);
+                        let zen_active = chrome.zen_mode || disp_copy.hide_grid_and_axes;
+                        let zen_icon = if zen_active {
                             icons::EYE_SLASH
                         } else {
                             icons::EYE
@@ -801,13 +805,11 @@ pub fn viewport_ui_system(
                             .accent(ShredderAccent::Blue)
                             .height(btn_h)
                             .expand_mode(ExpandMode::FromCenter)
-                            .selected(chrome.zen_mode)
-                            .tooltip("Zen Focus Mode (H)")
+                            .selected(zen_active || zen_open)
+                            .tooltip("Zen Mode Options (Hide UI / Hide Grid & Axes)")
                             .show(ui);
                         top_interactive_rects.push(zen_resp.rect);
-                        if zen_resp.clicked() {
-                            chrome.zen_mode = !chrome.zen_mode;
-                        }
+                        zen_btn_resp = Some(zen_resp);
 
                         let hist_resp = ShredderButton::new(icons::GIT_BRANCH, "History")
                             .accent(ShredderAccent::Blue)
@@ -835,6 +837,15 @@ pub fn viewport_ui_system(
 
             if let Some(ref theme_resp) = theme_btn_resp {
                 render_top_bar_theme_popup(ctx, theme_resp, top_rect.bottom(), &mut theme_copy);
+            }
+            if let Some(ref zen_resp) = zen_btn_resp {
+                render_top_bar_zen_popup(
+                    ctx,
+                    zen_resp,
+                    top_rect.bottom(),
+                    &mut chrome.zen_mode,
+                    &mut disp_copy.hide_grid_and_axes,
+                );
             }
 
             let _ = left_cluster_end_x;
@@ -950,7 +961,6 @@ pub fn viewport_ui_system(
             &mut obj_slices,
             &mut cad_actions,
             tool_params.tool.as_deref_mut(),
-            tool_params.setup_wb.as_deref_mut(),
         );
 
         // Inner-edge horizontal drag-resize handle for Left Panel
@@ -1035,6 +1045,7 @@ pub fn viewport_ui_system(
                     chrome.workspace_mode,
                     &mut chrome.right_panel_open,
                     &mut tool_params.cad_objects,
+                    tool_params.tool.as_deref_mut().map(|t| &mut t.snap_masks),
                 );
             }
         } else if in_edit_ws {
@@ -1258,6 +1269,7 @@ pub fn viewport_ui_system(
         &mut cad_actions,
         tool_params.tool.as_deref_mut(),
         tool_params.surface_wb.as_deref_mut(),
+        tool_params.setup_wb.as_deref_mut(),
     ) {
         ui_rects.push(menu_rect);
         gate.context_menu_open = true;
@@ -1968,6 +1980,7 @@ pub fn viewport_ui_system(
                             lq.history = archive.project.history.clone();
                             lq.replace_scene = true;
                         }
+                        ctx.request_repaint();
                         let name = path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -2283,17 +2296,13 @@ fn render_top_bar_menus(
             .active(chrome.right_panel_open && !chrome.zen_mode),
         ShredderMenuEntry::Divider,
         ShredderMenuEntry::action("toggle_proj", icons::CUBE, "Orthographic Mode")
-            .with_shortcut("5")
             .active(cam_state.orthographic),
         ShredderMenuEntry::action("frame_cube", icons::FRAME_CORNERS, "Frame Cube")
             .with_shortcut("Home"),
         ShredderMenuEntry::Divider,
-        ShredderMenuEntry::action("view_front", icons::CUBE_FOCUS, "Front View")
-            .with_shortcut("1"),
-        ShredderMenuEntry::action("view_right", icons::CUBE_FOCUS, "Right View")
-            .with_shortcut("3"),
-        ShredderMenuEntry::action("view_top", icons::CUBE_FOCUS, "Top View")
-            .with_shortcut("7"),
+        ShredderMenuEntry::action("view_front", icons::CUBE_FOCUS, "Front View"),
+        ShredderMenuEntry::action("view_right", icons::CUBE_FOCUS, "Right View"),
+        ShredderMenuEntry::action("view_top", icons::CUBE_FOCUS, "Top View"),
         ShredderMenuEntry::Divider,
         ShredderMenuEntry::action("roll_ccw", icons::ARROW_COUNTER_CLOCKWISE, "Rotate 90° CCW"),
         ShredderMenuEntry::action("roll_cw", icons::ARROW_CLOCKWISE, "Rotate 90° CW"),
@@ -2404,10 +2413,10 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
                         ("Orbit Camera", "Middle Mouse / Alt + Left Drag"),
                         ("Pan View", "Shift + Middle Drag"),
                         ("Zoom", "Mouse Wheel / Ctrl + Middle Drag"),
-                        ("Snap Views", "Numpad 1, 3, 7  (+Ctrl Opposite)"),
-                        ("Ortho / Perspective", "Numpad 5"),
+                        ("Snap Views", "ViewCube / View Menu"),
+                        ("Ortho / Perspective", "ViewCube / View Menu"),
                         ("Frame Scene", "Home"),
-                        ("Zen Focus Mode", "H"),
+                        ("Zen Focus Mode", "H  (Zen Box: Hide UI / Grid & Axes)"),
                         ("History Tree Mind-Map", "Ctrl+H"),
                         ("Controls & Shortcuts", "?"),
                     ],
@@ -3592,6 +3601,60 @@ fn render_history_tree_modal(
     }
 }
 
+fn render_top_bar_zen_popup(
+    ctx: &egui::Context,
+    trigger_resp: &egui::Response,
+    top_bar_bottom: f32,
+    hide_ui: &mut bool,
+    hide_grid_and_axes: &mut bool,
+) {
+    let pal = active_palette(ctx);
+    let popup_id = Id::new(("shredder_top_bar", "zen_popup"));
+    let gap = (top_bar_bottom - trigger_resp.rect.bottom()).max(0.0) + 8.0;
+
+    Popup::menu(trigger_resp)
+        .id(popup_id)
+        .align(egui::RectAlign::BOTTOM_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .gap(gap)
+        .frame(egui::Frame::NONE)
+        .show(|ui| {
+            crate::ui::ShredderCard::new("topbar_zen_card")
+                .padding(egui::Margin::same(16))
+                .min_width(232.0)
+                .max_width(248.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.label(
+                        egui::RichText::new("ZEN MODE")
+                            .font(text_font(11.0))
+                            .strong()
+                            .color(pal.text_muted),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Hide UI")
+                                .font(text_font(13.0))
+                                .color(pal.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ShredderSwitch::new(hide_ui).size(24.0).show(ui);
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Hide Grid & Axes")
+                                .font(text_font(13.0))
+                                .color(pal.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ShredderSwitch::new(hide_grid_and_axes).size(24.0).show(ui);
+                        });
+                    });
+                });
+        });
+}
+
 fn render_top_bar_theme_popup(
     ctx: &egui::Context,
     trigger_resp: &egui::Response,
@@ -3752,7 +3815,6 @@ fn render_scene_objects_directory_items(
     items: &mut [(Entity, &mut CadSceneObject)],
     cad_actions: &mut CadObjectActionQueue,
     mut tool_opt: Option<&mut ActiveToolState>,
-    mut setup_wb_opt: Option<&mut SetupWorkbenchState>,
 ) -> Option<(Rect, Rect)> {
     let pal = active_palette(ctx);
     let inner = floating_card_inner_rect(left_rect);
@@ -4327,17 +4389,11 @@ fn render_scene_objects_directory_items(
                                     });
 
                                     if body_resp.double_clicked() {
-                                        if obj.kind.is_setup_only() {
-                                            chrome.workspace_mode = WORKSPACE_MODE_SETUP;
-                                            chrome.right_panel_open = true;
-                                            if let Some(ref mut swb) = setup_wb_opt {
-                                                swb.push_action(SetupAction::SelectForEdit(entity));
-                                            }
-                                        } else {
-                                            chrome.renaming_entity = Some(entity);
-                                            chrome.rename_buf = obj.name.clone();
-                                            chrome.rename_focus_requested = true;
-                                        }
+                                        // Double-click in Scene Explorer only renames; editing in Surface or Setup Mode
+                                        // starts explicitly via Right-Click -> Edit in Surface/Setup Mode.
+                                        chrome.renaming_entity = Some(entity);
+                                        chrome.rename_buf = obj.name.clone();
+                                        chrome.rename_focus_requested = true;
                                     } else if body_resp.clicked() {
                                         let shift = ctx.input(|i| i.modifiers.shift);
                                         if shift {
@@ -4963,6 +5019,7 @@ fn render_surface_right_card(
         Option<&DatumPlaneData>,
         Option<&mut CadSurfaceData>,
     )>,
+    mut snap_masks: Option<&mut crate::cad_tools::SnapMasks>,
 ) {
     let pal = active_palette(ctx);
     let inner = floating_card_inner_rect(right_rect);
@@ -4970,10 +5027,34 @@ fn render_surface_right_card(
         return;
     }
 
-    let selected_surf_entity: Option<Entity> = cad_objects
-        .iter()
-        .find(|(_, o, _, _, sd)| o.selected && sd.is_some())
-        .map(|(e, _, _, _, _)| e);
+    // Surface editing in the right panel ONLY opens when explicitly requested via
+    // Right-Click -> "Edit in Surface Mode" (or Freedom CV edit) — clicking or double-clicking
+    // an existing surface in Surface Mode merely selects it!
+    let editing_surf_entity: Option<Entity> = wb
+        .editing_surface_entity
+        .filter(|&e| cad_objects.get(e).is_ok_and(|(_, _, _, _, sd)| sd.is_some()));
+    if wb.editing_surface_entity.is_some() && editing_surf_entity.is_none() {
+        wb.editing_surface_entity = None;
+    }
+
+    let (datum_surfaces, datum_planes): (Vec<(Entity, String)>, Vec<(Entity, String)>) =
+        if wb.tool == crate::surface_tools::SurfaceToolKind::CurveOnSurfaceDatum {
+            let mut surfs = Vec::new();
+            let mut planes = Vec::new();
+            for (e, o, _, pl, sd) in cad_objects.iter() {
+                if !o.visible {
+                    continue;
+                }
+                if sd.is_some() {
+                    surfs.push((e, o.name.clone()));
+                } else if pl.is_some() {
+                    planes.push((e, o.name.clone()));
+                }
+            }
+            (surfs, planes)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
     let mut rebuild_entity: Option<Entity> = None;
 
@@ -4994,7 +5075,7 @@ fn render_surface_right_card(
                     "Freedom NURBS"
                 } else if wb.tool != crate::surface_tools::SurfaceToolKind::Select {
                     wb.tool.label()
-                } else if selected_surf_entity.is_some() {
+                } else if editing_surf_entity.is_some() {
                     "Edit Surface"
                 } else {
                     "Create Surface"
@@ -5016,7 +5097,7 @@ fn render_surface_right_card(
                 shredder_divider(ui);
 
                 let footer_active = surface_right_panel_footer_active(wb, workspace_mode);
-                let editing_selected_surf = !footer_active && selected_surf_entity.is_some();
+                let editing_selected_surf = !footer_active && editing_surf_entity.is_some();
                 let footer_reserve = if footer_active {
                     88.0
                 } else if editing_selected_surf {
@@ -5031,7 +5112,7 @@ fn render_surface_right_card(
                     .auto_shrink([false, false])
                     .max_height(scroll_max_h)
                     .show(ui, |ui| {
-                        if let Some(sel_e) = selected_surf_entity
+                        if let Some(sel_e) = editing_surf_entity
                             && let Ok((e, obj, _, _, Some(mut surf_data))) =
                                 cad_objects.get_mut(sel_e)
                         {
@@ -5047,12 +5128,21 @@ fn render_surface_right_card(
                                     data: &mut surf_data,
                                     modified: &mut modified,
                                 }),
+                                snap_masks.as_deref_mut(),
+                                (&datum_surfaces, &datum_planes),
                             );
                             if modified {
                                 rebuild_entity = Some(e);
                             }
                         } else {
-                            render_surface_right_inspector_section(ui, wb, workspace_mode, None);
+                            render_surface_right_inspector_section(
+                                ui,
+                                wb,
+                                workspace_mode,
+                                None,
+                                snap_masks.as_deref_mut(),
+                                (&datum_surfaces, &datum_planes),
+                            );
                         }
                     });
 
@@ -5077,11 +5167,7 @@ fn render_surface_right_card(
                         "",
                     );
                     if done_clicked {
-                        if let Some(sel_e) = selected_surf_entity
-                            && let Ok((_, mut obj, _, _, _)) = cad_objects.get_mut(sel_e)
-                        {
-                            obj.selected = false;
-                        }
+                        wb.push_action(SurfaceAction::CloseSurfaceEditor);
                     }
                 }
             });
@@ -5783,6 +5869,7 @@ fn render_object_context_menu(
     cad_actions: &mut CadObjectActionQueue,
     mut tool_opt: Option<&mut ActiveToolState>,
     mut surface_wb: Option<&mut SurfaceWorkbenchState>,
+    mut setup_wb: Option<&mut SetupWorkbenchState>,
 ) -> Option<Rect> {
     let target_entity = chrome.context_menu_entity?;
     let ctx_planes: Vec<(String, DatumPlaneData)> = cad_objects
@@ -5998,6 +6085,9 @@ fn render_object_context_menu(
                     .clicked()
                     {
                         cad_actions.push(CadObjectAction::SelectOnly(Some(target_entity)));
+                        if let Some(ref mut wb) = surface_wb {
+                            wb.push_action(SurfaceAction::OpenSurfaceEditor(target_entity));
+                        }
                         chrome.right_panel_open = true;
                         chrome.workspace_mode = WORKSPACE_MODE_SURFACE;
                         if let Some(ref mut t) = tool_opt {
@@ -6065,6 +6155,30 @@ fn render_object_context_menu(
                             wb.push_action(SurfaceAction::MakeMirrorEditable {
                                 entity: target_entity,
                             });
+                        }
+                        close_menu = true;
+                    }
+                }
+
+                if obj.kind.is_setup_only() {
+                    if ctx_menu_action_row(
+                        ui,
+                        &pal,
+                        "edit_setup_object",
+                        icons::PENCIL_SIMPLE,
+                        "Edit in Setup Mode",
+                        ShredderAccent::Green,
+                    )
+                    .clicked()
+                    {
+                        cad_actions.push(CadObjectAction::SelectOnly(Some(target_entity)));
+                        if let Some(ref mut swb) = setup_wb {
+                            swb.push_action(SetupAction::SelectForEdit(target_entity));
+                        }
+                        chrome.right_panel_open = true;
+                        chrome.workspace_mode = WORKSPACE_MODE_SETUP;
+                        if let Some(ref mut t) = tool_opt {
+                            t.workspace_mode = WORKSPACE_MODE_SETUP;
                         }
                         close_menu = true;
                     }
