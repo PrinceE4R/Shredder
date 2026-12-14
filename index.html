@@ -1380,19 +1380,20 @@
 
         const winZip = findAsset(n => n.endsWith('.zip') && (n.includes('windows') || n.includes('msvc') || n.includes('win')));
         const winMsi = findAsset(n => n.endsWith('.msi'));
+        const winExe = findAsset(n => n.endsWith('.exe'));
         const flatpak = findAsset(n => n.endsWith('.flatpak'));
         const deb = findAsset(n => n.endsWith('.deb'));
         const arch = findAsset(n => n.endsWith('.pkg.tar.zst'));
         const tar = findAsset(n => n.endsWith('.tar.gz') && n.includes('linux'));
 
-        DOWNLOAD_CONFIG.windowsUrl = winZip ? winZip.browser_download_url : (winMsi ? winMsi.browser_download_url : '');
+        DOWNLOAD_CONFIG.windowsUrl = winMsi ? winMsi.browser_download_url : (winZip ? winZip.browser_download_url : (winExe ? winExe.browser_download_url : ''));
         DOWNLOAD_CONFIG.windowsMsiUrl = winMsi ? winMsi.browser_download_url : '';
         DOWNLOAD_CONFIG.flatpakUrl = flatpak ? flatpak.browser_download_url : '';
         DOWNLOAD_CONFIG.debUrl = deb ? deb.browser_download_url : '';
         DOWNLOAD_CONFIG.archUrl = arch ? arch.browser_download_url : '';
         DOWNLOAD_CONFIG.linuxUrl = tar ? tar.browser_download_url : (deb ? deb.browser_download_url : (arch ? arch.browser_download_url : ''));
 
-        const anyLive = Boolean(winZip || winMsi || flatpak || deb || arch || tar);
+        const anyLive = Boolean(winZip || winMsi || winExe || flatpak || deb || arch || tar);
         DOWNLOAD_CONFIG.hasLiveAssets = anyLive;
 
         badge.className = 'shredder-badge ' + (isPre ? 'magenta' : 'green');
@@ -1408,10 +1409,11 @@
         }
 
         const winBox = document.getElementById('windowsActions');
-        if (winZip || winMsi) {
+        if (winMsi || winZip || winExe) {
           winBox.innerHTML = '';
-          if (winZip) winBox.appendChild(makeDownloadLink('.zip', winZip.browser_download_url, true));
-          if (winMsi) winBox.appendChild(makeDownloadLink('.msi', winMsi.browser_download_url, !winZip));
+          if (winMsi) winBox.appendChild(makeDownloadLink('.msi', winMsi.browser_download_url, true));
+          if (winZip) winBox.appendChild(makeDownloadLink('.zip', winZip.browser_download_url, !winMsi));
+          if (winExe) winBox.appendChild(makeDownloadLink('.exe', winExe.browser_download_url, !winMsi && !winZip));
         }
 
         const flatpakBox = document.getElementById('flatpakActions');

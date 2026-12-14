@@ -57,14 +57,21 @@ jobs:
       - name: Run unit tests
         run: cargo test --release --locked --target ${{ matrix.target }}
 
-      - name: Package artifact (Windows)
+      - name: Package artifact (Windows .zip, .msi, .exe)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/"
+          $exeSrc = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          New-Item -ItemType Directory -Force -Path dist, target/release | Out-Null
+          Copy-Item $exeSrc "target/release/${{ matrix.bin }}" -Force
+          Copy-Item $exeSrc "dist/" -Force
+          Copy-Item $exeSrc "${{ env.APP_NAME }}-${{ env.VERSION }}-x86_64.exe" -Force
           if (Test-Path "assets") { Copy-Item -Recurse "assets" "dist/assets" }
-          Compress-Archive -Path dist/* -DestinationPath "${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath "${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip" -Force
+
+          dotnet tool install --global wix --version 4.*
+          $wixExe = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+          & $wixExe build installer\shredder.wxs -arch x64 -o "${{ env.APP_NAME }}-${{ env.VERSION }}-x86_64.msi"
 
       - name: Package artifacts (Linux tarball & .deb)
         if: runner.os == 'Linux'
@@ -113,7 +120,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.APP_NAME }}-${{ matrix.target }}
-          path: ${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip
+          path: |
+            ${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip
+            ${{ env.APP_NAME }}-${{ env.VERSION }}-x86_64.msi
+            ${{ env.APP_NAME }}-${{ env.VERSION }}-x86_64.exe
 
       - name: Upload build artifacts (Linux)
         if: runner.os == 'Linux'
@@ -190,7 +200,7 @@ jobs:
   release:
     name: Create Release
     needs: [build, build_flatpak, build_arch]
-    if: always() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    if: always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -201,12 +211,29 @@ jobs:
         with:
           path: artifacts
 
-      - name: Ensure artifacts directory exists
-        run: mkdir -p artifacts
+      - name: Prepare release metadata
+        id: meta
+        run: |
+          mkdir -p artifacts
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.version || env.VERSION }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ env.VERSION }}-pre"
+          fi
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.version || github.ref_name || env.VERSION }}
-          name: Shredder ${{ github.event.inputs.version || github.ref_name || env.VERSION }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Shredder ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
           files: artifacts/**/*
