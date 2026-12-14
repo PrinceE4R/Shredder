@@ -50,7 +50,7 @@ SHREDDER is a fast, zero-external-kernel 3D CAD application that combines a fros
 ---
 
 <p align="center">
-  <a href="#">
+  <a href="https://shredder-software.github.io/Shredder/ShredderWeb.html#download">
     <img src="assets/logos/ShredderDownload.png" alt="Download SHREDDER" width="320" />
   </a>
 </p>
@@ -105,15 +105,15 @@ Download from website or from releases, or ask your ai agent to build it
 
 ### Mac
 
-Yeah I don't know
+Why do you even have a mac? just build it yourself using ai
 
 ### Android
 
-Why would you want to run a CAD app on a phone? You know what I will someday make it happen. Nothing for now
+Why would you want to run a CAD app on a phone? You know what I will make it happen someday. Nothing for now
 
 ### iOS
 
-Why are we talking about this again?
+Why are we talking about this again? Oh, IPad User? Same as Android.. Someday
 
 ### Web
 
