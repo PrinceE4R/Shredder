@@ -74,6 +74,11 @@ fi
 if [ -f "${META_DIR}/${APP_ID}.png" ]; then
   install -Dm644 "${META_DIR}/${APP_ID}.png" "${PREFIX}/share/icons/hicolor/256x256/apps/${APP_ID}.png"
 fi
+if [ -f "${SCRIPT_DIR}/LICENSE" ]; then
+  install -Dm644 "${SCRIPT_DIR}/LICENSE" "${PREFIX}/share/licenses/shredder/LICENSE"
+elif [ -f "${SCRIPT_DIR}/../../LICENSE" ]; then
+  install -Dm644 "${SCRIPT_DIR}/../../LICENSE" "${PREFIX}/share/licenses/shredder/LICENSE"
+fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${PREFIX}/share/applications" >/dev/null 2>&1 || true

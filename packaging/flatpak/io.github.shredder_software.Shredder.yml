@@ -30,6 +30,7 @@ modules:
       - install -Dm644 packaging/linux/io.github.shredder_software.Shredder.metainfo.xml /app/share/metainfo/io.github.shredder_software.Shredder.metainfo.xml
       - install -Dm644 packaging/linux/io.github.shredder_software.Shredder.xml /app/share/mime/packages/io.github.shredder_software.Shredder.xml
       - install -Dm644 packaging/linux/io.github.shredder_software.Shredder.png /app/share/icons/hicolor/256x256/apps/io.github.shredder_software.Shredder.png
+      - install -Dm644 LICENSE /app/share/licenses/shredder/LICENSE
     sources:
       - type: dir
         path: ../..

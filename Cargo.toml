@@ -2,6 +2,8 @@
 name = "shredder"
 version = "27.1.0"
 edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/shredder-software/Shredder"
 exclude = ["packaging/", "installer/", "dist/", "artifacts/", "vendor/"]
 
 [profile.dev]

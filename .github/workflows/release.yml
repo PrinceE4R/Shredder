@@ -67,6 +67,7 @@ jobs:
           Copy-Item $exeSrc "dist/" -Force
           Copy-Item $exeSrc "${{ env.APP_NAME }}-${{ env.VERSION }}-x86_64.exe" -Force
           if (Test-Path "assets") { Copy-Item -Recurse "assets" "dist/assets" }
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "dist/LICENSE" }
           Compress-Archive -Path dist/* -DestinationPath "${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.zip" -Force
 
           dotnet tool install --global wix --version 5.*
@@ -88,6 +89,7 @@ jobs:
           cp "packaging/linux/${APP_ID}.metainfo.xml" dist/
           cp "packaging/linux/${APP_ID}.xml" dist/
           cp "packaging/linux/${APP_ID}.png" dist/
+          if [ -f "LICENSE" ]; then cp LICENSE dist/LICENSE; fi
           tar -czvf "${{ env.APP_NAME }}-${{ env.VERSION }}-${{ matrix.target }}.tar.gz" -C dist .
 
           rm -rf deb_root
@@ -100,6 +102,7 @@ jobs:
           install -Dm644 "packaging/linux/${APP_ID}.metainfo.xml" "deb_root/usr/share/metainfo/${APP_ID}.metainfo.xml"
           install -Dm644 "packaging/linux/${APP_ID}.xml" "deb_root/usr/share/mime/packages/${APP_ID}.xml"
           install -Dm644 "packaging/linux/${APP_ID}.png" "deb_root/usr/share/icons/hicolor/256x256/apps/${APP_ID}.png"
+          if [ -f "LICENSE" ]; then install -Dm644 LICENSE "deb_root/usr/share/doc/shredder/copyright"; fi
           mkdir -p deb_root/DEBIAN
           cat > deb_root/DEBIAN/control <<EOF
           Package: shredder

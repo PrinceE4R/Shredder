@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc='Native GPU-accelerated 3D CAD, Parametric Sketching & Class-A NURBS Modeler'
 arch=('x86_64')
 url='https://github.com/shredder-software/Shredder'
-license=('custom')
+license=('MPL-2.0')
 depends=(
   'alsa-lib'
   'dbus'
@@ -71,4 +71,7 @@ package() {
     "$pkgdir/usr/share/mime/packages/${app_id}.xml"
   install -Dm644 "$root/packaging/linux/${app_id}.png" \
     "$pkgdir/usr/share/icons/hicolor/256x256/apps/${app_id}.png"
+  if [ -f "$root/LICENSE" ]; then
+    install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/${pkgname}/LICENSE"
+  fi
 }

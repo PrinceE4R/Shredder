@@ -5,7 +5,8 @@
 <h1 align="center">SHREDDER™</h1>
 
 <p align="center">
-  <strong>Native, GPU-accelerated 3D CAD, Parametric Sketching &amp; Class-A NURBS Surface Modeler built in pure Rust.</strong>
+  <strong>Native, GPU-accelerated 3D CAD, Parametric Sketching &amp; Class-A NURBS Surface Modeler built in pure Rust.</strong><br/>
+  Licensed under the <a href="LICENSE">Mozilla Public License 2.0 (MPL-2.0)</a>.
 </p>
 
 SHREDDER is a fast, zero-external-kernel 3D CAD application that combines a frosted-glass pill UI with a double-precision (`f64`) NURBS surfacing kernel, a non-linear parametric sketch solver, and real-time PBR + curvature analysis rendering.
