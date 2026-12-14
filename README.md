@@ -50,7 +50,7 @@ SHREDDER is a fast, zero-external-kernel 3D CAD application that combines a fros
 ---
 
 <p align="center">
-  <a href="https://shredder-software.github.io/Shredder/ShredderWeb.html#download">
+  <a href="https://shredder-software.github.io/Shredder/index.html#download">
     <img src="assets/logos/ShredderDownload.png" alt="Download SHREDDER" width="320" />
   </a>
 </p>
