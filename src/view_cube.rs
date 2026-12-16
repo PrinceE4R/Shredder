@@ -60,6 +60,19 @@ pub fn normalize_workspace_mode(raw: usize) -> usize {
     }
 }
 
+/// Cycles forward one-by-one across enabled workspace modes (`Observe -> Sketch -> Surface -> Setup -> Observe`).
+pub fn next_enabled_workspace_mode(current: usize) -> usize {
+    let cur = normalize_workspace_mode(current);
+    let n = WORKSPACE_MODES.len();
+    for step in 1..=n {
+        let cand = (cur + step) % n;
+        if WORKSPACE_MODE_ENABLED.get(cand).copied().unwrap_or(false) {
+            return cand;
+        }
+    }
+    WORKSPACE_MODE_OBSERVE
+}
+
 const CHAMFER_M: f32 = 0.72;
 const CHAMFER_T: f32 = 0.44;
 
@@ -1418,5 +1431,13 @@ mod tests {
             !gap_over_ui,
             "open gap at {gap_center:?} between left {left_r:?} and right {right_r:?} should not trigger pointer_over_egui"
         );
+    }
+
+    #[test]
+    fn workspace_mode_tab_cycle_order() {
+        assert_eq!(next_enabled_workspace_mode(WORKSPACE_MODE_OBSERVE), WORKSPACE_MODE_SKETCH);
+        assert_eq!(next_enabled_workspace_mode(WORKSPACE_MODE_SKETCH), WORKSPACE_MODE_SURFACE);
+        assert_eq!(next_enabled_workspace_mode(WORKSPACE_MODE_SURFACE), WORKSPACE_MODE_SETUP);
+        assert_eq!(next_enabled_workspace_mode(WORKSPACE_MODE_SETUP), WORKSPACE_MODE_OBSERVE);
     }
 }

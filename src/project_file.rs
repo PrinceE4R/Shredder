@@ -160,6 +160,8 @@ impl Default for SerializedSurface {
                 crate::cad_surface::SurfaceRecipe::FreedomNurbs {
                     boundary_lock: false,
                     tangent_ring_lock: false,
+                    vertex_creases: Vec::new(),
+                    edge_creases: Vec::new(),
                 },
             ),
             material_override: None,

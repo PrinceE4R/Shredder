@@ -20,13 +20,15 @@ use egui_phosphor::fill as icons;
 use crate::{
     cad_io::MeshExportFormat,
     cad_surface::{
-        CadSurfaceData, ContinuityOrder, StepExportScope, StepExportUnit, StretchFillStyle,
-        SurfaceBoundarySide, SurfaceEdgeBinding, SurfaceRecipe,
+        CadSurfaceData, ContinuityOrder, GordonLoftStyle, GordonNetworkMode, GordonParamMode,
+        StepExportScope, StepExportUnit, StretchFillStyle, SurfaceBoundarySide, SurfaceEdgeBinding,
+        SurfaceRecipe,
     },
     cad_tools::SnapMasks,
     setup_tools::{SetupAction, SetupWorkbenchState, render_unified_action_row},
     surface_tools::{
-        IsoSlideDirection, SurfaceAction, SurfacePickSlot, SurfaceToolKind, SurfaceWorkbenchState,
+        IsoSlideDirection, SplitStitchSubMode, SurfaceAction, SurfacePickSlot, SurfaceToolKind,
+        SurfaceWorkbenchState,
     },
     ui::{
         ShredderAccent, ShredderCheckbox, ShredderDialog, ShredderNumberField, ShredderPillButton,
@@ -91,9 +93,21 @@ pub fn render_surface_right_panel_footer(
     let pal = active_palette(ui.ctx());
     let status_text = if let Some(ref session) = wb.freedom_edit {
         if wb.loop_cut.is_some() {
-            "Loop Cut · Click surface (Tab U/V)".to_owned()
+            "Loop Cut · Click surface (X / RMB switches U/V)".to_owned()
         } else if session.grab_modal.is_some() {
             "Move CVs (Snapping) · Click to place · Esc cancel".to_owned()
+        } else if !session.selected_cage_edges.is_empty() {
+            format!(
+                "{} · {} Edge{} · Crease {:.0}%",
+                if wb.tool == SurfaceToolKind::BezierPatch {
+                    "Freedom Bézier"
+                } else {
+                    "Freedom NURBS"
+                },
+                session.selected_cage_edges.len(),
+                if session.selected_cage_edges.len() == 1 { "" } else { "s" },
+                session.active_crease * 100.0
+            )
         } else if let Some(side) = session.selected_extrude_side {
             format!(
                 "Freedom NURBS · Edge {} selected · Press E to Extrude",
@@ -101,7 +115,12 @@ pub fn render_surface_right_panel_footer(
             )
         } else {
             format!(
-                "Freedom NURBS · {} CV{} selected",
+                "{} · {} CV{} selected",
+                if wb.tool == SurfaceToolKind::BezierPatch {
+                    "Freedom Bézier"
+                } else {
+                    "Freedom NURBS"
+                },
                 session.selected_cvs.len(),
                 if session.selected_cvs.len() == 1 { "" } else { "s" }
             )
@@ -115,10 +134,20 @@ pub fn render_surface_right_panel_footer(
                 wb.picked_guide_points.len()
             ),
             SurfaceToolKind::Fill => format!(
-                "Fill (FreeCAD) · {} edges · {} rails · {} pts",
+                "Fill Surface · {} edges · {} rails · {} pts",
                 wb.picked_edges.len(),
                 wb.picked_guide_rails.len(),
                 wb.picked_guide_points.len()
+            ),
+            SurfaceToolKind::BezierPatch => format!(
+                "Freedom Bézier ({}×{} CVs) · {}",
+                wb.bezier_deg_u + 1,
+                wb.bezier_deg_v + 1,
+                if wb.bezier_attach_edges {
+                    format!("{}/4 boundary edges", wb.picked_edges.len())
+                } else {
+                    "Freeform U×V".to_owned()
+                }
             ),
             SurfaceToolKind::Stretch => format!(
                 "Stretch ({}) · {}/1–4 edges",
@@ -133,8 +162,9 @@ pub fn render_surface_right_panel_footer(
             ),
             SurfaceToolKind::Blend => format!("Blend · {}/2 edges", wb.picked_edges.len()),
             SurfaceToolKind::Grid => format!(
-                "Gordon Grid · {} edges · {} rails · {} pts",
+                "Gordon Grid · {} U · {} V · {} rails · {} pts",
                 wb.picked_edges.len(),
+                wb.picked_v_edges.len(),
                 wb.picked_guide_rails.len(),
                 wb.picked_guide_points.len()
             ),
@@ -147,7 +177,7 @@ pub fn render_surface_right_panel_footer(
                     let state = if wb.curve_on_surf.sliding {
                         "Sliding · Release = Sketch"
                     } else {
-                        "Drag to slide · Tab/RMB flip"
+                        "Drag to slide · U/V/RMB flip"
                     };
                     format!("Loop-Cut · {axis}={:.2} · {state}", wb.curve_on_surf.param)
                 } else {
@@ -158,37 +188,39 @@ pub fn render_surface_right_panel_footer(
                 let s = &wb.datum_curve_on_surf;
                 if s.target_surface.is_some() && s.target_plane.is_some() {
                     if s.preview_curves.is_empty() {
-                        "Curve on Datum · Plane does not intersect surface".to_owned()
+                        "Curve using Datum · Plane does not intersect surface".to_owned()
                     } else {
                         format!(
-                            "Curve on Datum · {} intersection curve(s) ready",
+                            "Curve using Datum · {} intersection curve(s) ready",
                             s.preview_curves.len()
                         )
                     }
                 } else if s.target_surface.is_some() {
-                    "Curve on Datum · Pick a Datum Plane intersecting the surface".to_owned()
+                    "Curve using Datum · Pick a Datum Plane intersecting the surface".to_owned()
                 } else {
-                    "Curve on Datum · Pick a Surface & a Datum Plane".to_owned()
+                    "Curve using Datum · Pick a Surface & a Datum Plane".to_owned()
                 }
             }
-            SurfaceToolKind::SplitSurface => {
-                if wb.split_cutter.is_some() {
-                    "Split Surface · Ready to split".to_owned()
-                } else if wb.split_target.is_some() {
-                    "Split Surface · Pick cutting surface or plane".to_owned()
-                } else {
-                    "Split Surface · Pick target surface".to_owned()
+            SurfaceToolKind::SplitStitchHeal => match wb.split_stitch_mode {
+                SplitStitchSubMode::Split => {
+                    if wb.split_cutter.is_some() {
+                        "Split Surface · Ready to split".to_owned()
+                    } else if wb.split_target.is_some() {
+                        "Split Surface · Pick cutting surface, plane, or curve".to_owned()
+                    } else {
+                        "Split Surface · Pick target surface".to_owned()
+                    }
                 }
-            }
-            SurfaceToolKind::StitchHeal => {
-                if wb.stitch_second.is_some() {
-                    "Stitch & Heal · Ready to heal seam".to_owned()
-                } else if wb.stitch_first.is_some() {
-                    "Stitch & Heal · Pick 2nd surface edge".to_owned()
-                } else {
-                    "Stitch & Heal · Pick 1st surface edge".to_owned()
+                SplitStitchSubMode::StitchHeal => {
+                    if wb.stitch_second.is_some() {
+                        "Stitch & Heal · Ready to heal seam".to_owned()
+                    } else if wb.stitch_first.is_some() {
+                        "Stitch & Heal · Pick 2nd surface edge".to_owned()
+                    } else {
+                        "Stitch & Heal · Pick 1st surface edge".to_owned()
+                    }
                 }
-            }
+            },
             SurfaceToolKind::FreedomNurbs => {
                 "Freedom NURBS · Right-click surface -> Edit CVs or create new patch".to_owned()
             }
@@ -304,7 +336,7 @@ pub fn render_surface_viewport_gn_badges(
             )
         } else {
             format!(
-                "{axis_lbl} {pct}% · {} · Drag to slide & release for Sketch · Tab / RMB flip",
+                "{axis_lbl} {pct}% · {} · Drag to slide & release for Sketch · U / V / RMB flip",
                 wb.curve_on_surf.target_name
             )
         };
@@ -544,20 +576,364 @@ fn render_surface_action_rows(
 ) {
     let width = ui.available_width().max(140.0);
     for &(kind, icon, tip) in tools {
+        let enabled = kind != SurfaceToolKind::BezierPatch;
         let id_salt = format!("surf_idle_row_{:?}", kind);
-        let resp = render_unified_action_row(
-            ui,
-            width,
-            &id_salt,
-            icon,
-            kind.label(),
-            icons::PLUS,
-        )
-        .on_hover_text(tip);
-        if resp.clicked() {
+        let resp = ui
+            .add_enabled_ui(enabled, |ui| {
+                render_unified_action_row(
+                    ui,
+                    width,
+                    &id_salt,
+                    icon,
+                    kind.label(),
+                    icons::PLUS,
+                )
+            })
+            .inner
+            .on_hover_text(tip);
+        if enabled && resp.clicked() {
             wb.push_action(SurfaceAction::SetTool(kind));
         }
         ui.add_space(4.0);
+    }
+}
+
+fn render_freedom_edit_subpanel(
+    ui: &mut egui::Ui,
+    wb: &mut SurfaceWorkbenchState,
+    mut snap_masks: Option<&mut SnapMasks>,
+) {
+    let pal = active_palette(ui.ctx());
+    if let Some((
+        sel_count,
+        sel_edge_count,
+        sel_side,
+        grab_active,
+        active_crease,
+        mut snap_open,
+    )) = wb.freedom_edit.as_ref().map(|s| {
+        (
+            s.selected_cvs.len(),
+            s.selected_cage_edges.len(),
+            s.selected_extrude_side,
+            s.grab_modal.is_some(),
+            s.active_crease,
+            s.snap_section_open,
+        )
+    }) {
+        let status_line = if grab_active {
+            "Modal Move Active (Snapping ON) · Click to place · Esc cancel".to_owned()
+        } else if sel_edge_count > 0 {
+            format!(
+                "CV Edit Active · {} Cage Edge(s) · Crease {:.0}%",
+                sel_edge_count,
+                active_crease * 100.0
+            )
+        } else if let Some(side) = sel_side {
+            format!(
+                "CV Edit Active · Boundary {} selected · {} CV(s)",
+                side.label(),
+                sel_count
+            )
+        } else {
+            format!("CV Edit Active · {} CV(s) selected", sel_count)
+        };
+        ui.label(
+            egui::RichText::new(status_line)
+                .font(text_font(10.5))
+                .color(pal.text_primary),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Click CV/Cage Edge = Select & Crease · Drag empty = Box Select · G = Move (Snapping)",
+            )
+            .font(text_font(9.5))
+            .color(pal.text_subtle),
+        );
+        ui.add_space(6.0);
+
+        ui.label(
+            egui::RichText::new("VERTEX / EDGE CREASE (SMOOTH <-> SHARP)")
+                .font(text_font(9.5))
+                .color(pal.text_muted),
+        );
+        ui.add_space(3.0);
+        if sel_edge_count > 0 || sel_count > 0 {
+            let mut crease_pct = (active_crease * 100.0).clamp(0.0, 100.0);
+            if ShredderNumberField::new(&mut crease_pct)
+                .prefix("Sharpness")
+                .unit("%")
+                .range(0.0, 100.0)
+                .speed(1.0)
+                .decimals(0)
+                .height(26.0)
+                .show(ui)
+                .on_hover_text(
+                    "0% = Smooth SubD bend · 100% = Hard sharp crease along selected CVs or cage edges",
+                )
+                .changed()
+            {
+                wb.push_action(SurfaceAction::FreedomSetCrease(
+                    (crease_pct / 100.0).clamp(0.0, 1.0),
+                ));
+            }
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (lbl, val, acc) in [
+                    ("Smooth", 0.0_f32, ShredderAccent::White),
+                    ("Soft", 0.4, ShredderAccent::Blue),
+                    ("Semi", 0.7, ShredderAccent::Magenta),
+                    ("Sharp", 1.0, ShredderAccent::Red),
+                ] {
+                    let is_cur = (active_crease - val).abs() < 0.05;
+                    if ShredderPillButton::new(lbl)
+                        .accent(acc)
+                        .height(23.0)
+                        .selected(is_cur)
+                        .show(ui)
+                        .clicked()
+                    {
+                        wb.push_action(SurfaceAction::FreedomSetCrease(val));
+                    }
+                }
+            });
+        } else {
+            ui.label(
+                egui::RichText::new(
+                    "Click any CV dot or cage edge segment to control Smooth <-> Sharp bend.",
+                )
+                .font(text_font(9.5))
+                .color(pal.text_subtle),
+            );
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ShredderPillButton::new("Hard Crease U")
+                .accent(ShredderAccent::Magenta)
+                .height(25.0)
+                .show(ui)
+                .on_hover_text("Insert a sharp C0 crease seam along U = 0.5")
+                .clicked()
+            {
+                wb.push_action(SurfaceAction::FreedomInsertHardCrease {
+                    is_u: true,
+                    param: 0.5,
+                });
+            }
+            if ShredderPillButton::new("Hard Crease V")
+                .accent(ShredderAccent::Magenta)
+                .height(25.0)
+                .show(ui)
+                .on_hover_text("Insert a sharp C0 crease seam along V = 0.5")
+                .clicked()
+            {
+                wb.push_action(SurfaceAction::FreedomInsertHardCrease {
+                    is_u: false,
+                    param: 0.5,
+                });
+            }
+        });
+        ui.add_space(6.0);
+
+        if wb.tool != SurfaceToolKind::BezierPatch {
+            ui.label(
+                egui::RichText::new("EXTRUDE EDGE SIDE")
+                    .font(text_font(9.5))
+                    .color(pal.text_muted),
+            );
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for side in SurfaceBoundarySide::ALL {
+                    let is_sel = sel_side == Some(side);
+                    if ShredderPillButton::new(side.label())
+                        .accent(if is_sel {
+                            ShredderAccent::Green
+                        } else {
+                            ShredderAccent::Blue
+                        })
+                        .height(25.0)
+                        .selected(is_sel)
+                        .show(ui)
+                        .on_hover_text(format!("Select {} boundary edge for Extrude (E)", side.label()))
+                        .clicked()
+                    {
+                        wb.push_action(SurfaceAction::FreedomSelectBoundarySide(side));
+                    }
+                }
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                let ext_lbl = if let Some(side) = sel_side {
+                    format!("Extrude {} (E)", side.label())
+                } else {
+                    "Extrude (E)".to_owned()
+                };
+                if ShredderPillButton::new(&ext_lbl)
+                    .icon(icons::ARROWS_OUT)
+                    .accent(ShredderAccent::Blue)
+                    .height(30.0)
+                    .show(ui)
+                    .clicked()
+                {
+                    wb.push_action(SurfaceAction::FreedomExtrudeSelected {
+                        side_override: sel_side,
+                    });
+                }
+                if ShredderPillButton::new("Loop Cut")
+                    .icon(icons::SCISSORS)
+                    .accent(ShredderAccent::Magenta)
+                    .height(30.0)
+                    .selected(wb.loop_cut.is_some())
+                    .show(ui)
+                    .clicked()
+                {
+                    wb.push_action(SurfaceAction::FreedomToggleLoopCut);
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ShredderPillButton::new("Deg U+")
+                    .accent(ShredderAccent::Blue)
+                    .height(28.0)
+                    .show(ui)
+                    .clicked()
+                {
+                    wb.push_action(SurfaceAction::FreedomElevateU);
+                }
+                if ShredderPillButton::new("Deg V+")
+                    .accent(ShredderAccent::Blue)
+                    .height(28.0)
+                    .show(ui)
+                    .clicked()
+                {
+                    wb.push_action(SurfaceAction::FreedomElevateV);
+                }
+            });
+        } else {
+            ui.label(
+                egui::RichText::new("SELECT EDGE ROW / COL")
+                    .font(text_font(9.5))
+                    .color(pal.text_muted),
+            );
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for side in SurfaceBoundarySide::ALL {
+                    if ShredderPillButton::new(side.label())
+                        .accent(ShredderAccent::Blue)
+                        .height(24.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        wb.push_action(SurfaceAction::FreedomSelectBoundarySide(side));
+                    }
+                }
+            });
+        }
+
+        if let Some(masks) = snap_masks.as_deref_mut() {
+            ui.add_space(8.0);
+            shredder_divider(ui);
+            ui.add_space(4.0);
+            let content_w = ui.available_width().max(140.0);
+            ui.horizontal(|ui| {
+                ui.set_width(content_w);
+                let caret = if snap_open {
+                    icons::CARET_DOWN
+                } else {
+                    icons::CARET_RIGHT
+                };
+                let hdr = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new(format!("{caret} SNAPPING"))
+                            .font(text_font(10.0))
+                            .strong()
+                            .color(pal.text_muted),
+                    )
+                    .frame(false),
+                );
+                if hdr.clicked() {
+                    snap_open = !snap_open;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ShredderPillButton::new("None")
+                        .accent(ShredderAccent::White)
+                        .height(20.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        masks.vertex = false;
+                        masks.mesh_vertex = false;
+                        masks.midpoint = false;
+                        masks.intersect = false;
+                        masks.edge = false;
+                        masks.surface = false;
+                        masks.grid = false;
+                        masks.axes = false;
+                    }
+                    if ShredderPillButton::new("All")
+                        .accent(ShredderAccent::Blue)
+                        .height(20.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        masks.vertex = true;
+                        masks.mesh_vertex = true;
+                        masks.midpoint = true;
+                        masks.intersect = true;
+                        masks.edge = true;
+                        masks.surface = true;
+                        masks.grid = true;
+                        masks.axes = true;
+                    }
+                });
+            });
+            if snap_open {
+                ui.add_space(3.0);
+                let col_w = ((content_w - 6.0) * 0.5).floor().max(72.0);
+                egui::Grid::new("freedom_nurbs_snap_checks_grid")
+                    .num_columns(2)
+                    .spacing(vec2(6.0, 4.0))
+                    .min_col_width(col_w)
+                    .show(ui, |ui| {
+                        ShredderCheckbox::new(&mut masks.vertex, "Vertex")
+                            .box_size(16.0)
+                            .show(ui);
+                        ShredderCheckbox::new(&mut masks.midpoint, "Midpoint")
+                            .box_size(16.0)
+                            .show(ui);
+                        ui.end_row();
+                        ShredderCheckbox::new(&mut masks.intersect, "Intersect")
+                            .box_size(16.0)
+                            .show(ui);
+                        ShredderCheckbox::new(&mut masks.edge, "Edge")
+                            .box_size(16.0)
+                            .show(ui);
+                        ui.end_row();
+                        ShredderCheckbox::new(&mut masks.surface, "Surface")
+                            .box_size(16.0)
+                            .show(ui);
+                        ShredderCheckbox::new(&mut masks.grid, "Grid")
+                            .box_size(16.0)
+                            .show(ui);
+                        ui.end_row();
+                        ShredderCheckbox::new(&mut masks.axes, "Axes")
+                            .box_size(16.0)
+                            .show(ui);
+                        ShredderCheckbox::new(&mut masks.mesh_vertex, "Mesh Vertex")
+                            .box_size(16.0)
+                            .show(ui);
+                        ui.end_row();
+                    });
+            }
+        }
+
+        if let Some(ref mut s) = wb.freedom_edit {
+            s.snap_section_open = snap_open;
+        }
     }
 }
 
@@ -593,32 +969,32 @@ pub fn render_surface_right_inspector_section(
             (
                 SurfaceToolKind::SuperSurface,
                 icons::SPARKLE,
-                "SuperSurface (xNURBS-style 3rd-order energy minimization, 2..24+ edges + rails/points)",
+                "SuperSurface (Class-A Variational surface from 2–24+ boundary edges or closed loop + rails & points)",
             ),
             (
                 SurfaceToolKind::Fill,
-                icons::SQUARES_FOUR,
-                "Fill Surface (1:1 FreeCAD Surface::Filling with Boundary Edges, Guide Rails & Guide Points)",
+                icons::POLYGON,
+                "Fill Surface (OCCT BRepFill_Filling + Anti-Sag Plate: 1 closed 2D/3D loop or 2–24+ edges + rails)",
             ),
             (
                 SurfaceToolKind::Stretch,
                 icons::FRAME_CORNERS,
-                "Stretch / Fill Boundary 2–4 (exact 1:1 FreeCAD Stretch, Coons, or Curved fill)",
+                "Stretch / Fill Boundary 2–4 (exact Stretch, Coons, or Curved fill)",
             ),
             (
                 SurfaceToolKind::MultisectionLoft,
                 icons::WAVES,
-                "Multisection Loft (2–32+ open/closed sections of any type + Guide Rails & Points, split-ready)",
+                "Multisection Loft (SolidCraft Multi-Rail Loft: 2–32+ open/closed sections + Guide Rails & Points)",
             ),
             (
                 SurfaceToolKind::Grid,
                 icons::GRID_FOUR,
-                "Gordon Grid Surface (FreeCAD CurvesWB algorithm: edge-locked PCHIP Gordon + rails/points)",
+                "Gordon Grid (S = Sf + Sg - T: Domes, Half-Domes, Capsules, Squares, U/V networks + rails/points)",
             ),
             (
                 SurfaceToolKind::Blend,
                 icons::BEZIER_CURVE,
-                "Blend Surface (2 edges with G0–G5 badges & Align)",
+                "Blend Surface (2 edges with G0–G5 badges, Align & exact polyline/polygon edge detection)",
             ),
             (
                 SurfaceToolKind::Extrude,
@@ -651,7 +1027,12 @@ pub fn render_surface_right_inspector_section(
             (
                 SurfaceToolKind::FreedomNurbs,
                 icons::POLYGON,
-                "Freedom NURBS (Create patch or right-click surface -> Edit CVs; full Snapping, Box Select & Edge Extrude)",
+                "Freedom NURBS (Create patch or right-click surface -> Edit CVs; SubD Creases, Snapping, Box Select & Edge Extrude)",
+            ),
+            (
+                SurfaceToolKind::BezierPatch,
+                icons::SQUARES_FOUR,
+                "Freedom Bézier (Temporarily disabled — improvements planned in a future update)",
             ),
             (
                 SurfaceToolKind::CurveOnSurface,
@@ -661,17 +1042,12 @@ pub fn render_surface_right_inspector_section(
             (
                 SurfaceToolKind::CurveOnSurfaceDatum,
                 icons::BEZIER_CURVE,
-                "Curve on Surface using Datum Plane (intersects Surface + Datum Plane -> Sketch stuck to Datum Plane)",
+                "Curve using Datum (intersects any Surface + Datum Plane -> Sketch stuck to Datum Plane)",
             ),
             (
-                SurfaceToolKind::SplitSurface,
+                SurfaceToolKind::SplitStitchHeal,
                 icons::SCISSORS,
-                "Split Surface (cut target surface using another surface or plane)",
-            ),
-            (
-                SurfaceToolKind::StitchHeal,
-                icons::LINK,
-                "Stitch & Heal (close gap between two nearby surface edges)",
+                "Split, Stitch & Heal (split surfaces by surface/plane/curve OR stitch & heal edges between surfaces)",
             ),
         ];
         render_surface_action_rows(ui, wb, &modify_tools);
@@ -686,7 +1062,11 @@ pub fn render_surface_right_inspector_section(
     // 1. Active Surface Creation / Editing Tool Configuration (when in Surface Mode)
     if in_surface_mode && in_active_tool {
         let active_title = if wb.freedom_edit.is_some() {
-            "FREEDOM NURBS · CV EDIT"
+            if wb.tool == SurfaceToolKind::BezierPatch {
+                "FREEDOM BÉZIER · CV & CREASE EDIT"
+            } else {
+                "FREEDOM NURBS · CV & CREASE EDIT"
+            }
         } else {
             wb.tool.label()
         };
@@ -697,16 +1077,56 @@ pub fn render_surface_right_inspector_section(
         );
         ui.add_space(4.0);
 
-        match wb.tool {
-            SurfaceToolKind::Blend
-            | SurfaceToolKind::SuperSurface
-            | SurfaceToolKind::Fill
-            | SurfaceToolKind::Grid
-            | SurfaceToolKind::Stretch
-            | SurfaceToolKind::MultisectionLoft => {
+        if wb.freedom_edit.is_some() {
+            render_freedom_edit_subpanel(ui, wb, snap_masks.as_deref_mut());
+        } else {
+            match wb.tool {
+                SurfaceToolKind::Blend
+                | SurfaceToolKind::SuperSurface
+                | SurfaceToolKind::Fill
+                | SurfaceToolKind::Grid
+                | SurfaceToolKind::Stretch
+                | SurfaceToolKind::MultisectionLoft
+                | SurfaceToolKind::BezierPatch => {
+                if wb.tool == SurfaceToolKind::BezierPatch {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Attach Boundary Edges")
+                                .font(text_font(11.0))
+                                .color(pal.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ShredderSwitch::new(&mut wb.bezier_attach_edges)
+                                .size(26.0)
+                                .show(ui)
+                                .on_hover_text("Off (default): independent freeform U×V Bézier patch. On: pick 1–4 edges to stick boundaries onto.")
+                                .changed()
+                            {
+                                if !wb.bezier_attach_edges {
+                                    wb.picked_edges.clear();
+                                }
+                                wb.preview_dirty = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if !wb.bezier_attach_edges {
+                        if ShredderPillButton::new("Spawn Freedom Bézier")
+                            .icon(icons::PLUS)
+                            .accent(ShredderAccent::Green)
+                            .height(30.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            wb.push_action(SurfaceAction::SpawnFreedomBezierPatch);
+                        }
+                        ui.add_space(6.0);
+                    }
+                }
+
                 if wb.tool == SurfaceToolKind::Stretch {
                     ui.label(
-                        egui::RichText::new("FILL STYLE (FREECAD 2–4 BOUNDARY)")
+                        egui::RichText::new("FILL STYLE (2–4 BOUNDARY)")
                             .font(text_font(9.5))
                             .color(pal.text_muted),
                     );
@@ -727,15 +1147,34 @@ pub fn render_surface_right_inspector_section(
                     ui.add_space(6.0);
                 }
 
-                if matches!(
+                if wb.tool == SurfaceToolKind::Grid {
+                    let mut slot_idx = match wb.pick_slot {
+                        SurfacePickSlot::Boundary => 0,
+                        SurfacePickSlot::VCurve => 1,
+                        SurfacePickSlot::GuideRail => 2,
+                        SurfacePickSlot::GuidePoint => 3,
+                    };
+                    let opts = ["U-Curves", "V-Curves", "Rails", "Points"];
+                    if ShredderSegmentedControl::new(&mut slot_idx, &opts)
+                        .show(ui)
+                        .changed()
+                    {
+                        wb.pick_slot = match slot_idx {
+                            1 => SurfacePickSlot::VCurve,
+                            2 => SurfacePickSlot::GuideRail,
+                            3 => SurfacePickSlot::GuidePoint,
+                            _ => SurfacePickSlot::Boundary,
+                        };
+                    }
+                    ui.add_space(6.0);
+                } else if matches!(
                     wb.tool,
                     SurfaceToolKind::SuperSurface
                         | SurfaceToolKind::Fill
-                        | SurfaceToolKind::Grid
                         | SurfaceToolKind::MultisectionLoft
                 ) {
                     let mut slot_idx = match wb.pick_slot {
-                        SurfacePickSlot::Boundary => 0,
+                        SurfacePickSlot::Boundary | SurfacePickSlot::VCurve => 0,
                         SurfacePickSlot::GuideRail => 1,
                         SurfacePickSlot::GuidePoint => 2,
                     };
@@ -760,34 +1199,57 @@ pub fn render_surface_right_inspector_section(
 
                 let hint = match wb.tool {
                     SurfaceToolKind::Blend => format!(
-                        "Selected {}/2 edges · Click Gn badges in viewport",
+                        "Selected {}/2 edges (supports single polyline/polygon edges!) · Click Gn badges",
                         wb.picked_edges.len()
                     ),
+                    SurfaceToolKind::BezierPatch => {
+                        if !wb.bezier_attach_edges {
+                            format!(
+                                "Freeform ({}×{} CVs) · Edges NOT auto-attached",
+                                wb.bezier_deg_u + 1,
+                                wb.bezier_deg_v + 1
+                            )
+                        } else if wb.picked_edges.is_empty() {
+                            format!(
+                                "Boundary Attach ON ({}×{} CVs) · Click 1–4 edges",
+                                wb.bezier_deg_u + 1,
+                                wb.bezier_deg_v + 1
+                            )
+                        } else {
+                            format!(
+                                "Fitted to {}/4 boundary edge(s) ({}×{} CVs)",
+                                wb.picked_edges.len(),
+                                wb.bezier_deg_u + 1,
+                                wb.bezier_deg_v + 1
+                            )
+                        }
+                    }
                     SurfaceToolKind::Stretch => format!(
                         "Selected {}/2–4 boundary curves ({}) · Works on XY, Datum & Surface edges",
                         wb.picked_edges.len(),
                         wb.stretch_style.label()
                     ),
                     SurfaceToolKind::MultisectionLoft => format!(
-                        "Selected {} section(s) (2–32+ open/closed) · {} rails · {} pts",
+                        "SolidCraft Multi-Rail Loft: {} section(s) · {} rails · {} pts",
                         wb.picked_edges.len(),
                         wb.picked_guide_rails.len(),
                         wb.picked_guide_points.len()
                     ),
                     SurfaceToolKind::Grid => format!(
-                        "Gordon Grid (CurvesWB): {} edges · {} rails · {} pts (edge-locked)",
+                        "Gordon (Sf+Sg-T): {} U · {} V · {} rails · {} pts (1 closed shape or U×V net)",
+                        wb.picked_edges.len(),
+                        wb.picked_v_edges.len(),
+                        wb.picked_guide_rails.len(),
+                        wb.picked_guide_points.len()
+                    ),
+                    SurfaceToolKind::SuperSurface => format!(
+                        "Class-A SuperSurface: {} boundary edge(s) · {} rails · {} pts",
                         wb.picked_edges.len(),
                         wb.picked_guide_rails.len(),
                         wb.picked_guide_points.len()
                     ),
                     SurfaceToolKind::Fill => format!(
-                        "FreeCAD Fill: {} boundary edge(s) · {} non-boundary rail(s) · {} guide pt(s)",
-                        wb.picked_edges.len(),
-                        wb.picked_guide_rails.len(),
-                        wb.picked_guide_points.len()
-                    ),
-                    SurfaceToolKind::SuperSurface => format!(
-                        "Selected {} edges (2–24+) · {} rails · {} pts",
+                        "BRepFill Filling: {} boundary edge(s) (1–24+) · {} rails · {} pts",
                         wb.picked_edges.len(),
                         wb.picked_guide_rails.len(),
                         wb.picked_guide_points.len()
@@ -882,6 +1344,76 @@ pub fn render_surface_right_inspector_section(
                 }
                 for act in edge_updates {
                     wb.push_action(act);
+                }
+
+                if !wb.picked_v_edges.is_empty() && wb.tool == SurfaceToolKind::Grid {
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new("V-CURVES (Sg)")
+                            .font(text_font(9.5))
+                            .color(pal.text_muted),
+                    );
+                    let mut v_acts = Vec::new();
+                    for (idx, ve) in wb.picked_v_edges.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("V{}. {}", idx + 1, ve.display_label))
+                                    .font(text_font(10.0))
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ShredderPillButton::new(icons::X)
+                                    .accent(ShredderAccent::Red)
+                                    .height(22.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    v_acts.push(SurfaceAction::RemoveVCurve(idx));
+                                }
+                                if ShredderPillButton::new(icons::ARROWS_LEFT_RIGHT)
+                                    .accent(ShredderAccent::Blue)
+                                    .height(22.0)
+                                    .show(ui)
+                                    .on_hover_text("Flip V-curve direction")
+                                    .clicked()
+                                {
+                                    v_acts.push(SurfaceAction::FlipVCurve(idx));
+                                }
+                            });
+                        });
+                    }
+                    for act in v_acts {
+                        wb.push_action(act);
+                    }
+                }
+
+                if !wb.picked_edges.is_empty()
+                    && (matches!(
+                        wb.tool,
+                        SurfaceToolKind::SuperSurface
+                            | SurfaceToolKind::Fill
+                            | SurfaceToolKind::Grid
+                            | SurfaceToolKind::Stretch
+                            | SurfaceToolKind::MultisectionLoft
+                    ) || (wb.tool == SurfaceToolKind::BezierPatch && wb.bezier_attach_edges))
+                    && wb.picked_edges.iter().any(|e| {
+                        matches!(
+                            e.source,
+                            crate::cad_surface::SurfaceEdgeSource::SketchCurve { .. }
+                        )
+                    })
+                {
+                    ui.add_space(4.0);
+                    if ShredderPillButton::new("Auto-Chain Sketch Loop")
+                        .icon(icons::LINK)
+                        .accent(ShredderAccent::Blue)
+                        .height(24.0)
+                        .show(ui)
+                        .on_hover_text("Automatically walk touching 2D/3D curves in the same sketch into a closed boundary loop")
+                        .clicked()
+                    {
+                        wb.push_action(SurfaceAction::AutoChainSketchLoop);
+                    }
                 }
 
                 // Optional rails & per-rail influence scrubbers (0% = ignore, 100% = exact touch)
@@ -1017,18 +1549,24 @@ pub fn render_surface_right_inspector_section(
                         wb.preview_dirty = true;
                     }
                 } else if wb.tool == SurfaceToolKind::SuperSurface {
+                    ui.label(
+                        egui::RichText::new("CLASS-A VARIATIONAL SUPERSURFACE")
+                            .font(text_font(9.5))
+                            .color(pal.text_muted),
+                    );
+                    ui.add_space(4.0);
                     let mut fair_pct = wb.fairness * 100.0;
                     if ShredderNumberField::new(&mut fair_pct)
                         .prefix("Fairness")
                         .unit("%")
-                        .range(10.0, 100.0)
+                        .range(10.0, 150.0)
                         .speed(0.5)
                         .decimals(0)
-                        .height(28.0)
+                        .height(26.0)
                         .show(ui)
                         .changed()
                     {
-                        wb.fairness = (fair_pct / 100.0).clamp(0.1, 1.0);
+                        wb.fairness = (fair_pct / 100.0).clamp(0.1, 1.5);
                         wb.preview_dirty = true;
                     }
                     ui.add_space(4.0);
@@ -1039,7 +1577,7 @@ pub fn render_surface_right_inspector_section(
                         .range(0.0, 100.0)
                         .speed(0.5)
                         .decimals(0)
-                        .height(28.0)
+                        .height(26.0)
                         .show(ui)
                         .changed()
                     {
@@ -1048,7 +1586,7 @@ pub fn render_surface_right_inspector_section(
                     }
                 } else if wb.tool == SurfaceToolKind::Fill {
                     ui.label(
-                        egui::RichText::new("FREECAD PLATE FILLING (BRepFill_Filling)")
+                        egui::RichText::new("OCCT BRepFill_Filling + ANTI-SAG PLATE")
                             .font(text_font(9.5))
                             .color(pal.text_muted),
                     );
@@ -1062,7 +1600,7 @@ pub fn render_surface_right_inspector_section(
                         .decimals(0)
                         .height(26.0)
                         .show(ui)
-                        .on_hover_text("Plate surface energy degree (FreeCAD default = 3)")
+                        .on_hover_text("OCCT GeomPlate polynomial degree (default = 3)")
                         .changed()
                     {
                         wb.fill_degree = deg_f.round().clamp(2.0, 5.0) as u8;
@@ -1073,15 +1611,15 @@ pub fn render_surface_right_inspector_section(
                     if ShredderNumberField::new(&mut pts_f)
                         .prefix("Pts / Curve")
                         .unit("")
-                        .range(8.0, 48.0)
+                        .range(16.0, 48.0)
                         .speed(0.5)
                         .decimals(0)
                         .height(26.0)
                         .show(ui)
-                        .on_hover_text("Sampled constraint points per boundary & guide rail")
+                        .on_hover_text("Boundary & rail sampling density per edge")
                         .changed()
                     {
-                        wb.fill_nb_pts_on_cur = pts_f.round().clamp(8.0, 48.0) as u8;
+                        wb.fill_nb_pts_on_cur = pts_f.round().clamp(16.0, 48.0) as u8;
                         wb.preview_dirty = true;
                     }
                     ui.add_space(3.0);
@@ -1089,18 +1627,18 @@ pub fn render_surface_right_inspector_section(
                     if ShredderNumberField::new(&mut iter_f)
                         .prefix("Iterations")
                         .unit("")
-                        .range(1.0, 6.0)
+                        .range(2.0, 8.0)
                         .speed(0.1)
                         .decimals(0)
                         .height(26.0)
                         .show(ui)
-                        .on_hover_text("Plate refinement passes (higher = tighter interior constraint fit)")
+                        .on_hover_text("Augmented-Lagrangian boundary-lock passes")
                         .changed()
                     {
-                        wb.fill_nb_iter = iter_f.round().clamp(1.0, 6.0) as u8;
+                        wb.fill_nb_iter = iter_f.round().clamp(2.0, 8.0) as u8;
                         wb.preview_dirty = true;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Anisotropy")
@@ -1111,11 +1649,257 @@ pub fn render_surface_right_inspector_section(
                             if ShredderSwitch::new(&mut wb.fill_anisotropy)
                                 .size(26.0)
                                 .show(ui)
-                                .on_hover_text("Anisotropic UV metric scaling for elongated boundaries")
+                                .on_hover_text("Anisotropic UV metric scaling for elongated 2D/3D shapes")
                                 .changed()
                             {
                                 wb.preview_dirty = true;
                             }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let mut fair_pct = wb.fairness * 100.0;
+                    if ShredderNumberField::new(&mut fair_pct)
+                        .prefix("Fairness")
+                        .unit("%")
+                        .range(10.0, 100.0)
+                        .speed(0.5)
+                        .decimals(0)
+                        .height(26.0)
+                        .show(ui)
+                        .changed()
+                    {
+                        wb.fairness = (fair_pct / 100.0).clamp(0.1, 1.0);
+                        wb.preview_dirty = true;
+                    }
+                } else if wb.tool == SurfaceToolKind::Grid {
+                    ui.label(
+                        egui::RichText::new("GORDON NETWORK & REGULAR SHAPES")
+                            .font(text_font(9.5))
+                            .color(pal.text_muted),
+                    );
+                    ui.add_space(3.0);
+                    let mut mode_idx = match wb.gordon_network_mode {
+                        crate::cad_surface::GordonNetworkMode::Auto => 0,
+                        crate::cad_surface::GordonNetworkMode::UvNetwork => 1,
+                        crate::cad_surface::GordonNetworkMode::DomeCap => 2,
+                    };
+                    if ShredderSegmentedControl::new(&mut mode_idx, &["Auto", "U×V Net", "Dome Cap"])
+                        .show(ui)
+                        .changed()
+                    {
+                        wb.gordon_network_mode = match mode_idx {
+                            1 => crate::cad_surface::GordonNetworkMode::UvNetwork,
+                            2 => crate::cad_surface::GordonNetworkMode::DomeCap,
+                            _ => crate::cad_surface::GordonNetworkMode::Auto,
+                        };
+                        wb.preview_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    let mut loft_idx = match wb.gordon_loft_style {
+                        crate::cad_surface::GordonLoftStyle::SmoothCubic => 0,
+                        crate::cad_surface::GordonLoftStyle::RuledLinear => 1,
+                        crate::cad_surface::GordonLoftStyle::FairSurface => 2,
+                    };
+                    if ShredderSegmentedControl::new(&mut loft_idx, &["Cubic", "Ruled", "Fair"])
+                        .show(ui)
+                        .changed()
+                    {
+                        wb.gordon_loft_style = match loft_idx {
+                            1 => crate::cad_surface::GordonLoftStyle::RuledLinear,
+                            2 => crate::cad_surface::GordonLoftStyle::FairSurface,
+                            _ => crate::cad_surface::GordonLoftStyle::SmoothCubic,
+                        };
+                        wb.preview_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    let mut param_idx = match wb.gordon_param_mode {
+                        crate::cad_surface::GordonParamMode::Intersection => 0,
+                        crate::cad_surface::GordonParamMode::UniformArc => 1,
+                    };
+                    if ShredderSegmentedControl::new(&mut param_idx, &["Intersect", "Uniform"])
+                        .show(ui)
+                        .changed()
+                    {
+                        wb.gordon_param_mode = if param_idx == 1 {
+                            crate::cad_surface::GordonParamMode::UniformArc
+                        } else {
+                            crate::cad_surface::GordonParamMode::Intersection
+                        };
+                        wb.preview_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if ShredderNumberField::new(&mut wb.gordon_crown)
+                        .prefix("Dome Crown")
+                        .unit("")
+                        .range(-1.5, 2.0)
+                        .speed(0.02)
+                        .decimals(2)
+                        .height(26.0)
+                        .show(ui)
+                        .on_hover_text("Height ratio over closed loop / boundary (1.0 = hemisphere height)")
+                        .changed()
+                    {
+                        wb.preview_dirty = true;
+                    }
+                    ui.add_space(3.0);
+                    if ShredderNumberField::new(&mut wb.gordon_tension)
+                        .prefix("Tension")
+                        .unit("")
+                        .range(0.2, 2.0)
+                        .speed(0.02)
+                        .decimals(2)
+                        .height(26.0)
+                        .show(ui)
+                        .changed()
+                    {
+                        wb.preview_dirty = true;
+                    }
+                    ui.add_space(3.0);
+                    let mut fair_pct = wb.fairness * 100.0;
+                    if ShredderNumberField::new(&mut fair_pct)
+                        .prefix("Fairness")
+                        .unit("%")
+                        .range(10.0, 100.0)
+                        .speed(0.5)
+                        .decimals(0)
+                        .height(26.0)
+                        .show(ui)
+                        .changed()
+                    {
+                        wb.fairness = (fair_pct / 100.0).clamp(0.1, 1.0);
+                        wb.preview_dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Show Sf + Sg - T")
+                                .font(text_font(11.0))
+                                .color(pal.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ShredderSwitch::new(&mut wb.gordon_show_decomposition)
+                                .size(26.0)
+                                .show(ui)
+                                .on_hover_text("Preview green U-loft Sf, blue V-loft Sg, red T & intersection points")
+                                .changed()
+                            {
+                                wb.preview_dirty = true;
+                            }
+                        });
+                    });
+                } else if wb.tool == SurfaceToolKind::BezierPatch {
+                    ui.label(
+                        egui::RichText::new("FREEDOM BÉZIER (INDEPENDENT U × V)")
+                            .font(text_font(9.5))
+                            .color(pal.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    let mut cu_f = (wb.bezier_deg_u + 1) as f32;
+                    if ShredderNumberField::new(&mut cu_f)
+                        .prefix("U CVs")
+                        .unit("")
+                        .range(2.0, 8.0)
+                        .speed(0.1)
+                        .decimals(0)
+                        .height(26.0)
+                        .show(ui)
+                        .on_hover_text("Independent U-direction control point count (2..8)")
+                        .changed()
+                    {
+                        wb.bezier_deg_u = (cu_f.round().clamp(2.0, 8.0) as u8).saturating_sub(1);
+                        wb.preview_dirty = true;
+                    }
+                    ui.add_space(3.0);
+                    let mut cv_f = (wb.bezier_deg_v + 1) as f32;
+                    if ShredderNumberField::new(&mut cv_f)
+                        .prefix("V CVs")
+                        .unit("")
+                        .range(2.0, 8.0)
+                        .speed(0.1)
+                        .decimals(0)
+                        .height(26.0)
+                        .show(ui)
+                        .on_hover_text("Independent V-direction control point count (2..8)")
+                        .changed()
+                    {
+                        wb.bezier_deg_v = (cv_f.round().clamp(2.0, 8.0) as u8).saturating_sub(1);
+                        wb.preview_dirty = true;
+                    }
+                    ui.add_space(3.0);
+                    if ShredderNumberField::new(&mut wb.bezier_crown)
+                        .prefix("Crown")
+                        .unit("m")
+                        .range(-3.0, 3.0)
+                        .speed(0.02)
+                        .decimals(2)
+                        .height(26.0)
+                        .show(ui)
+                        .changed()
+                    {
+                        wb.preview_dirty = true;
+                    }
+                    if !wb.bezier_attach_edges || wb.picked_edges.is_empty() {
+                        ui.add_space(3.0);
+                        if ShredderNumberField::new(&mut wb.bezier_width)
+                            .prefix("Width")
+                            .unit("m")
+                            .range(0.2, 20.0)
+                            .speed(0.05)
+                            .decimals(2)
+                            .height(26.0)
+                            .show(ui)
+                            .changed()
+                        {
+                            wb.preview_dirty = true;
+                        }
+                        ui.add_space(3.0);
+                        if ShredderNumberField::new(&mut wb.bezier_depth)
+                            .prefix("Depth")
+                            .unit("m")
+                            .range(0.2, 20.0)
+                            .speed(0.05)
+                            .decimals(2)
+                            .height(26.0)
+                            .show(ui)
+                            .changed()
+                        {
+                            wb.preview_dirty = true;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if ShredderNumberField::new(&mut wb.bezier_eval_u)
+                        .prefix("de Casteljau u")
+                        .unit("")
+                        .range(0.0, 1.0)
+                        .speed(0.01)
+                        .decimals(2)
+                        .height(26.0)
+                        .show(ui)
+                        .changed()
+                    {}
+                    ui.add_space(3.0);
+                    if ShredderNumberField::new(&mut wb.bezier_eval_v)
+                        .prefix("de Casteljau v")
+                        .unit("")
+                        .range(0.0, 1.0)
+                        .speed(0.01)
+                        .decimals(2)
+                        .height(26.0)
+                        .show(ui)
+                        .changed()
+                    {}
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Green Control Cage").font(text_font(11.0)).color(pal.text_primary));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ShredderSwitch::new(&mut wb.bezier_show_cage).size(26.0).show(ui);
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("de Casteljau Slice").font(text_font(11.0)).color(pal.text_primary));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ShredderSwitch::new(&mut wb.bezier_show_de_casteljau).size(26.0).show(ui);
                         });
                     });
                 } else if wb.tool == SurfaceToolKind::MultisectionLoft {
@@ -1349,242 +2133,22 @@ pub fn render_surface_right_inspector_section(
                 }
             }
             SurfaceToolKind::FreedomNurbs => {
-                if let Some((sel_count, sel_side, grab_active, mut snap_open)) = wb
-                    .freedom_edit
-                    .as_ref()
-                    .map(|s| {
-                        (
-                            s.selected_cvs.len(),
-                            s.selected_extrude_side,
-                            s.grab_modal.is_some(),
-                            s.snap_section_open,
-                        )
-                    })
+                ui.label(
+                    egui::RichText::new(
+                        "Create a new freeform patch, or right-click any Freedom NURBS surface -> 'Edit CVs' to sculpt with Creases, Snapping, Box Select, and Edge Extrude.",
+                    )
+                    .font(text_font(10.5))
+                    .color(pal.text_subtle),
+                );
+                ui.add_space(6.0);
+                if ShredderPillButton::new("New Freedom Patch")
+                    .icon(icons::PLUS)
+                    .accent(ShredderAccent::Magenta)
+                    .height(32.0)
+                    .show(ui)
+                    .clicked()
                 {
-                    let status_line = if grab_active {
-                        "Modal Move Active (Snapping ON) · Click to place · Esc cancel".to_owned()
-                    } else if let Some(side) = sel_side {
-                        format!(
-                            "CV Edit Active · Boundary {} selected · {} CV(s)",
-                            side.label(),
-                            sel_count
-                        )
-                    } else {
-                        format!("CV Edit Active · {} CV(s) selected", sel_count)
-                    };
-                    ui.label(
-                        egui::RichText::new(status_line)
-                            .font(text_font(10.5))
-                            .color(pal.text_primary),
-                    );
-                    ui.label(
-                        egui::RichText::new(
-                            "Drag empty space = Box Select · Click edge = Extrude side · G = Move (Snapping) · E = Extrude",
-                        )
-                        .font(text_font(9.5))
-                        .color(pal.text_subtle),
-                    );
-                    ui.add_space(6.0);
-
-                    // Explicit Boundary Edge-Side selector for Extrude (U0 / U1 / V0 / V1)
-                    ui.label(
-                        egui::RichText::new("EXTRUDE EDGE SIDE")
-                            .font(text_font(9.5))
-                            .color(pal.text_muted),
-                    );
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for side in SurfaceBoundarySide::ALL {
-                            let is_sel = sel_side == Some(side);
-                            if ShredderPillButton::new(side.label())
-                                .accent(if is_sel {
-                                    ShredderAccent::Green
-                                } else {
-                                    ShredderAccent::Blue
-                                })
-                                .height(25.0)
-                                .selected(is_sel)
-                                .show(ui)
-                                .on_hover_text(format!(
-                                    "Select {} boundary edge for Extrude (E)",
-                                    side.label()
-                                ))
-                                .clicked()
-                            {
-                                wb.push_action(SurfaceAction::FreedomSelectBoundarySide(side));
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-
-                    ui.horizontal(|ui| {
-                        let ext_lbl = if let Some(side) = sel_side {
-                            format!("Extrude {} (E)", side.label())
-                        } else {
-                            "Extrude (E)".to_owned()
-                        };
-                        if ShredderPillButton::new(&ext_lbl)
-                            .icon(icons::ARROWS_OUT)
-                            .accent(ShredderAccent::Blue)
-                            .height(30.0)
-                            .show(ui)
-                            .clicked()
-                        {
-                            wb.push_action(SurfaceAction::FreedomExtrudeSelected {
-                                side_override: sel_side,
-                            });
-                        }
-                        if ShredderPillButton::new("Loop Cut")
-                            .icon(icons::SCISSORS)
-                            .accent(ShredderAccent::Magenta)
-                            .height(30.0)
-                            .selected(wb.loop_cut.is_some())
-                            .show(ui)
-                            .clicked()
-                        {
-                            wb.push_action(SurfaceAction::FreedomToggleLoopCut);
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ShredderPillButton::new("Deg U+")
-                            .accent(ShredderAccent::Blue)
-                            .height(28.0)
-                            .show(ui)
-                            .clicked()
-                        {
-                            wb.push_action(SurfaceAction::FreedomElevateU);
-                        }
-                        if ShredderPillButton::new("Deg V+")
-                            .accent(ShredderAccent::Blue)
-                            .height(28.0)
-                            .show(ui)
-                            .clicked()
-                        {
-                            wb.push_action(SurfaceAction::FreedomElevateV);
-                        }
-                    });
-
-                    // Exact Sketch-Mode Polyline Snapping section for Freedom NURBS & Convert-to-Freedom NURBS
-                    if let Some(masks) = snap_masks.as_deref_mut() {
-                        ui.add_space(8.0);
-                        shredder_divider(ui);
-                        ui.add_space(4.0);
-                        let content_w = ui.available_width().max(140.0);
-                        ui.horizontal(|ui| {
-                            ui.set_width(content_w);
-                            let caret = if snap_open {
-                                icons::CARET_DOWN
-                            } else {
-                                icons::CARET_RIGHT
-                            };
-                            let hdr = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new(format!("{caret} SNAPPING"))
-                                        .font(text_font(10.0))
-                                        .strong()
-                                        .color(pal.text_muted),
-                                )
-                                .frame(false),
-                            );
-                            if hdr.clicked() {
-                                snap_open = !snap_open;
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ShredderPillButton::new("None")
-                                    .accent(ShredderAccent::White)
-                                    .height(20.0)
-                                    .show(ui)
-                                    .clicked()
-                                {
-                                    masks.vertex = false;
-                                    masks.mesh_vertex = false;
-                                    masks.midpoint = false;
-                                    masks.intersect = false;
-                                    masks.edge = false;
-                                    masks.surface = false;
-                                    masks.grid = false;
-                                    masks.axes = false;
-                                }
-                                if ShredderPillButton::new("All")
-                                    .accent(ShredderAccent::Blue)
-                                    .height(20.0)
-                                    .show(ui)
-                                    .clicked()
-                                {
-                                    masks.vertex = true;
-                                    masks.mesh_vertex = true;
-                                    masks.midpoint = true;
-                                    masks.intersect = true;
-                                    masks.edge = true;
-                                    masks.surface = true;
-                                    masks.grid = true;
-                                    masks.axes = true;
-                                }
-                            });
-                        });
-                        if snap_open {
-                            ui.add_space(3.0);
-                            let col_w = ((content_w - 6.0) * 0.5).floor().max(72.0);
-                            egui::Grid::new("freedom_nurbs_snap_checks_grid")
-                                .num_columns(2)
-                                .spacing(vec2(6.0, 4.0))
-                                .min_col_width(col_w)
-                                .show(ui, |ui| {
-                                    ShredderCheckbox::new(&mut masks.vertex, "Vertex")
-                                        .box_size(16.0)
-                                        .show(ui);
-                                    ShredderCheckbox::new(&mut masks.midpoint, "Midpoint")
-                                        .box_size(16.0)
-                                        .show(ui);
-                                    ui.end_row();
-                                    ShredderCheckbox::new(&mut masks.intersect, "Intersect")
-                                        .box_size(16.0)
-                                        .show(ui);
-                                    ShredderCheckbox::new(&mut masks.edge, "Edge")
-                                        .box_size(16.0)
-                                        .show(ui);
-                                    ui.end_row();
-                                    ShredderCheckbox::new(&mut masks.surface, "Surface")
-                                        .box_size(16.0)
-                                        .show(ui);
-                                    ShredderCheckbox::new(&mut masks.grid, "Grid")
-                                        .box_size(16.0)
-                                        .show(ui);
-                                    ui.end_row();
-                                    ShredderCheckbox::new(&mut masks.axes, "Axes")
-                                        .box_size(16.0)
-                                        .show(ui);
-                                    ShredderCheckbox::new(&mut masks.mesh_vertex, "Mesh Vertex")
-                                        .box_size(16.0)
-                                        .show(ui);
-                                    ui.end_row();
-                                });
-                        }
-                    }
-
-                    if let Some(ref mut s) = wb.freedom_edit {
-                        s.snap_section_open = snap_open;
-                    }
-                } else {
-                    ui.label(
-                        egui::RichText::new(
-                            "Create a new freeform patch, or right-click any Freedom NURBS surface -> 'Edit CVs' to sculpt with Snapping, Box Select, and Edge Extrude.",
-                        )
-                        .font(text_font(10.5))
-                        .color(pal.text_subtle),
-                    );
-                    ui.add_space(6.0);
-                    if ShredderPillButton::new("New Freedom Patch")
-                        .icon(icons::PLUS)
-                        .accent(ShredderAccent::Magenta)
-                        .height(32.0)
-                        .show(ui)
-                        .clicked()
-                    {
-                        wb.push_action(SurfaceAction::SpawnFreedomPatch);
-                    }
+                    wb.push_action(SurfaceAction::SpawnFreedomPatch);
                 }
             }
             SurfaceToolKind::CurveOnSurface => {
@@ -1637,7 +2201,7 @@ pub fn render_surface_right_inspector_section(
 
                 ui.label(
                     egui::RichText::new(
-                        "Hover any visible surface to preview a loop-cut edge. Click & drag to slide it smoothly across the surface — releasing spawns an independent 3D Sketch.\nTab / U / V / Right-click flips direction · Shift snaps 5% · Esc cancels.",
+                        "Hover any visible surface to preview a loop-cut edge. Click & drag to slide it smoothly across the surface — releasing spawns an independent 3D Sketch.\nU / V / Right-click flips direction · Shift snaps 5% · Esc cancels.",
                     )
                     .font(text_font(10.5))
                     .color(pal.text_subtle),
@@ -1781,46 +2345,64 @@ pub fn render_surface_right_inspector_section(
                     ui.label(egui::RichText::new(res_txt).font(text_font(10.0)).color(res_col));
                 }
             }
-            SurfaceToolKind::SplitSurface => {
-                let s1 = if wb.split_target.is_some() {
-                    "Target Surface: Picked"
-                } else {
-                    "1. Click Target Surface"
+            SurfaceToolKind::SplitStitchHeal => {
+                let mut sub_idx = match wb.split_stitch_mode {
+                    SplitStitchSubMode::Split => 0usize,
+                    SplitStitchSubMode::StitchHeal => 1usize,
                 };
-                let s2 = if wb.split_cutter.is_some() {
-                    "Cutter: Picked (Ready!)"
-                } else {
-                    "2. Click Cutting Surface or Plane"
-                };
-                ui.label(egui::RichText::new(s1).font(text_font(10.5)).color(pal.text_primary));
-                ui.label(egui::RichText::new(s2).font(text_font(10.5)).color(pal.text_muted));
-            }
-            SurfaceToolKind::StitchHeal => {
-                let e1 = wb
-                    .stitch_first
-                    .as_ref()
-                    .map(|(_, _, l)| format!("Edge 1: {l}"))
-                    .unwrap_or_else(|| "1. Pick any surface or SuperSurface edge".to_owned());
-                let e2 = wb
-                    .stitch_second
-                    .as_ref()
-                    .map(|(_, _, l)| format!("Edge 2: {l}"))
-                    .unwrap_or_else(|| "2. Pick nearby edge on 2nd surface".to_owned());
-                ui.label(egui::RichText::new(e1).font(text_font(10.5)).color(pal.text_primary));
-                ui.label(egui::RichText::new(e2).font(text_font(10.5)).color(pal.text_muted));
+                if ShredderSegmentedControl::new(&mut sub_idx, &["Split Surface", "Stitch & Heal"])
+                    .show(ui)
+                    .changed()
+                {
+                    wb.split_stitch_mode = SplitStitchSubMode::ALL[sub_idx.min(1)];
+                    wb.hovered_edge = None;
+                    wb.hovered_edge_screen = None;
+                }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Smooth G1 Blend")
-                            .font(text_font(11.0))
-                            .color(pal.text_primary),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ShredderSwitch::new(&mut wb.stitch_smooth_g1).size(26.0).show(ui);
-                    });
-                });
+                match wb.split_stitch_mode {
+                    SplitStitchSubMode::Split => {
+                        let s1 = if wb.split_target.is_some() {
+                            "Target Surface: Picked"
+                        } else {
+                            "1. Click Target Surface"
+                        };
+                        let s2 = if wb.split_cutter.is_some() {
+                            "Cutter: Picked (Ready!)"
+                        } else {
+                            "2. Click Cutting Surface, Plane, or Sketch Curve"
+                        };
+                        ui.label(egui::RichText::new(s1).font(text_font(10.5)).color(pal.text_primary));
+                        ui.label(egui::RichText::new(s2).font(text_font(10.5)).color(pal.text_muted));
+                    }
+                    SplitStitchSubMode::StitchHeal => {
+                        let e1 = wb
+                            .stitch_first
+                            .as_ref()
+                            .map(|(_, _, l)| format!("Edge 1: {l}"))
+                            .unwrap_or_else(|| "1. Pick any surface or SuperSurface/Split edge".to_owned());
+                        let e2 = wb
+                            .stitch_second
+                            .as_ref()
+                            .map(|(_, _, l)| format!("Edge 2: {l}"))
+                            .unwrap_or_else(|| "2. Pick nearby edge on 2nd surface".to_owned());
+                        ui.label(egui::RichText::new(e1).font(text_font(10.5)).color(pal.text_primary));
+                        ui.label(egui::RichText::new(e2).font(text_font(10.5)).color(pal.text_muted));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Smooth G1 Blend")
+                                    .font(text_font(11.0))
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ShredderSwitch::new(&mut wb.stitch_smooth_g1).size(26.0).show(ui);
+                            });
+                        });
+                    }
+                }
             }
             SurfaceToolKind::Select => {}
+            }
         }
 
         ui.add_space(8.0);
@@ -1922,6 +2504,8 @@ pub fn render_surface_right_inspector_section(
             SurfaceRecipe::FreedomNurbs {
                 boundary_lock,
                 tangent_ring_lock,
+                vertex_creases,
+                edge_creases,
             } => {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1953,6 +2537,18 @@ pub fn render_surface_right_inspector_section(
                         }
                     });
                 });
+                if !vertex_creases.is_empty() || !edge_creases.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Active Creases: {} vertex · {} edge (adjust inside Edit CVs)",
+                            vertex_creases.len(),
+                            edge_creases.len()
+                        ))
+                        .font(text_font(9.5))
+                        .color(pal.text_subtle),
+                    );
+                }
                 if is_trimmed && *boundary_lock {
                     ui.add_space(2.0);
                     ui.label(
@@ -2065,14 +2661,14 @@ pub fn render_surface_right_inspector_section(
                 if ShredderNumberField::new(&mut fair_pct)
                     .prefix("Fairness")
                     .unit("%")
-                    .range(10.0, 100.0)
+                    .range(10.0, 150.0)
                     .speed(0.5)
                     .decimals(0)
-                    .height(28.0)
+                    .height(26.0)
                     .show(ui)
                     .changed()
                 {
-                    *fairness = (fair_pct / 100.0).clamp(0.1, 1.0);
+                    *fairness = (fair_pct / 100.0).clamp(0.1, 1.5);
                     recipe_changed = true;
                 }
                 ui.add_space(4.0);
@@ -2083,7 +2679,7 @@ pub fn render_surface_right_inspector_section(
                     .range(0.0, 100.0)
                     .speed(0.5)
                     .decimals(0)
-                    .height(28.0)
+                    .height(26.0)
                     .show(ui)
                     .changed()
                 {
@@ -2112,7 +2708,7 @@ pub fn render_surface_right_inspector_section(
                     });
                 });
                 for (i, eb) in edges.iter().enumerate() {
-                    render_inline_edge_gn_row(ui, &format!("Boundary {}", i + 1), eb, i, ent, wb);
+                    render_inline_edge_gn_row(ui, &format!("Edge {}", i + 1), eb, i, ent, wb);
                 }
                 if !guide_rails.is_empty() {
                     if guide_rail_influences.len() < guide_rails.len() {
@@ -2166,14 +2762,14 @@ pub fn render_surface_right_inspector_section(
                 if ShredderNumberField::new(&mut pts_f)
                     .prefix("Pts / Curve")
                     .unit("")
-                    .range(8.0, 48.0)
+                    .range(16.0, 48.0)
                     .speed(0.5)
                     .decimals(0)
                     .height(26.0)
                     .show(ui)
                     .changed()
                 {
-                    *nb_pts_on_cur = pts_f.round().clamp(8.0, 48.0) as u8;
+                    *nb_pts_on_cur = pts_f.round().clamp(16.0, 48.0) as u8;
                     recipe_changed = true;
                 }
                 ui.add_space(3.0);
@@ -2181,14 +2777,14 @@ pub fn render_surface_right_inspector_section(
                 if ShredderNumberField::new(&mut iter_f)
                     .prefix("Iterations")
                     .unit("")
-                    .range(1.0, 6.0)
+                    .range(2.0, 8.0)
                     .speed(0.1)
                     .decimals(0)
                     .height(26.0)
                     .show(ui)
                     .changed()
                 {
-                    *nb_iter = iter_f.round().clamp(1.0, 6.0) as u8;
+                    *nb_iter = iter_f.round().clamp(2.0, 8.0) as u8;
                     recipe_changed = true;
                 }
                 ui.add_space(4.0);
@@ -2207,11 +2803,109 @@ pub fn render_surface_right_inspector_section(
             }
             SurfaceRecipe::Grid {
                 edges,
+                v_edges,
                 guide_rails,
                 guide_rail_influences,
                 align,
+                network_mode,
+                loft_style,
+                param_mode,
+                crown,
+                tension,
+                fairness,
                 ..
             } => {
+                ui.add_space(4.0);
+                let mut mode_idx = match *network_mode {
+                    GordonNetworkMode::Auto => 0,
+                    GordonNetworkMode::UvNetwork => 1,
+                    GordonNetworkMode::DomeCap => 2,
+                };
+                if ShredderSegmentedControl::new(&mut mode_idx, &["Auto", "U×V Net", "Dome Cap"])
+                    .show(ui)
+                    .changed()
+                {
+                    *network_mode = match mode_idx {
+                        1 => GordonNetworkMode::UvNetwork,
+                        2 => GordonNetworkMode::DomeCap,
+                        _ => GordonNetworkMode::Auto,
+                    };
+                    recipe_changed = true;
+                }
+                ui.add_space(3.0);
+                let mut loft_idx = match *loft_style {
+                    GordonLoftStyle::SmoothCubic => 0,
+                    GordonLoftStyle::RuledLinear => 1,
+                    GordonLoftStyle::FairSurface => 2,
+                };
+                if ShredderSegmentedControl::new(&mut loft_idx, &["Cubic", "Ruled", "Fair"])
+                    .show(ui)
+                    .changed()
+                {
+                    *loft_style = match loft_idx {
+                        1 => GordonLoftStyle::RuledLinear,
+                        2 => GordonLoftStyle::FairSurface,
+                        _ => GordonLoftStyle::SmoothCubic,
+                    };
+                    recipe_changed = true;
+                }
+                ui.add_space(3.0);
+                let mut param_idx = match *param_mode {
+                    GordonParamMode::Intersection => 0,
+                    GordonParamMode::UniformArc => 1,
+                };
+                if ShredderSegmentedControl::new(&mut param_idx, &["Intersect", "Uniform"])
+                    .show(ui)
+                    .changed()
+                {
+                    *param_mode = if param_idx == 1 {
+                        GordonParamMode::UniformArc
+                    } else {
+                        GordonParamMode::Intersection
+                    };
+                    recipe_changed = true;
+                }
+                ui.add_space(4.0);
+                if ShredderNumberField::new(crown)
+                    .prefix("Dome Crown")
+                    .unit("")
+                    .range(-1.5, 2.0)
+                    .speed(0.02)
+                    .decimals(2)
+                    .height(26.0)
+                    .show(ui)
+                    .changed()
+                {
+                    recipe_changed = true;
+                }
+                ui.add_space(3.0);
+                if ShredderNumberField::new(tension)
+                    .prefix("Tension")
+                    .unit("")
+                    .range(0.2, 2.0)
+                    .speed(0.02)
+                    .decimals(2)
+                    .height(26.0)
+                    .show(ui)
+                    .changed()
+                {
+                    recipe_changed = true;
+                }
+                ui.add_space(3.0);
+                let mut fair_pct = *fairness * 100.0;
+                if ShredderNumberField::new(&mut fair_pct)
+                    .prefix("Fairness")
+                    .unit("%")
+                    .range(10.0, 100.0)
+                    .speed(0.5)
+                    .decimals(0)
+                    .height(26.0)
+                    .show(ui)
+                    .changed()
+                {
+                    *fairness = (fair_pct / 100.0).clamp(0.1, 1.0);
+                    recipe_changed = true;
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Align").font(text_font(11.0)).color(pal.text_primary));
@@ -2222,7 +2916,14 @@ pub fn render_surface_right_inspector_section(
                     });
                 });
                 for (i, eb) in edges.iter().enumerate() {
-                    render_inline_edge_gn_row(ui, &format!("Side {}", i + 1), eb, i, ent, wb);
+                    render_inline_edge_gn_row(ui, &format!("U-Side {}", i + 1), eb, i, ent, wb);
+                }
+                for (i, ve) in v_edges.iter().enumerate() {
+                    ui.label(
+                        egui::RichText::new(format!("V-Curve {}: {}", i + 1, ve.display_label))
+                            .font(text_font(10.0))
+                            .color(pal.text_muted),
+                    );
                 }
                 if !guide_rails.is_empty() {
                     if guide_rail_influences.len() < guide_rails.len() {
@@ -2254,6 +2955,196 @@ pub fn render_surface_right_inspector_section(
                             *inf = (inf_pct / 100.0).clamp(0.0, 1.0);
                             recipe_changed = true;
                         }
+                    }
+                }
+            }
+            SurfaceRecipe::BezierPatch {
+                edges,
+                attach_boundary_edges,
+                degree_u,
+                degree_v,
+                crown,
+                width,
+                depth,
+                eval_u,
+                eval_v,
+                show_control_cage,
+                show_de_casteljau,
+                custom_surface,
+                ..
+            } => {
+                ui.add_space(4.0);
+                let mut cu_f = (*degree_u + 1) as f32;
+                if ShredderNumberField::new(&mut cu_f)
+                    .prefix("U CVs")
+                    .unit("")
+                    .range(2.0, 8.0)
+                    .speed(0.1)
+                    .decimals(0)
+                    .height(26.0)
+                    .show(ui)
+                    .on_hover_text("Independent U control point count (2..8)")
+                    .changed()
+                {
+                    let new_du = (cu_f.round().clamp(2.0, 8.0) as u8).saturating_sub(1);
+                    if is_editing_this {
+                        wb.push_action(SurfaceAction::BezierSetDegrees {
+                            entity: Some(ent),
+                            du: new_du,
+                            dv: *degree_v,
+                        });
+                    } else {
+                        *degree_u = new_du;
+                        recipe_changed = true;
+                    }
+                }
+                ui.add_space(3.0);
+                let mut dv_cv_f = (*degree_v + 1) as f32;
+                if ShredderNumberField::new(&mut dv_cv_f)
+                    .prefix("V CVs")
+                    .unit("")
+                    .range(2.0, 8.0)
+                    .speed(0.1)
+                    .decimals(0)
+                    .height(26.0)
+                    .show(ui)
+                    .on_hover_text("Independent V control point count (2..8)")
+                    .changed()
+                {
+                    let new_dv = (dv_cv_f.round().clamp(2.0, 8.0) as u8).saturating_sub(1);
+                    if is_editing_this {
+                        wb.push_action(SurfaceAction::BezierSetDegrees {
+                            entity: Some(ent),
+                            du: *degree_u,
+                            dv: new_dv,
+                        });
+                    } else {
+                        *degree_v = new_dv;
+                        recipe_changed = true;
+                    }
+                }
+                if *attach_boundary_edges && !edges.is_empty() {
+                    ui.add_space(4.0);
+                    if ShredderPillButton::new("Detach Boundary Edges")
+                        .icon(icons::LINK)
+                        .accent(ShredderAccent::Blue)
+                        .height(25.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        wb.push_action(SurfaceAction::BezierDetachEdges(Some(ent)));
+                    }
+                }
+                if custom_surface.is_none() {
+                    ui.add_space(3.0);
+                    if ShredderNumberField::new(crown)
+                        .prefix("Crown")
+                        .unit("m")
+                        .range(-3.0, 3.0)
+                        .speed(0.02)
+                        .decimals(2)
+                        .height(26.0)
+                        .show(ui)
+                        .changed()
+                    {
+                        recipe_changed = true;
+                    }
+                    if !*attach_boundary_edges || edges.is_empty() {
+                        ui.add_space(3.0);
+                        if ShredderNumberField::new(width)
+                            .prefix("Width")
+                            .unit("m")
+                            .range(0.2, 20.0)
+                            .speed(0.05)
+                            .decimals(2)
+                            .height(26.0)
+                            .show(ui)
+                            .changed()
+                        {
+                            recipe_changed = true;
+                        }
+                        ui.add_space(3.0);
+                        if ShredderNumberField::new(depth)
+                            .prefix("Depth")
+                            .unit("m")
+                            .range(0.2, 20.0)
+                            .speed(0.05)
+                            .decimals(2)
+                            .height(26.0)
+                            .show(ui)
+                            .changed()
+                        {
+                            recipe_changed = true;
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                if ShredderNumberField::new(eval_u)
+                    .prefix("de Casteljau u")
+                    .unit("")
+                    .range(0.0, 1.0)
+                    .speed(0.01)
+                    .decimals(2)
+                    .height(26.0)
+                    .show(ui)
+                    .changed()
+                {
+                    recipe_changed = true;
+                }
+                ui.add_space(3.0);
+                if ShredderNumberField::new(eval_v)
+                    .prefix("de Casteljau v")
+                    .unit("")
+                    .range(0.0, 1.0)
+                    .speed(0.01)
+                    .decimals(2)
+                    .height(26.0)
+                    .show(ui)
+                    .changed()
+                {
+                    recipe_changed = true;
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Green Control Cage").font(text_font(11.0)).color(pal.text_primary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ShredderSwitch::new(show_control_cage).size(26.0).show(ui).changed() {
+                            recipe_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("de Casteljau Slice").font(text_font(11.0)).color(pal.text_primary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ShredderSwitch::new(show_de_casteljau).size(26.0).show(ui).changed() {
+                            recipe_changed = true;
+                        }
+                    });
+                });
+                if !is_editing_this {
+                    ui.add_space(6.0);
+                    if ShredderPillButton::new("Sculpt CVs & Creases (Live Cage)")
+                        .icon(icons::POLYGON)
+                        .accent(ShredderAccent::Green)
+                        .height(28.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        wb.push_action(SurfaceAction::EnterFreedomEdit(ent));
+                    }
+                }
+                if custom_surface.is_some() && *attach_boundary_edges && !edges.is_empty() {
+                    ui.add_space(4.0);
+                    if ShredderPillButton::new("Reset to Boundary Edges")
+                        .icon(icons::ARROW_COUNTER_CLOCKWISE)
+                        .accent(ShredderAccent::Blue)
+                        .height(26.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        *custom_surface = None;
+                        recipe_changed = true;
                     }
                 }
             }

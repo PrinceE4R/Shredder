@@ -97,7 +97,7 @@ pub fn render_bottom_tool_bar(ctx: &egui::Context, bottom_rect: Rect, tool: &mut
                         .active(subtool == SketchSubtool::Select)
                         .height(btn_h)
                         .expand_mode(ExpandMode::FromCenter)
-                        .tooltip("Select & Edit Points, Groups, & Handles (Tab in Sketch)")
+                        .tooltip("Select & Edit Points, Groups, & Handles")
                         .show(ui)
                         .clicked()
                         && let Some(ref mut sk) = tool.sketch_draft
@@ -1277,7 +1277,7 @@ fn render_sketch_right_card(
                             }
                         });
                         ui.label(
-                            egui::RichText::new("Tab plane · X/Y/Z axis · Type L or L, angle")
+                            egui::RichText::new("X/Y/Z axis · Type L or L, angle")
                                 .font(text_font(10.0))
                                 .color(pal.text_muted),
                         );

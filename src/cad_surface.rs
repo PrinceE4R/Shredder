@@ -24,13 +24,17 @@ use crate::cad_sketch::{
     BezierHandleMode, CurvePrimitiveKind, CurveSegment, HandleTarget, MirrorPlaneSpec,
     PointBezierHandle, SketchData, SketchPlaneSupport,
 };
+pub use crate::class_a_kernel::{
+    BezierDeCasteljauSlice, BezierSurface, BlendSurfaceSpec, DVec2, DVec3, EdgeRibbonSpec,
+    ExactNurbsCurve, ExtrudeSpec, GordonGridOptions, GordonLoftStyle, GordonNetworkMode,
+    GordonParamMode, GordonSolveResult, GridSurfaceSpec, KernelContinuity, NSidedPatch,
+    NSidedPatchSpec, RevolveSpec, StretchFillMode, SweepSpec, VariationalBSplineSurface,
+};
 use crate::class_a_kernel::{
-    BezierSurface, BlendSurfaceSpec, DVec2, DVec3, EdgeRibbonSpec, ExactNurbsCurve, ExtrudeSpec,
-    GridSurfaceSpec, KernelContinuity, NSidedPatch, NSidedPatchSpec, RevolveSpec, StretchFillMode,
-    SweepSpec, VariationalBSplineSurface, extract_variational_surface_plane_intersections,
-    interpolate_bspline_grid_f64, order_and_orient_edge_loop, refit_variational_edge_to_curve,
-    solve_freecad_filling_kernel, solve_gordon_surface_kernel, solve_multisection_loft_kernel,
-    solve_stretch_surface_kernel, solve_variational_nsided_surface, solve_variational_quad_surface,
+    extract_variational_surface_plane_intersections, interpolate_bspline_grid_f64,
+    order_and_orient_edge_loop, refit_variational_edge_to_curve, solve_freecad_filling_kernel,
+    solve_gordon_surface_with_options, solve_multisection_loft_kernel, solve_stretch_surface_kernel,
+    solve_variational_nsided_surface, solve_variational_quad_surface,
     split_variational_surface_by_signed_distance, surface_mesh_to_bevy_mesh,
     tessellate_bezier_surface, tessellate_nsided_patch, tessellate_uv_surface,
     tessellate_variational_surface,
@@ -175,7 +179,7 @@ impl SurfaceBoundarySide {
     }
 }
 
-/// Serializable identifier for any non-construction evaluated curve inside a `SketchData`.
+/// Serializable identifier for any non-construction evaluated curve (or sub-edge of a polyline/polygon) inside a `SketchData`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SketchCurveTarget {
     Segment(u64),
@@ -183,6 +187,35 @@ pub enum SketchCurveTarget {
     SplitPiece { split_id: u64, piece_idx: usize },
     Trim(u64),
     Blend(u64),
+    /// Disambiguated trimmed piece index when a segment or chain is split into multiple non-construction spans.
+    SpanPiece {
+        host_id: u64,
+        is_chain: bool,
+        piece_idx: usize,
+    },
+    /// Individual straight sub-edge (`poly[edge_idx] -> poly[edge_idx + 1]`) inside a multi-edge polyline or polygon segment.
+    SegmentEdge {
+        seg_id: u64,
+        edge_idx: usize,
+    },
+    /// Individual straight sub-edge inside a polyline Chain.
+    ChainEdge {
+        chain_id: u64,
+        edge_idx: usize,
+    },
+    /// Individual straight sub-edge inside a polygonal SplitPiece.
+    SplitSubEdge {
+        split_id: u64,
+        piece_idx: usize,
+        edge_idx: usize,
+    },
+    /// Individual straight sub-edge inside a trimmed SpanPiece.
+    SpanSubEdge {
+        host_id: u64,
+        is_chain: bool,
+        piece_idx: usize,
+        edge_idx: usize,
+    },
 }
 
 impl SketchCurveTarget {
@@ -204,17 +237,44 @@ impl SketchCurveTarget {
 
     pub fn to_handle(self) -> HandleTarget {
         match self {
-            Self::Segment(id) => HandleTarget::Segment(id),
-            Self::Chain(id) => HandleTarget::Chain(id),
+            Self::Segment(id) | Self::SegmentEdge { seg_id: id, .. } => HandleTarget::Segment(id),
+            Self::Chain(id) | Self::ChainEdge { chain_id: id, .. } => HandleTarget::Chain(id),
             Self::SplitPiece {
                 split_id,
                 piece_idx,
+            }
+            | Self::SplitSubEdge {
+                split_id,
+                piece_idx,
+                ..
             } => HandleTarget::SplitPiece {
                 split_id,
                 piece_idx,
             },
             Self::Trim(id) => HandleTarget::Trim(id),
             Self::Blend(id) => HandleTarget::Blend(id),
+            Self::SpanPiece {
+                host_id, is_chain, ..
+            }
+            | Self::SpanSubEdge {
+                host_id, is_chain, ..
+            } => {
+                if is_chain {
+                    HandleTarget::Chain(host_id)
+                } else {
+                    HandleTarget::Segment(host_id)
+                }
+            }
+        }
+    }
+
+    pub fn sub_edge_idx(self) -> Option<usize> {
+        match self {
+            Self::SegmentEdge { edge_idx, .. }
+            | Self::ChainEdge { edge_idx, .. }
+            | Self::SplitSubEdge { edge_idx, .. }
+            | Self::SpanSubEdge { edge_idx, .. } => Some(edge_idx),
+            _ => None,
         }
     }
 }
@@ -328,50 +388,111 @@ pub enum SurfaceRecipe {
         tension: f32,
         bulge: f32,
     },
-    /// Multi-sided (1 closed loop or 2..24+ edges) xNURBS-style energy-minimization SuperSurface.
+    /// Classic XNurbs-style variational energy-minimization SuperSurface (old algorithm:
+    /// Blend / Quad / N-Sided variational surfaces with Fairness, Flatness, Guide Rails & Points).
     SuperSurface {
         edges: Vec<SurfaceEdgeBinding>,
+        #[serde(default)]
         guide_rails: Vec<SurfaceEdgeSource>,
         /// Per-guide-rail influence in `0.0..=1.0` (0.0 = ignored, 1.0 = exact touch).
         #[serde(default)]
         guide_rail_influences: Vec<f32>,
+        #[serde(default)]
         guide_points: Vec<GuidePointRef>,
+        #[serde(default)]
         align: bool,
+        #[serde(default = "default_super_fairness")]
         fairness: f32,
+        #[serde(default = "default_super_flatness")]
         flatness: f32,
     },
-    /// 1:1 FreeCAD `"Surface::Filling"` (`BRepFill_Filling` / `GeomPlate_BuildPlateSurface`)
-    /// thin-plate filling surface with Boundary Edges, Non-Boundary Guide Rails, and Guide Points.
+    /// OCCT `BRepFill_Filling` / `GeomPlate_BuildPlateSurface` thin-plate Fill Surface
+    /// (current enhanced Filling solver with 2D square/capsule trim support & non-sagging Poisson bubble).
     Fill {
         edges: Vec<SurfaceEdgeBinding>,
+        #[serde(default)]
         guide_rails: Vec<SurfaceEdgeSource>,
         /// Per-guide-rail influence in `0.0..=1.0` (0.0 = ignored, 1.0 = exact touch).
         #[serde(default)]
         guide_rail_influences: Vec<f32>,
+        #[serde(default)]
         guide_points: Vec<GuidePointRef>,
-        /// Plate surface polynomial degree (FreeCAD default `3`).
+        /// Plate polynomial degree (OCCT/FreeCAD default `3`).
         #[serde(default = "default_fill_degree")]
         degree: u8,
-        /// Curve discretization points per boundary/guide curve (FreeCAD default `20`).
+        /// Boundary discretization density (default `24`).
         #[serde(default = "default_fill_nb_pts")]
         nb_pts_on_cur: u8,
-        /// Iterative plate refinement passes (FreeCAD default `3`).
+        /// Iterative plate convergence passes (default `3`).
         #[serde(default = "default_fill_nb_iter")]
         nb_iter: u8,
-        /// Anisotropic UV scaling option matching FreeCAD's `Anisotropy` checkbox.
+        /// Anisotropic UV scaling for non-uniform aspect ratios.
         #[serde(default)]
         anisotropy: bool,
+        #[serde(default)]
         align: bool,
     },
-    /// True Gordon Surface Grid supporting 2+ U-curves, 1..N V-rails, 4 boundaries, and M×N networks.
+    /// True Gordon Surface Grid (`S = S_f + S_g - T`) supporting 2+ U-curves, 1..N V-curves/rails,
+    /// 4 boundaries, closed domes/half-domes/capsules/squares, and M×N networks.
     Grid {
         edges: Vec<SurfaceEdgeBinding>,
+        #[serde(default)]
+        v_edges: Vec<SurfaceEdgeBinding>,
+        #[serde(default)]
         guide_rails: Vec<SurfaceEdgeSource>,
         /// Per-guide-rail influence in `0.0..=1.0` (0.0 = ignored, 1.0 = exact touch).
         #[serde(default)]
         guide_rail_influences: Vec<f32>,
+        #[serde(default)]
         guide_points: Vec<GuidePointRef>,
+        #[serde(default)]
         align: bool,
+        #[serde(default)]
+        network_mode: GordonNetworkMode,
+        #[serde(default)]
+        loft_style: GordonLoftStyle,
+        #[serde(default)]
+        param_mode: GordonParamMode,
+        #[serde(default)]
+        crown: f32,
+        #[serde(default = "default_gordon_tension_f32")]
+        tension: f32,
+        #[serde(default = "default_super_fairness")]
+        fairness: f32,
+    },
+    /// Freeform or Boundary-Attached Rational Tensor-Product Bézier Patch with independent U×V CVs & weights.
+    #[serde(alias = "FreedomBezier")]
+    BezierPatch {
+        #[serde(default)]
+        edges: Vec<SurfaceEdgeBinding>,
+        /// Explicit opt-in flag: only attaches/sticks to scene edges when enabled!
+        #[serde(default)]
+        attach_boundary_edges: bool,
+        #[serde(default = "default_bezier_degree")]
+        degree_u: u8,
+        #[serde(default = "default_bezier_degree")]
+        degree_v: u8,
+        #[serde(default)]
+        crown: f32,
+        #[serde(default = "default_bezier_span")]
+        width: f32,
+        #[serde(default = "default_bezier_span")]
+        depth: f32,
+        #[serde(default = "default_bezier_eval")]
+        eval_u: f32,
+        #[serde(default = "default_bezier_eval")]
+        eval_v: f32,
+        #[serde(default = "default_true_flag")]
+        show_control_cage: bool,
+        #[serde(default = "default_true_flag")]
+        show_de_casteljau: bool,
+        #[serde(default)]
+        vertex_creases: Vec<((usize, usize), f32)>,
+        #[serde(default)]
+        edge_creases: Vec<((usize, usize, usize, usize), f32)>,
+        /// Optional user-edited Bézier control net overriding boundary fitting while keeping live visuals.
+        #[serde(default)]
+        custom_surface: Option<BezierSurface>,
     },
     /// Exact 1:1 FreeCAD `"Fill boundary 2 to 4"` (Stretch / Coons / Curved) surface.
     Stretch {
@@ -416,10 +537,16 @@ pub enum SurfaceRecipe {
         scale_end: f32,
         twist_deg: f32,
     },
-    /// Freeform Blender-style editable NURBS control cage (unconstrained, optional boundary lock).
+    /// Freeform Blender-style editable NURBS control cage (unconstrained, optional boundary lock & SubD creases).
     FreedomNurbs {
         boundary_lock: bool,
         tangent_ring_lock: bool,
+        /// Per-CV SubD-style crease sharpness in `0.0..=1.0` (`0 = Smooth C2 bend`, `1 = Sharp crease`).
+        #[serde(default)]
+        vertex_creases: Vec<((usize, usize), f32)>,
+        /// Control-cage edge crease sharpness `((i0, j0, i1, j1), sharpness)` in `0.0..=1.0`.
+        #[serde(default)]
+        edge_creases: Vec<((usize, usize, usize, usize), f32)>,
     },
     /// Half produced by Split Surface (stays parametric until parent deleted or converted).
     SplitHalf {
@@ -445,6 +572,8 @@ impl Default for SurfaceRecipe {
         Self::FreedomNurbs {
             boundary_lock: false,
             tangent_ring_lock: false,
+            vertex_creases: Vec::new(),
+            edge_creases: Vec::new(),
         }
     }
 }
@@ -454,11 +583,39 @@ fn default_fill_degree() -> u8 {
 }
 
 fn default_fill_nb_pts() -> u8 {
-    20
+    24
 }
 
 fn default_fill_nb_iter() -> u8 {
     3
+}
+
+fn default_super_fairness() -> f32 {
+    0.35
+}
+
+fn default_super_flatness() -> f32 {
+    0.25
+}
+
+fn default_gordon_tension_f32() -> f32 {
+    1.0
+}
+
+fn default_bezier_degree() -> u8 {
+    3
+}
+
+fn default_bezier_span() -> f32 {
+    2.2
+}
+
+fn default_bezier_eval() -> f32 {
+    0.55
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 impl SurfaceRecipe {
@@ -468,6 +625,7 @@ impl SurfaceRecipe {
             Self::SuperSurface { .. } => "SuperSurface",
             Self::Fill { .. } => "Fill Surface",
             Self::Grid { .. } => "Gordon Grid",
+            Self::BezierPatch { .. } => "Freedom Bézier",
             Self::Stretch { .. } => "Stretch Surface",
             Self::MultisectionLoft { .. } => "Multisection Loft",
             Self::Extrude { .. } => "Extrude Surface",
@@ -481,7 +639,16 @@ impl SurfaceRecipe {
     }
 
     pub fn is_parametric(&self) -> bool {
-        !matches!(self, Self::FreedomNurbs { .. })
+        match self {
+            Self::FreedomNurbs { .. } => false,
+            Self::BezierPatch {
+                custom_surface,
+                attach_boundary_edges,
+                edges,
+                ..
+            } => custom_surface.is_none() && *attach_boundary_edges && !edges.is_empty(),
+            _ => true,
+        }
     }
 
     pub fn is_mirrored(&self) -> bool {
@@ -527,12 +694,6 @@ impl SurfaceRecipe {
                 guide_points,
                 ..
             }
-            | Self::Grid {
-                edges,
-                guide_rails,
-                guide_points,
-                ..
-            }
             | Self::MultisectionLoft {
                 sections: edges,
                 guide_rails,
@@ -551,6 +712,32 @@ impl SurfaceRecipe {
                             out.push(so);
                         }
                     }
+                }
+            }
+            Self::Grid {
+                edges,
+                v_edges,
+                guide_rails,
+                guide_points,
+                ..
+            } => {
+                for e in edges.iter().chain(v_edges.iter()) {
+                    push_src(&e.source);
+                }
+                for r in guide_rails {
+                    push_src(r);
+                }
+                for gp in guide_points {
+                    if let Some(so) = gp.sketch_order {
+                        if !out.contains(&so) {
+                            out.push(so);
+                        }
+                    }
+                }
+            }
+            Self::BezierPatch { edges, .. } => {
+                for e in edges {
+                    push_src(&e.source);
                 }
             }
             _ => {}
@@ -593,9 +780,6 @@ impl SurfaceRecipe {
             | Self::Fill {
                 edges, guide_rails, ..
             }
-            | Self::Grid {
-                edges, guide_rails, ..
-            }
             | Self::MultisectionLoft {
                 sections: edges,
                 guide_rails,
@@ -606,6 +790,24 @@ impl SurfaceRecipe {
                 }
                 for r in guide_rails {
                     push_src(r);
+                }
+            }
+            Self::Grid {
+                edges,
+                v_edges,
+                guide_rails,
+                ..
+            } => {
+                for e in edges.iter().chain(v_edges.iter()) {
+                    push_src(&e.source);
+                }
+                for r in guide_rails {
+                    push_src(r);
+                }
+            }
+            Self::BezierPatch { edges, .. } => {
+                for e in edges {
+                    push_src(&e.source);
                 }
             }
             Self::SplitHalf {
@@ -830,12 +1032,10 @@ impl ExactSurfaceEval {
                         surface_normals: Some(nrms),
                     })
                 } else {
-                    let side = match edge_index {
-                        0 => SurfaceBoundarySide::V0,
-                        1 => SurfaceBoundarySide::U1,
-                        2 => SurfaceBoundarySide::V1,
-                        _ => SurfaceBoundarySide::U0,
-                    };
+                    let side = SurfaceBoundarySide::ALL
+                        .get(edge_index)
+                        .copied()
+                        .unwrap_or(SurfaceBoundarySide::V0);
                     Some(sample_uv_boundary_frame(|u, v| surf.evaluate(u, v), side, n))
                 }
             }
@@ -963,13 +1163,25 @@ impl ExactSurfaceEval {
     }
 
     /// Rigidly transforms any exact evaluator by world affine matrix `m`, preserving exact trimmed
-    /// variational geometry directly and baking other evaluators to exact interpolated bicubic B-splines.
+    /// variational geometry and rational Bézier patches directly and baking other evaluators cleanly.
     pub fn transformed(&self, m: Mat4) -> Self {
         if let Self::Variational(surf) = self {
             return Self::Variational(surf.transformed(m));
         }
-        let nu = 19usize;
-        let nv = 19usize;
+        if let Self::Bezier(bz) = self {
+            let cps: Vec<Vec<DVec3>> = bz
+                .control_points
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&p| DVec3::from_vec3(m.transform_point3(p.to_vec3())))
+                        .collect()
+                })
+                .collect();
+            return Self::Bezier(BezierSurface::new(cps, Some(bz.weights.clone())));
+        }
+        let nu = 27usize;
+        let nv = 27usize;
         let mut grid = vec![vec![DVec3::ZERO; nv]; nu];
         for i in 0..nu {
             let u = i as f64 / (nu - 1) as f64;
@@ -1206,8 +1418,8 @@ impl CadSurfaceData {
                 v.transformed(m)
             };
         }
-        let nu = 19usize;
-        let nv = 19usize;
+        let nu = 27usize;
+        let nv = 27usize;
         let mut grid = vec![vec![DVec3::ZERO; nv]; nu];
         for i in 0..nu {
             let u = i as f64 / (nu - 1) as f64;
@@ -1225,7 +1437,8 @@ impl CadSurfaceData {
     }
 
     /// Projects a world-space point onto this surface, returning `(uv, world_pos, world_normal, dist)`.
-    /// Uses exact `VariationalBSplineSurface::closest_uv` when available, falling back to `self.nurbs`.
+    /// Refines `uv` directly against `exact_eval` (Variational trimmed/untrimmed, Bezier, Extrude, Revolve,
+    /// Sweep, Blend, Grid, NSided) so Curve-on-Surface works accurately across EVERY surface type!
     pub fn closest_uv_world(&self, world_pt: Vec3, world_tf: &Transform) -> (Vec2, Vec3, Vec3, f32) {
         let m = world_tf.to_matrix();
         let inv = m.inverse();
@@ -1237,6 +1450,72 @@ impl CadSurfaceData {
             let pos_w = m.transform_point3(pos_d.to_vec3());
             let nrm_w = m.transform_vector3(nrm_local).normalize_or(Vec3::Z);
             return (Vec2::new(uv.x as f32, uv.y as f32), pos_w, nrm_w, world_pt.distance(pos_w));
+        }
+        if let Some(ref exact) = self.exact_eval {
+            let target = DVec3::from_vec3(local_pt);
+            // Seed from companion NURBS + dense coarse scan on exact evaluator
+            let (u0, v0, _, _) = self.nurbs.closest_uv(local_pt);
+            let mut u = u0 as f64;
+            let mut v = v0 as f64;
+            let mut best_d2 = (exact.eval_pos(u, v) - target).length_sq();
+            for iu in 0..=10 {
+                let cu = iu as f64 / 10.0;
+                for iv in 0..=10 {
+                    let cv = iv as f64 / 10.0;
+                    let d2 = (exact.eval_pos(cu, cv) - target).length_sq();
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        u = cu;
+                        v = cv;
+                    }
+                }
+            }
+            let eps = 1e-4_f64;
+            for _ in 0..8 {
+                let p = exact.eval_pos(u, v);
+                let u_p = (u + eps).min(1.0);
+                let u_m = (u - eps).max(0.0);
+                let v_p = (v + eps).min(1.0);
+                let v_m = (v - eps).max(0.0);
+                let du = (exact.eval_pos(u_p, v) - exact.eval_pos(u_m, v)) / (u_p - u_m).max(1e-7);
+                let dv = (exact.eval_pos(u, v_p) - exact.eval_pos(u, v_m)) / (v_p - v_m).max(1e-7);
+                let r = p - target;
+                let j00 = du.dot(du) + 1e-9;
+                let j01 = du.dot(dv);
+                let j11 = dv.dot(dv) + 1e-9;
+                let det = j00 * j11 - j01 * j01;
+                if det.abs() < 1e-13 {
+                    break;
+                }
+                let step_u = ((j11 * (-r.dot(du)) - j01 * (-r.dot(dv))) / det).clamp(-0.15, 0.15);
+                let step_v = ((-j01 * (-r.dot(du)) + j00 * (-r.dot(dv))) / det).clamp(-0.15, 0.15);
+                let nu = (u + step_u).clamp(0.0, 1.0);
+                let nv = (v + step_v).clamp(0.0, 1.0);
+                let nd2 = (exact.eval_pos(nu, nv) - target).length_sq();
+                if nd2 <= best_d2 + 1e-10 {
+                    u = nu;
+                    v = nv;
+                    best_d2 = nd2;
+                } else {
+                    u = (u + step_u * 0.4).clamp(0.0, 1.0);
+                    v = (v + step_v * 0.4).clamp(0.0, 1.0);
+                    best_d2 = (exact.eval_pos(u, v) - target).length_sq();
+                }
+                if step_u * step_u + step_v * step_v < 1e-11 {
+                    break;
+                }
+            }
+            let p_loc = exact.eval_pos(u, v);
+            let u_p = (u + eps).min(1.0);
+            let u_m = (u - eps).max(0.0);
+            let v_p = (v + eps).min(1.0);
+            let v_m = (v - eps).max(0.0);
+            let du = (exact.eval_pos(u_p, v) - exact.eval_pos(u_m, v)) / (u_p - u_m).max(1e-7);
+            let dv = (exact.eval_pos(u, v_p) - exact.eval_pos(u, v_m)) / (v_p - v_m).max(1e-7);
+            let n_loc = du.cross(dv).normalize_or(DVec3::Z).to_vec3();
+            let pos_w = m.transform_point3(p_loc.to_vec3());
+            let nrm_w = m.transform_vector3(n_loc).normalize_or(Vec3::Z);
+            return (Vec2::new(u as f32, v as f32), pos_w, nrm_w, world_pt.distance(pos_w));
         }
         let (u, v, ev, _) = self.nurbs.closest_uv(local_pt);
         let pos_w = m.transform_point3(ev.pos);
@@ -1324,6 +1603,8 @@ impl CadSurfaceData {
         let exact = self.exact_eval.as_ref().map(|e| e.transformed(m));
         let nurbs = if let Some(ExactSurfaceEval::Variational(ref v)) = exact {
             v.to_cad_nurbs()
+        } else if let Some(ExactSurfaceEval::Bezier(ref bz)) = exact {
+            bezier_surface_to_cad_nurbs(bz)
         } else {
             self.nurbs.transformed(m)
         };
@@ -1342,23 +1623,92 @@ impl CadSurfaceData {
                 self.nurbs = v.to_cad_nurbs();
             }
         } else {
-            // Untrimmed parametric surface -> sync exact Variational B-spline CPs if present, then edit freely
+            // Untrimmed parametric surface -> sync exact Variational/Bezier CPs if present, then edit freely
             if let Some(ExactSurfaceEval::Variational(ref v)) = self.exact_eval {
                 self.nurbs = v.to_cad_nurbs();
+            } else if let Some(ExactSurfaceEval::Bezier(ref bz)) = self.exact_eval {
+                self.nurbs = bezier_surface_to_cad_nurbs(bz);
             }
             self.exact_eval = None;
         }
         self.recipe = SurfaceRecipe::FreedomNurbs {
             boundary_lock: lock_boundary,
             tangent_ring_lock: false,
+            vertex_creases: Vec::new(),
+            edge_creases: Vec::new(),
         };
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Recomputes rational weights `cp[3]` on both `FreedomNurbs` and `BezierPatch` from
+    /// SubD-like `(vertex_creases, edge_creases)` (`0.0 = Smooth C2 bend`, `1.0 = Sharp crease`).
+    pub fn apply_freedom_creases(&mut self) {
+        let (v_creases, e_creases) = match &self.recipe {
+            SurfaceRecipe::FreedomNurbs {
+                vertex_creases,
+                edge_creases,
+                ..
+            }
+            | SurfaceRecipe::BezierPatch {
+                vertex_creases,
+                edge_creases,
+                ..
+            } => (vertex_creases.clone(), edge_creases.clone()),
+            _ => return,
+        };
+        Self::apply_crease_weights_to_nurbs(&mut self.nurbs, &v_creases, &e_creases);
+        self.sync_nurbs_cps_to_exact();
+    }
+
+    /// Applies rational corner/edge crease weights `[1.0..49.0]` onto a `NurbsSurface` grid.
+    pub fn apply_crease_weights_to_nurbs(
+        nurbs: &mut NurbsSurface,
+        v_creases: &[((usize, usize), f32)],
+        e_creases: &[((usize, usize, usize, usize), f32)],
+    ) {
+        let nu = nurbs.num_u();
+        let nv = nurbs.num_v();
+        for i in 0..nu {
+            for j in 0..nv {
+                let mut max_s = 0.0_f32;
+                for &((vi, vj), s) in v_creases {
+                    if vi == i && vj == j {
+                        max_s = max_s.max(s.clamp(0.0, 1.0));
+                    }
+                }
+                for &((i0, j0, i1, j1), s) in e_creases {
+                    if (i0 == i && j0 == j) || (i1 == i && j1 == j) {
+                        max_s = max_s.max(s.clamp(0.0, 1.0));
+                    }
+                }
+                nurbs.control_points[i][j][3] = 1.0 + 48.0 * max_s.powi(3);
+            }
+        }
+    }
+
     /// Synchronizes edits made to `self.nurbs.control_points` back into a preserved trimmed
-    /// `ExactSurfaceEval::Variational` evaluator (so Split & N-sided SuperSurfaces stay cleanly trimmed!).
+    /// `ExactSurfaceEval::Variational` or `ExactSurfaceEval::Bezier` evaluator!
     pub fn sync_nurbs_cps_to_exact(&mut self) {
         let b_locked = self.is_boundary_locked();
+        if let Some(ExactSurfaceEval::Bezier(ref mut bz)) = self.exact_eval {
+            if bz.degree_u + 1 == self.nurbs.num_u() && bz.degree_v + 1 == self.nurbs.num_v() {
+                for i in 0..=bz.degree_u {
+                    for j in 0..=bz.degree_v {
+                        let cp = self.nurbs.control_points[i][j];
+                        bz.control_points[j][i] = DVec3::new(cp[0] as f64, cp[1] as f64, cp[2] as f64);
+                        bz.weights[j][i] = (cp[3] as f64).max(0.05);
+                    }
+                }
+                if let SurfaceRecipe::BezierPatch {
+                    ref mut custom_surface,
+                    ..
+                } = self.recipe
+                {
+                    *custom_surface = Some(bz.clone());
+                }
+            }
+            return;
+        }
         if let Some(ExactSurfaceEval::Variational(ref mut var)) = self.exact_eval {
             if var.nu() == self.nurbs.num_u() && var.nv() == self.nurbs.num_v() {
                 for i in 0..var.nu() {
@@ -2195,14 +2545,21 @@ impl NurbsSurface {
     /// Builds an adaptive auto-smooth `Mesh` with exact analytical NURBS normals, smooth
     /// curvature UVs (`[k_norm, h_norm]`), and optional UV trim-polygon clipping.
     pub fn build_adaptive_mesh(&self, quality: u8, auto_smooth: bool) -> Mesh {
+        let max_w = self
+            .control_points
+            .iter()
+            .flatten()
+            .map(|c| c[3])
+            .fold(1.0_f32, f32::max);
         let base = match quality {
             0 => 14usize,
             1 => 22usize,
             2 => 30usize,
             _ => 42usize,
         };
-        let nu_steps = (base + self.num_u() * 2).min(64);
-        let nv_steps = (base + self.num_v() * 2).min(64);
+        let crease_boost = if max_w > 1.5 { 16usize } else { 0usize };
+        let nu_steps = (base + crease_boost + self.num_u() * 2).min(72);
+        let nv_steps = (base + crease_boost + self.num_v() * 2).min(72);
 
         // Adaptive knot-aware parameter distribution (concentrates density near knots & curvature)
         let u_params = adaptive_param_samples(&self.knots_u, nu_steps);
@@ -2704,6 +3061,37 @@ impl SampledCurveWithFrame {
             surface_normals: sn,
         }
     }
+
+    /// Slices inclusive point & frame sub-range `[start..=end]`, preserving G1..G3 continuity frames.
+    pub fn slice_range(&self, start: usize, end: usize) -> Self {
+        let n = self.points.len();
+        if n == 0 || start >= n || end >= n || start > end {
+            return self.clone();
+        }
+        Self {
+            points: self.points[start..=end].to_vec(),
+            cross_tangents: self
+                .cross_tangents
+                .as_ref()
+                .filter(|v| v.len() == n)
+                .map(|v| v[start..=end].to_vec()),
+            cross_curvatures: self
+                .cross_curvatures
+                .as_ref()
+                .filter(|v| v.len() == n)
+                .map(|v| v[start..=end].to_vec()),
+            cross_jerks: self
+                .cross_jerks
+                .as_ref()
+                .filter(|v| v.len() == n)
+                .map(|v| v[start..=end].to_vec()),
+            surface_normals: self
+                .surface_normals
+                .as_ref()
+                .filter(|v| v.len() == n)
+                .map(|v| v[start..=end].to_vec()),
+        }
+    }
 }
 
 /// Connectivity classification returned before building a surface.
@@ -2872,6 +3260,20 @@ pub fn heal_small_curve_gaps(curves: &mut [SampledCurveWithFrame]) {
 // ============================================================================
 // 5. EXACT CLASS-A SOLVERS: BLEND, GRID, SUPERSURFACE (2..24+), EXTRUDE, REVOLVE, SWEEP
 // ============================================================================
+
+/// Helper: converts a double-precision `BezierSurface` (`[v][u]`) to an equivalent clamped
+/// rational `NurbsSurface` (`[u][v]`) so CV editing, transforms, and STEP export stay 100% lossless.
+pub fn bezier_surface_to_cad_nurbs(bz: &BezierSurface) -> NurbsSurface {
+    let (degree_u, degree_v, knots_u, knots_v, control_points) = bz.to_clamped_nurbs_components();
+    NurbsSurface {
+        degree_u,
+        degree_v,
+        knots_u,
+        knots_v,
+        control_points,
+        trim_loop: None,
+    }
+}
 
 /// Helper: fits an **exact globally-interpolated** bicubic `NurbsSurface` (Piegl & Tiller A9.4)
 /// to any exact UV evaluator `eval(u, v)` so downstream Convert-to-Freedom / Split / STEP export
@@ -3323,7 +3725,8 @@ fn closest_param_on_exact_curve(curve: &ExactNurbsCurve, p: DVec3) -> (f64, f64)
     (best_t, best_d)
 }
 
-/// Builds a swept affine side curve matching `ref_rail`'s shape shifted between `target_s` and `target_e`.
+/// Builds a swept pole-aware side curve matching `ref_rail`'s deviation scaled proportionally to
+/// chord `target_s -> target_e` (collapses cleanly to a single point pole when `target_s == target_e`!).
 fn build_affine_swept_rail(
     ref_rail: &ExactNurbsCurve,
     target_s: DVec3,
@@ -3331,10 +3734,22 @@ fn build_affine_swept_rail(
 ) -> ExactNurbsCurve {
     let rs = ref_rail.evaluate(0.0);
     let re = ref_rail.evaluate(1.0);
+    let ref_chord = rs.distance(re);
+    let tgt_chord = target_s.distance(target_e);
+    if tgt_chord <= (ref_chord * 1e-4).max(1e-5) {
+        return ExactNurbsCurve::from_points(vec![target_s, target_s], 1, None);
+    }
+    let scale = if ref_chord > 1e-5 {
+        (tgt_chord / ref_chord).clamp(0.0, 1.8)
+    } else {
+        1.0
+    };
     let pts: Vec<DVec3> = (0..=28)
         .map(|i| {
             let t = i as f64 / 28.0;
-            ref_rail.evaluate(t) + (target_s - rs) * (1.0 - t) + (target_e - re) * t
+            let base = target_s.lerp(target_e, t);
+            let ref_line = rs.lerp(re, t);
+            base + (ref_rail.evaluate(t) - ref_line) * scale
         })
         .collect();
     let mut c = ExactNurbsCurve::interpolate_polyline(&pts, 29);
@@ -3342,11 +3757,11 @@ fn build_affine_swept_rail(
     c
 }
 
-/// Splits a single closed curve (such as a Rectangle, Polygon, Circle, Ellipse, or Closed Spline
-/// drawn on a Datum Plane) into clean C1-smooth sub-edges:
-/// - If sharp corners are detected (turning angle > ~22 deg), splits at the EXACT corner vertices
-///   so straight/curved sides never suffer cubic-spline oscillation across corners.
-/// - Otherwise (smooth closed loop like Circle/Ellipse), splits into 4 dense equal-arc quarters.
+/// Splits a single closed curve (Rectangle, Polygon, Capsule, Circle, Ellipse, or Closed 3D Spline)
+/// into clean C1/G1 sub-edges while preserving continuity frames:
+/// - Sharp corners (`dot < 0.92`) split at exact corner vertices
+/// - Mixed straight-to-arc shapes (e.g. 2D Capsules/Rounded-Rectangles) split at tangent transition points
+/// - Pure smooth closed curves (Circle/Ellipse/3D Spline) split into 4 quarters or 8 octants.
 pub fn split_closed_curve_into_edges(
     raw: &SampledCurveWithFrame,
     max_edges: Option<usize>,
@@ -3378,7 +3793,7 @@ pub fn split_closed_curve_into_edges(
         return None;
     }
 
-    // Detect sharp corners cyclically around the closed loop
+    // 1. Detect sharp corners cyclically around the closed loop
     let mut corners: Vec<usize> = Vec::new();
     for i in 0..m {
         let prev = ring[(i + m - 1) % m];
@@ -3414,8 +3829,7 @@ pub fn split_closed_curve_into_edges(
                 edges.push(SampledCurveWithFrame::from_points(pts));
             }
         }
-        // If a closed loop has only 2 sharp bends/corners and we aren't restricted to <=2,
-        // bisect each half so N-sided solvers receive >= 4 non-degenerate edges.
+        // Bisect 2-corner shapes (e.g. lens/half-circle with 2 sharp cusps) into 4 edges when limit >= 4
         if edges.len() == 2 && limit >= 4 {
             let mut quad_edges = Vec::with_capacity(4);
             for half in edges {
@@ -3425,12 +3839,8 @@ pub fn split_closed_curve_into_edges(
                     half
                 };
                 let mid = dense.points.len() / 2;
-                quad_edges.push(SampledCurveWithFrame::from_points(
-                    dense.points[..=mid].to_vec(),
-                ));
-                quad_edges.push(SampledCurveWithFrame::from_points(
-                    dense.points[mid..].to_vec(),
-                ));
+                quad_edges.push(dense.slice_range(0, mid));
+                quad_edges.push(dense.slice_range(mid, dense.points.len() - 1));
             }
             return Some(quad_edges);
         }
@@ -3439,8 +3849,7 @@ pub fn split_closed_curve_into_edges(
         }
     }
 
-    // Dense polyline with > limit sharp corners: partition ring directly into `limit` spans
-    // without resampling so exact corner coordinates are preserved verbatim.
+    // 2. Dense polyline with > limit sharp corners: partition cleanly into `limit` spans
     if corners.len() > limit && limit >= 3 && m >= limit * 2 {
         let mut edges = Vec::with_capacity(limit);
         for i in 0..limit {
@@ -3464,12 +3873,64 @@ pub fn split_closed_curve_into_edges(
         }
     }
 
-    // Smooth closed loop (Circle / Ellipse / Closed 3D Spline): sample densely and split into
-    // 8 equal-arc segments (or 4 if limit == 4) so each segment bends <= 45 deg and follows
-    // arbitrary 3D curvature tightly without corner pinching.
-    let seg_count = if limit <= 4 { 4usize } else { 8usize };
-    let sample_count = seg_count * 16 + 1;
+    // 3. Detect G1 flat-to-arc tangent transitions (Capsules / Rounded Rectangles / Slots)
+    let sample_count = (if limit <= 4 { 4usize } else { 8usize }) * 16 + 1;
     let sampled = raw.resample(sample_count);
+    let sn = sampled.points.len();
+    if corners.is_empty() && sn >= 33 {
+        let sm = sn - 1;
+        let mut turns = vec![0.0_f32; sm];
+        for i in 0..sm {
+            let prev = sampled.points[(i + sm - 1) % sm];
+            let curr = sampled.points[i];
+            let next = sampled.points[(i + 1) % sm];
+            let d_in = (curr - prev).normalize_or_zero();
+            let d_out = (next - curr).normalize_or_zero();
+            turns[i] = (1.0 - d_in.dot(d_out)).max(0.0);
+        }
+        let has_flat = turns.iter().filter(|&&t| t < 5e-5).count() >= 6;
+        let has_arc = turns.iter().filter(|&&t| t > 1.5e-3).count() >= 6;
+        if has_flat && has_arc {
+            let mut g1_joins: Vec<usize> = Vec::new();
+            for i in 0..sm {
+                let prev_flat = turns[(i + sm - 1) % sm] < 5e-5;
+                let next_arc = turns[(i + 1) % sm] > 1.5e-3;
+                let prev_arc = turns[(i + sm - 1) % sm] > 1.5e-3;
+                let next_flat = turns[(i + 1) % sm] < 5e-5;
+                if ((prev_flat && next_arc) || (prev_arc && next_flat))
+                    && g1_joins.last().is_none_or(|&prev| i.saturating_sub(prev) >= 3)
+                {
+                    g1_joins.push(i);
+                }
+            }
+            if (3..=limit).contains(&g1_joins.len()) {
+                let k = g1_joins.len();
+                let mut edges = Vec::with_capacity(k);
+                let mut rotated = sampled.clone();
+                let shift = g1_joins[0];
+                if shift > 0 {
+                    rotated = sampled.rotate_closed(shift);
+                }
+                for ci in 0..k {
+                    let s = g1_joins[ci] - shift;
+                    let e = if ci + 1 < k {
+                        g1_joins[ci + 1] - shift
+                    } else {
+                        rotated.points.len() - 1
+                    };
+                    if e > s {
+                        edges.push(rotated.slice_range(s, e));
+                    }
+                }
+                if edges.len() >= 3 {
+                    return Some(edges);
+                }
+            }
+        }
+    }
+
+    // 4. Pure smooth closed loop (Circle / Ellipse / Closed 3D Spline): split preserving frames
+    let seg_count = if limit <= 4 { 4usize } else { 8usize };
     if sampled.points.len() >= seg_count * 3 + 1 {
         let mut parts: Vec<SampledCurveWithFrame> = Vec::with_capacity(seg_count);
         let step = (sampled.points.len() - 1) / seg_count;
@@ -3480,9 +3941,7 @@ pub fn split_closed_curve_into_edges(
             } else {
                 (q + 1) * step
             };
-            parts.push(SampledCurveWithFrame::from_points(
-                sampled.points[s..=e].to_vec(),
-            ));
+            parts.push(sampled.slice_range(s, e));
         }
         return Some(parts);
     }
@@ -3501,7 +3960,7 @@ fn has_all_sharp_corners(edges: &[SampledCurveWithFrame]) -> bool {
         }
         let d_in = (a[a.len() - 1] - a[a.len() - 2]).normalize_or_zero();
         let d_out = (b[1] - b[0]).normalize_or_zero();
-        if d_in.length_squared() <= 0.5 || d_out.length_squared() <= 0.5 || d_in.dot(d_out) >= 0.88 {
+        if d_in.length_squared() <= 0.5 || d_out.length_squared() <= 0.5 || d_in.dot(d_out) >= 0.94 {
             return false;
         }
     }
@@ -3546,8 +4005,8 @@ pub fn solve_stretch_surface(
                 .collect();
             let ribbons = vec![EdgeRibbonSpec::default(); curves.len()];
             let flatness = match fill_style {
-                StretchFillStyle::Stretch => 0.72,
-                StretchFillStyle::Coons => 0.45,
+                StretchFillStyle::Stretch => 1.0,
+                StretchFillStyle::Coons => 0.55,
                 StretchFillStyle::Curved => 0.20,
             };
             let var_surf = solve_variational_nsided_surface(
@@ -3555,7 +4014,7 @@ pub fn solve_stretch_surface(
                 ribbons,
                 &[],
                 &[],
-                0.35,
+                if fill_style == StretchFillStyle::Stretch { 0.85 } else { 0.35 },
                 flatness,
             );
             let nurbs = var_surf.to_cad_nurbs();
@@ -3588,8 +4047,8 @@ pub fn solve_stretch_surface(
             .collect();
         let ribbons = vec![EdgeRibbonSpec::default(); curves.len()];
         let flatness = match fill_style {
-            StretchFillStyle::Stretch => 0.72,
-            StretchFillStyle::Coons => 0.45,
+            StretchFillStyle::Stretch => 1.0,
+            StretchFillStyle::Coons => 0.55,
             StretchFillStyle::Curved => 0.20,
         };
         let var_surf = solve_variational_nsided_surface(
@@ -3597,7 +4056,7 @@ pub fn solve_stretch_surface(
             ribbons,
             &[],
             &[],
-            0.35,
+            if fill_style == StretchFillStyle::Stretch { 0.85 } else { 0.35 },
             flatness,
         );
         let nurbs = var_surf.to_cad_nurbs();
@@ -3634,7 +4093,7 @@ pub fn solve_multisection_loft_surface(
     }
     let curves: Vec<ExactNurbsCurve> = raw_sections
         .iter()
-        .map(|c| ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37))
+        .map(|c| ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 49))
         .collect();
     let centroid = curves
         .iter()
@@ -3675,7 +4134,7 @@ pub fn solve_multisection_loft_surface(
                 .copied()
                 .unwrap_or(1.0)
                 .clamp(0.0, 1.0) as f64;
-            (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 37), inf)
+            (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 49), inf)
         })
         .collect();
     let rail_refs: Vec<(&ExactNurbsCurve, f64)> =
@@ -3695,24 +4154,78 @@ pub fn solve_multisection_loft_surface(
     (nurbs, Some(ExactSurfaceEval::Variational(var_surf)))
 }
 
-/// True **Gordon Grid Surface** solver supporting everything — 2 profiles + 1..N rails,
-/// 3-sided Datum fills, 4 boundaries + arbitrary internal U/V rails, and arbitrary `M × N`
-/// intersecting curve networks on XY sketches, 3D Datum Planes, and surface edges — plus
-/// weighted guide rails (`0%..100%`), guide points, and `G0..G5` boundary continuity!
-pub fn solve_grid_surface(
-    raw_edges: &[SampledCurveWithFrame],
+/// Helper: builds an `EdgeRibbonSpec` cleanly from an oriented `ExactNurbsCurve` and optional raw frame.
+fn build_edge_ribbon_spec(
+    curve: &ExactNurbsCurve,
+    raw_opt: Option<&SampledCurveWithFrame>,
+    centroid: DVec3,
+    continuity: ContinuityOrder,
+    tangent_sign: f32,
+    align: bool,
+    force_g0_without_frame: bool,
+) -> EdgeRibbonSpec {
+    let has_frame = raw_opt.is_some_and(|r| r.surface_normals.is_some());
+    let eff_cont = if force_g0_without_frame && !has_frame {
+        ContinuityOrder::G0
+    } else {
+        continuity
+    };
+    EdgeRibbonSpec {
+        continuity: eff_cont.to_kernel(),
+        tension: if align { 1.0 } else { 0.85 },
+        inward_tangent_curve: if eff_cont.order() >= 1 {
+            raw_opt.and_then(|raw| build_inward_tangent_curve(curve, raw, centroid, tangent_sign))
+        } else {
+            None
+        },
+        inward_curvature_curve: if eff_cont.order() >= 2 {
+            raw_opt.and_then(build_inward_curvature_curve)
+        } else {
+            None
+        },
+        inward_jerk_curve: if eff_cont.order() >= 3 {
+            raw_opt.and_then(|raw| build_inward_jerk_curve(raw, tangent_sign))
+        } else {
+            None
+        },
+    }
+}
+
+/// Computes a robust principal direction for any open OR closed curve (using diameter vector `p(0.5) - p(0)`
+/// when `p(1)` coincides with `p(0)` on closed loops).
+fn curve_principal_axis(c: &ExactNurbsCurve) -> DVec3 {
+    let p0 = c.evaluate(0.0);
+    let p1 = c.evaluate(1.0);
+    let d = p1 - p0;
+    if d.length_sq() > 1e-6 {
+        d.normalize()
+    } else {
+        let mid = c.evaluate(0.5) - p0;
+        if mid.length_sq() > 1e-6 {
+            mid.normalize()
+        } else {
+            DVec3::X
+        }
+    }
+}
+
+/// Solves a **Gordon Grid Surface** (`S = S_f + S_g - T`) with full Image-1 decomposition (`GordonSolveResult`)
+/// and full support for **explicit U/V curve sets, single closed loops (Circles/Squares/Capsules/Half-Circles),
+/// 2-edge domes/half-domes with pole collapse, 3-edge triangular/half-dome fills, 4-boundary networks,
+/// and arbitrary M×N curve networks**, with options (`NetworkMode`, `LoftStyle`, `ParamMode`, `Crown`, `Tension`, `Fairness`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_grid_surface_with_options(
+    raw_u_edges: &[SampledCurveWithFrame],
+    raw_v_edges: &[SampledCurveWithFrame],
     continuities: &[ContinuityOrder],
     tangent_signs: &[f32],
     guide_rails: &[SampledCurveWithFrame],
     guide_rail_influences: &[f32],
     guide_points: &[Vec3],
     align: bool,
-) -> (NurbsSurface, Option<ExactSurfaceEval>) {
-    if raw_edges.len() < 2 {
-        return (NurbsSurface::default_patch(2.0, 2.0), None);
-    }
-
-    let rail_curves: Vec<(ExactNurbsCurve, f64)> = guide_rails
+    options: &GordonGridOptions,
+) -> (NurbsSurface, Option<ExactSurfaceEval>, Option<GordonSolveResult>) {
+    let mut rail_curves: Vec<(ExactNurbsCurve, f64)> = guide_rails
         .iter()
         .enumerate()
         .map(|(i, r)| {
@@ -3721,13 +4234,166 @@ pub fn solve_grid_surface(
                 .copied()
                 .unwrap_or(1.0)
                 .clamp(0.0, 1.0) as f64;
-            (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 37), inf)
+            (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 49), inf)
         })
         .collect();
     let pt_targets: Vec<DVec3> = guide_points.iter().map(|&p| DVec3::from_vec3(p)).collect();
-    let fair = if align { 0.35 } else { 0.22 };
 
-    // Case 1: 2 profile edges + 0..N rails -> True 1-rail / 2-rail / Multi-rail Gordon Surface!
+    let mut eff_opts = options.clone();
+    if eff_opts.fairness <= 1e-4 {
+        eff_opts.fairness = if align { 0.35 } else { 0.22 };
+    }
+    if eff_opts.network_mode == GordonNetworkMode::DomeCap
+        && eff_opts.crown.abs() < 1e-4
+        && rail_curves.is_empty()
+        && pt_targets.is_empty()
+    {
+        eff_opts.crown = 0.75;
+    }
+
+    let make_norm_params = |count: usize, eval_pos: &dyn Fn(usize) -> DVec3| -> Vec<f64> {
+        let mut acc = vec![0.0_f64; count];
+        let mut tot = 0.0_f64;
+        for k in 1..count {
+            tot += eval_pos(k).distance(eval_pos(k - 1)).max(1e-4);
+            acc[k] = tot;
+        }
+        if tot > 1e-8 {
+            for x in &mut acc {
+                *x /= tot;
+            }
+        }
+        acc[0] = 0.0;
+        *acc.last_mut().unwrap() = 1.0;
+        acc
+    };
+
+    // Topology 0: Explicit U-Curves (>= 2) x V-Curves (>= 2) — Image 1 exact Gordon network workflow!
+    if raw_u_edges.len() >= 2 && raw_v_edges.len() >= 2 {
+        let orient_family = |raws: &[SampledCurveWithFrame]| -> Vec<ExactNurbsCurve> {
+            let mut curves = Vec::with_capacity(raws.len());
+            let mut ref_sampled = raws[0].resample(29);
+            curves.push(ExactNurbsCurve::interpolate_vec3_polyline(&ref_sampled.points, 37));
+            for raw in &raws[1..] {
+                let mut r = raw.resample(29);
+                if should_reverse_curve_pair(&ref_sampled, &r) {
+                    r = r.reversed();
+                }
+                curves.push(ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 37));
+                ref_sampled = r;
+            }
+            curves
+        };
+        let mut u_fam = orient_family(raw_u_edges);
+        let mut v_fam = orient_family(raw_v_edges);
+
+        // Sort U-curves along V[0] crossing direction and V-curves along U[0] crossing direction
+        let v_axis = curve_principal_axis(&v_fam[0]);
+        let u_axis = curve_principal_axis(&u_fam[0]);
+        u_fam.sort_by(|a, b| {
+            let ta = a.evaluate(0.5).dot(v_axis);
+            let tb = b.evaluate(0.5).dot(v_axis);
+            ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        v_fam.sort_by(|a, b| {
+            let ta = a.evaluate(0.5).dot(u_axis);
+            let tb = b.evaluate(0.5).dot(u_axis);
+            ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let v_vals = make_norm_params(u_fam.len(), &|k| u_fam[k].evaluate(0.5));
+        let u_vals = make_norm_params(v_fam.len(), &|k| v_fam[k].evaluate(0.5));
+        let extra_refs: Vec<(&ExactNurbsCurve, f64)> =
+            rail_curves.iter().map(|(c, inf)| (c, *inf)).collect();
+        let res = solve_gordon_surface_with_options(
+            &u_fam,
+            &v_vals,
+            &v_fam,
+            &u_vals,
+            None,
+            &extra_refs,
+            &pt_targets,
+            &eff_opts,
+        );
+        let nurbs = res.surface.to_cad_nurbs();
+        return (nurbs, Some(ExactSurfaceEval::Variational(res.surface.clone())), Some(res));
+    }
+
+    // Single source bucket merging explicit V if < 2
+    let mut owned_edges: Vec<SampledCurveWithFrame> = raw_u_edges.to_vec();
+    let mut owned_conts: Vec<ContinuityOrder> = continuities.to_vec();
+    let mut owned_signs: Vec<f32> = tangent_signs.to_vec();
+    if owned_edges.is_empty() && !raw_v_edges.is_empty() {
+        owned_edges = raw_v_edges.to_vec();
+    } else if !raw_v_edges.is_empty() {
+        for ve in raw_v_edges {
+            rail_curves.push((ExactNurbsCurve::interpolate_vec3_polyline(&ve.points, 37), 1.0));
+        }
+    }
+
+    if owned_edges.is_empty() {
+        return (NurbsSurface::default_patch(2.0, 2.0), None, None);
+    }
+
+    // Topology 1: Single closed curve (Circle / Square / Capsule / Half-Circle / Polygon) -> split cleanly to 4 sides!
+    if owned_edges.len() == 1 {
+        let mut loop_to_split = owned_edges[0].clone();
+        // When splitting a smooth closed curve (e.g. a circle) alongside a spanning meridian arch/rail,
+        // avoid placing synthetic quad corner splits right on top of the rail endpoints.
+        if let Some((first_rail, _)) = rail_curves.iter().find(|(_, inf)| *inf >= 0.88) {
+            if let Some(probe) = split_closed_curve_into_edges(&loop_to_split, Some(4))
+                && probe.len() == 4
+            {
+                let rs = Vec3::new(
+                    first_rail.evaluate(0.0).x as f32,
+                    first_rail.evaluate(0.0).y as f32,
+                    first_rail.evaluate(0.0).z as f32,
+                );
+                let bbox_diag = {
+                    let mut mn = Vec3::splat(f32::INFINITY);
+                    let mut mx = Vec3::splat(f32::NEG_INFINITY);
+                    for &p in &loop_to_split.points {
+                        mn = mn.min(p);
+                        mx = mx.max(p);
+                    }
+                    mn.distance(mx).max(1e-3)
+                };
+                let near_corner = probe.iter().any(|c| c.start().distance(rs) < bbox_diag * 0.05);
+                if near_corner && !has_all_sharp_corners(&probe) && loop_to_split.points.len() >= 16
+                {
+                    let ring_len = if loop_to_split.points.first().is_some_and(|p0| {
+                        p0.distance(*loop_to_split.points.last().unwrap()) < 1e-4
+                    }) {
+                        loop_to_split.points.len() - 1
+                    } else {
+                        loop_to_split.points.len()
+                    };
+                    if ring_len >= 8 {
+                        let shift = (ring_len / 8).max(1);
+                        let mut pts = Vec::with_capacity(ring_len + 1);
+                        for k in 0..ring_len {
+                            pts.push(loop_to_split.points[(k + shift) % ring_len]);
+                        }
+                        pts.push(pts[0]);
+                        loop_to_split = SampledCurveWithFrame::from_points(pts);
+                    }
+                }
+            }
+        }
+        if let Some(sub) = split_closed_curve_into_edges(&loop_to_split, Some(4)) {
+            let c0 = owned_conts.first().copied().unwrap_or(ContinuityOrder::G0);
+            let s0 = owned_signs.first().copied().unwrap_or(1.0);
+            owned_conts = vec![c0; sub.len()];
+            owned_signs = vec![s0; sub.len()];
+            owned_edges = sub;
+        } else {
+            return (NurbsSurface::default_patch(2.0, 2.0), None, None);
+        }
+    }
+
+    let raw_edges = &owned_edges;
+
+    // Topology 2: 2 curves + 0..N rails (open parallel curves OR 2-edge closed equator for domes/half-domes!)
     if raw_edges.len() == 2 {
         let ca = raw_edges[0].resample(29);
         let mut cb = raw_edges[1].resample(29);
@@ -3739,8 +4405,8 @@ pub fn solve_grid_surface(
         let span = (u0.evaluate(0.0).distance(u1.evaluate(0.0))
             + u0.evaluate(1.0).distance(u1.evaluate(1.0))
             + u0.evaluate(0.0).distance(u0.evaluate(1.0)))
-            .max(1e-3);
-        let span_tol = (span * 0.20).max(0.10);
+        .max(1e-3);
+        let span_tol = (span * 0.22).max(0.10);
 
         let mut v_net: Vec<(f64, ExactNurbsCurve)> = Vec::new();
         let mut extra_rails: Vec<(ExactNurbsCurve, f64)> = Vec::new();
@@ -3778,8 +4444,6 @@ pub fn solve_grid_surface(
             extra_rails.push((rc.clone(), *inf));
         }
 
-        // Sort & deduplicate V-rails by parameter u, synthesizing missing u=0 / u=1 boundaries via
-        // clean affine sweep of the nearest rail so 1-rail Gordon NEVER twists or folds!
         v_net.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut clean_v: Vec<(f64, ExactNurbsCurve)> = Vec::new();
         for item in v_net {
@@ -3820,47 +4484,19 @@ pub fn solve_grid_surface(
         let u_vals: Vec<f64> = clean_v.iter().map(|(u, _)| *u).collect();
         let v_curves: Vec<ExactNurbsCurve> = clean_v.into_iter().map(|(_, c)| c).collect();
         let centroid = (u0.evaluate(0.5) + u1.evaluate(0.5)) * 0.5;
-        let s0 = tangent_signs.first().copied().unwrap_or(1.0);
-        let s1 = tangent_signs.get(1).copied().unwrap_or(1.0);
-        let c0 = continuities.first().copied().unwrap_or(ContinuityOrder::G0);
-        let c1 = continuities.get(1).copied().unwrap_or(ContinuityOrder::G0);
+        let s0 = owned_signs.first().copied().unwrap_or(1.0);
+        let s1 = owned_signs.get(1).copied().unwrap_or(1.0);
+        let c0 = owned_conts.first().copied().unwrap_or(ContinuityOrder::G0);
+        let c1 = owned_conts.get(1).copied().unwrap_or(ContinuityOrder::G0);
         let ribbons = [
-            EdgeRibbonSpec {
-                continuity: c0.to_kernel(),
-                tension: if align { 1.0 } else { 0.85 },
-                inward_tangent_curve: build_inward_tangent_curve(&u0, &ca, centroid, s0),
-                inward_curvature_curve: if c0.order() >= 2 {
-                    build_inward_curvature_curve(&ca)
-                } else {
-                    None
-                },
-                inward_jerk_curve: if c0.order() >= 3 {
-                    build_inward_jerk_curve(&ca, s0)
-                } else {
-                    None
-                },
-            },
+            build_edge_ribbon_spec(&u0, Some(&ca), centroid, c0, s0, align, true),
             EdgeRibbonSpec::default(),
-            EdgeRibbonSpec {
-                continuity: c1.to_kernel(),
-                tension: if align { 1.0 } else { 0.85 },
-                inward_tangent_curve: build_inward_tangent_curve(&u1, &cb, centroid, s1),
-                inward_curvature_curve: if c1.order() >= 2 {
-                    build_inward_curvature_curve(&cb)
-                } else {
-                    None
-                },
-                inward_jerk_curve: if c1.order() >= 3 {
-                    build_inward_jerk_curve(&cb, s1)
-                } else {
-                    None
-                },
-            },
+            build_edge_ribbon_spec(&u1, Some(&cb), centroid, c1, s1, align, true),
             EdgeRibbonSpec::default(),
         ];
         let extra_refs: Vec<(&ExactNurbsCurve, f64)> =
             extra_rails.iter().map(|(c, inf)| (c, *inf)).collect();
-        let var_surf = solve_gordon_surface_kernel(
+        let res = solve_gordon_surface_with_options(
             &[u0, u1],
             &[0.0, 1.0],
             &v_curves,
@@ -3868,31 +4504,84 @@ pub fn solve_grid_surface(
             Some(&ribbons),
             &extra_refs,
             &pt_targets,
-            fair,
+            &eff_opts,
         );
-        let nurbs = var_surf.to_cad_nurbs();
-        return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
+        let nurbs = res.surface.to_cad_nurbs();
+        return (nurbs, Some(ExactSurfaceEval::Variational(res.surface.clone())), Some(res));
     }
 
-    // Case 2: 3 edges -> Clean FreeCAD Coons 3-boundary fill (handles Datum Planes cleanly!)
-    if raw_edges.len() == 3 && rail_curves.is_empty() && pt_targets.is_empty() {
-        return solve_stretch_surface(raw_edges, StretchFillStyle::Coons);
-    }
+    // Topology 3: 3 edges (Triangle / Half-Dome) -> pole-collapsed Gordon quad or Coons!
     if raw_edges.len() == 3 {
-        return solve_super_surface(
-            raw_edges,
-            continuities,
-            tangent_signs,
-            guide_rails,
-            guide_rail_influences,
-            guide_points,
-            align,
-            0.35,
-            0.25,
+        if eff_opts.network_mode == GordonNetworkMode::Auto
+            && eff_opts.loft_style == GordonLoftStyle::SmoothCubic
+            && eff_opts.crown.abs() < 1e-4
+            && rail_curves.is_empty()
+            && pt_targets.is_empty()
+        {
+            let (nurbs, exact) = solve_stretch_surface(raw_edges, StretchFillStyle::Coons);
+            return (nurbs, exact, None);
+        }
+        let items: Vec<(ExactNurbsCurve, usize)> = raw_edges
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37), i))
+            .collect();
+        let ordered = order_and_orient_edge_loop(items);
+        let u0 = ordered[0].0.clone();
+        let v1 = ordered[1].0.clone();
+        let v0 = ordered[2].0.reversed();
+        let pole = v1.evaluate(1.0).lerp(v0.evaluate(1.0), 0.5);
+        let u1_pole = ExactNurbsCurve::from_points(vec![pole, pole], 1, None);
+        let span = u0.evaluate(0.0).distance(u0.evaluate(1.0)).max(1e-3);
+        let net_tol = (span * 0.22).max(0.08);
+
+        let mut v_net: Vec<(f64, ExactNurbsCurve)> = vec![(0.0, v0.clone()), (1.0, v1.clone())];
+        let mut extra_rails: Vec<(ExactNurbsCurve, f64)> = Vec::new();
+        for (rc, inf) in &rail_curves {
+            if *inf <= 1e-4 {
+                continue;
+            }
+            if *inf >= 0.88 {
+                let rs = rc.evaluate(0.0);
+                let re = rc.evaluate(1.0);
+                let (t_fwd, d_fwd) = closest_param_on_exact_curve(&u0, rs);
+                let (t_rev, d_rev) = closest_param_on_exact_curve(&u0, re);
+                let err_fwd = d_fwd + re.distance(pole);
+                let err_rev = d_rev + rs.distance(pole);
+                if err_fwd.min(err_rev) < net_tol * 2.0 {
+                    let (u_pos, c) = if err_rev < err_fwd {
+                        (t_rev, rc.reversed())
+                    } else {
+                        (t_fwd, rc.clone())
+                    };
+                    if u_pos > 0.04 && u_pos < 0.96 {
+                        v_net.push((u_pos, c));
+                        continue;
+                    }
+                }
+            }
+            extra_rails.push((rc.clone(), *inf));
+        }
+        v_net.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let u_vals: Vec<f64> = v_net.iter().map(|(u, _)| *u).collect();
+        let v_curves: Vec<ExactNurbsCurve> = v_net.into_iter().map(|(_, c)| c).collect();
+        let extra_refs: Vec<(&ExactNurbsCurve, f64)> =
+            extra_rails.iter().map(|(c, inf)| (c, *inf)).collect();
+        let res = solve_gordon_surface_with_options(
+            &[u0, u1_pole],
+            &[0.0, 1.0],
+            &v_curves,
+            &u_vals,
+            None,
+            &extra_refs,
+            &pt_targets,
+            &eff_opts,
         );
+        let nurbs = res.surface.to_cad_nurbs();
+        return (nurbs, Some(ExactSurfaceEval::Variational(res.surface.clone())), Some(res));
     }
 
-    // Case 3: 4 boundaries + optional internal U/V Gordon network rails!
+    // Topology 4: 4 boundaries + optional internal U/V Gordon network rails
     if raw_edges.len() == 4 {
         let items: Vec<(ExactNurbsCurve, usize)> = raw_edges
             .iter()
@@ -3907,8 +4596,8 @@ pub fn solve_grid_surface(
 
         let span = (u0.evaluate(0.0).distance(u1.evaluate(0.0))
             + u0.evaluate(0.0).distance(u0.evaluate(1.0)))
-            .max(1e-3);
-        let net_tol = (span * 0.18).max(0.08);
+        .max(1e-3);
+        let net_tol = (span * 0.22).max(0.08);
 
         let mut u_net: Vec<(f64, ExactNurbsCurve)> = vec![(0.0, u0.clone()), (1.0, u1.clone())];
         let mut v_net: Vec<(f64, ExactNurbsCurve)> = vec![(0.0, v0.clone()), (1.0, v1.clone())];
@@ -3921,7 +4610,6 @@ pub fn solve_grid_surface(
             if *inf >= 0.88 {
                 let rs = rc.evaluate(0.0);
                 let re = rc.evaluate(1.0);
-                // Test if rail spans v0 -> v1 (internal U-curve)
                 let (tv0_s, dv0_s) = closest_param_on_exact_curve(&v0, rs);
                 let (tv1_e, dv1_e) = closest_param_on_exact_curve(&v1, re);
                 let (tv0_e, dv0_e) = closest_param_on_exact_curve(&v0, re);
@@ -3930,7 +4618,6 @@ pub fn solve_grid_surface(
                 let err_u_rev = dv0_e + dv1_s;
                 let best_u = err_u_fwd.min(err_u_rev);
 
-                // Test if rail spans u0 -> u1 (internal V-curve)
                 let (tu0_s, du0_s) = closest_param_on_exact_curve(&u0, rs);
                 let (tu1_e, du1_e) = closest_param_on_exact_curve(&u1, re);
                 let (tu0_e, du0_e) = closest_param_on_exact_curve(&u0, re);
@@ -3940,22 +4627,22 @@ pub fn solve_grid_surface(
                 let best_v = err_v_fwd.min(err_v_rev);
 
                 if best_u <= best_v && best_u < net_tol * 2.0 {
-                    let (vp, c) = if err_u_rev < err_u_fwd {
-                        (0.5 * (tv0_e + tv1_s), rc.reversed())
+                    let (tv_a, tv_b, vp, c) = if err_u_rev < err_u_fwd {
+                        (tv0_e, tv1_s, 0.5 * (tv0_e + tv1_s), rc.reversed())
                     } else {
-                        (0.5 * (tv0_s + tv1_e), rc.clone())
+                        (tv0_s, tv1_e, 0.5 * (tv0_s + tv1_e), rc.clone())
                     };
-                    if vp > 0.04 && vp < 0.96 {
+                    if vp > 0.04 && vp < 0.96 && (tv_a - tv_b).abs() < 0.45 {
                         u_net.push((vp, c));
                         continue;
                     }
                 } else if best_v < net_tol * 2.0 {
-                    let (up, c) = if err_v_rev < err_v_fwd {
-                        (0.5 * (tu0_e + tu1_s), rc.reversed())
+                    let (tu_a, tu_b, up, c) = if err_v_rev < err_v_fwd {
+                        (tu0_e, tu1_s, 0.5 * (tu0_e + tu1_s), rc.reversed())
                     } else {
-                        (0.5 * (tu0_s + tu1_e), rc.clone())
+                        (tu0_s, tu1_e, 0.5 * (tu0_s + tu1_e), rc.clone())
                     };
-                    if up > 0.04 && up < 0.96 {
+                    if up > 0.04 && up < 0.96 && (tu_a - tu_b).abs() < 0.45 {
                         v_net.push((up, c));
                         continue;
                     }
@@ -3983,28 +4670,9 @@ pub fn solve_grid_surface(
             (u0.evaluate(0.5) + u1.evaluate(0.5) + v0.evaluate(0.5) + v1.evaluate(0.5)) * 0.25;
         let make_rib = |ord_slot: usize, curve: &ExactNurbsCurve| -> EdgeRibbonSpec {
             let orig_idx = ordered[ord_slot].1;
-            let cont = continuities
-                .get(orig_idx)
-                .copied()
-                .unwrap_or(ContinuityOrder::G0);
-            let sign = tangent_signs.get(orig_idx).copied().unwrap_or(1.0);
-            let raw_opt = raw_edges.get(orig_idx);
-            EdgeRibbonSpec {
-                continuity: cont.to_kernel(),
-                tension: if align { 1.0 } else { 0.85 },
-                inward_tangent_curve: raw_opt
-                    .and_then(|raw| build_inward_tangent_curve(curve, raw, centroid, sign)),
-                inward_curvature_curve: if cont.order() >= 2 {
-                    raw_opt.and_then(build_inward_curvature_curve)
-                } else {
-                    None
-                },
-                inward_jerk_curve: if cont.order() >= 3 {
-                    raw_opt.and_then(|raw| build_inward_jerk_curve(raw, sign))
-                } else {
-                    None
-                },
-            }
+            let cont = owned_conts.get(orig_idx).copied().unwrap_or(ContinuityOrder::G0);
+            let sign = owned_signs.get(orig_idx).copied().unwrap_or(1.0);
+            build_edge_ribbon_spec(curve, raw_edges.get(orig_idx), centroid, cont, sign, align, true)
         };
         let ribbons = [
             make_rib(0, &u0),
@@ -4013,50 +4681,28 @@ pub fn solve_grid_surface(
             make_rib(3, &v0),
         ];
 
-        // If any internal Gordon U/V rails were detected, run the exact Gordon Surface Boolean Sum!
-        if clean_u.len() > 2 || clean_v.len() > 2 {
-            let v_vals: Vec<f64> = clean_u.iter().map(|(v, _)| *v).collect();
-            let u_curves: Vec<ExactNurbsCurve> = clean_u.into_iter().map(|(_, c)| c).collect();
-            let u_vals: Vec<f64> = clean_v.iter().map(|(u, _)| *u).collect();
-            let v_curves: Vec<ExactNurbsCurve> = clean_v.into_iter().map(|(_, c)| c).collect();
-            let extra_refs: Vec<(&ExactNurbsCurve, f64)> =
-                extra_rails.iter().map(|(c, inf)| (c, *inf)).collect();
-            let var_surf = solve_gordon_surface_kernel(
-                &u_curves,
-                &v_vals,
-                &v_curves,
-                &u_vals,
-                Some(&ribbons),
-                &extra_refs,
-                &pt_targets,
-                fair,
-            );
-            let nurbs = var_surf.to_cad_nurbs();
-            return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
-        }
-
-        // Always solve 4-sided Gordon Grid through the FreeCAD CurvesWB / TiGL Gordon kernel
-        // with boundary-locked interior displacement so edge-follow contact NEVER drifts when
-        // guide rails, guide points, or continuity ribbons are added!
+        let v_vals: Vec<f64> = clean_u.iter().map(|(v, _)| *v).collect();
+        let u_curves: Vec<ExactNurbsCurve> = clean_u.into_iter().map(|(_, c)| c).collect();
+        let u_vals: Vec<f64> = clean_v.iter().map(|(u, _)| *u).collect();
+        let v_curves: Vec<ExactNurbsCurve> = clean_v.into_iter().map(|(_, c)| c).collect();
         let extra_refs: Vec<(&ExactNurbsCurve, f64)> =
             extra_rails.iter().map(|(c, inf)| (c, *inf)).collect();
         let any_cont = ribbons.iter().any(|r| r.continuity.order() >= 1);
-        let var_surf = solve_gordon_surface_kernel(
-            &[u0, u1],
-            &[0.0, 1.0],
-            &[v0, v1],
-            &[0.0, 1.0],
+        let res = solve_gordon_surface_with_options(
+            &u_curves,
+            &v_vals,
+            &v_curves,
+            &u_vals,
             if any_cont { Some(&ribbons) } else { None },
             &extra_refs,
             &pt_targets,
-            fair,
+            &eff_opts,
         );
-        let nurbs = var_surf.to_cad_nurbs();
-        return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
+        let nurbs = res.surface.to_cad_nurbs();
+        return (nurbs, Some(ExactSurfaceEval::Variational(res.surface.clone())), Some(res));
     }
 
-    // Case 4: Arbitrary M × N curve network (> 4 curves in edges + rails) -> auto-partition into
-    // orthogonal U-family and V-family curves for full FreeCAD CurvesWB-style Gordon Surface!
+    // Topology 5: Arbitrary M x N curve network (> 4 curves) -> robust closed/open crossing cluster!
     let mut all_curves: Vec<ExactNurbsCurve> = raw_edges
         .iter()
         .map(|c| ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37))
@@ -4069,11 +4715,11 @@ pub fn solve_grid_surface(
             extra_rails.push((rc.clone(), *inf));
         }
     }
-    let ref_dir = (all_curves[0].evaluate(1.0) - all_curves[0].evaluate(0.0)).normalize_or(DVec3::X);
+    let ref_dir = curve_principal_axis(&all_curves[0]);
     let mut u_fam: Vec<ExactNurbsCurve> = Vec::new();
     let mut v_fam: Vec<ExactNurbsCurve> = Vec::new();
     for c in all_curves {
-        let d = (c.evaluate(1.0) - c.evaluate(0.0)).normalize_or(DVec3::X);
+        let d = curve_principal_axis(&c);
         if d.dot(ref_dir).abs() >= 0.55 {
             let aligned = if d.dot(ref_dir) < 0.0 { c.reversed() } else { c };
             u_fam.push(aligned);
@@ -4082,14 +4728,13 @@ pub fn solve_grid_surface(
         }
     }
     if u_fam.len() >= 2 && v_fam.len() >= 2 {
-        let v_dir = (v_fam[0].evaluate(1.0) - v_fam[0].evaluate(0.0)).normalize_or(DVec3::Y);
+        let v_dir = curve_principal_axis(&v_fam[0]);
         for c in &mut v_fam {
-            let d = (c.evaluate(1.0) - c.evaluate(0.0)).normalize_or(DVec3::Y);
+            let d = curve_principal_axis(c);
             if d.dot(v_dir) < 0.0 {
                 *c = c.reversed();
             }
         }
-        // Sort U-family along v_dir and V-family along ref_dir
         u_fam.sort_by(|a, b| {
             let pa = a.evaluate(0.5).dot(v_dir);
             let pb = b.evaluate(0.5).dot(v_dir);
@@ -4100,27 +4745,11 @@ pub fn solve_grid_surface(
             let pb = b.evaluate(0.5).dot(ref_dir);
             pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let make_norm_params = |fam: &[ExactNurbsCurve]| -> Vec<f64> {
-            let mut acc = vec![0.0_f64; fam.len()];
-            let mut tot = 0.0_f64;
-            for k in 1..fam.len() {
-                tot += fam[k].evaluate(0.5).distance(fam[k - 1].evaluate(0.5)).max(1e-4);
-                acc[k] = tot;
-            }
-            if tot > 1e-8 {
-                for x in &mut acc {
-                    *x /= tot;
-                }
-            }
-            acc[0] = 0.0;
-            *acc.last_mut().unwrap() = 1.0;
-            acc
-        };
-        let v_vals = make_norm_params(&u_fam);
-        let u_vals = make_norm_params(&v_fam);
+        let v_vals = make_norm_params(u_fam.len(), &|k| u_fam[k].evaluate(0.5));
+        let u_vals = make_norm_params(v_fam.len(), &|k| v_fam[k].evaluate(0.5));
         let extra_refs: Vec<(&ExactNurbsCurve, f64)> =
             extra_rails.iter().map(|(c, inf)| (c, *inf)).collect();
-        let var_surf = solve_gordon_surface_kernel(
+        let res = solve_gordon_surface_with_options(
             &u_fam,
             &v_vals,
             &v_fam,
@@ -4128,14 +4757,13 @@ pub fn solve_grid_surface(
             None,
             &extra_refs,
             &pt_targets,
-            fair,
+            &eff_opts,
         );
-        let nurbs = var_surf.to_cad_nurbs();
-        return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
+        let nurbs = res.surface.to_cad_nurbs();
+        return (nurbs, Some(ExactSurfaceEval::Variational(res.surface.clone())), Some(res));
     }
 
-    // Fallback: if all picked curves are parallel sections, skin them cleanly via Multisection Loft!
-    solve_multisection_loft_surface(
+    let (nurbs, exact) = solve_multisection_loft_surface(
         raw_edges,
         continuities,
         tangent_signs,
@@ -4145,13 +4773,37 @@ pub fn solve_grid_surface(
         false,
         true,
         align,
-    )
+    );
+    (nurbs, exact, None)
 }
 
-/// XNurbs-inspired Variational Energy-Minimization SuperSurface solver supporting **1 closed loop**
-/// (e.g. circles/ellipses/splines on Datum Planes!) and **2 to 24+ edges**, **1, 2, or N optional
-/// Guide Rails** (with smooth per-rail Influence `0%..100%`!), optional **Guide Points**, and
-/// per-edge `G0..G5` ribbons with `+1`/`-1` side control!
+/// Standard **Gordon Grid Surface** entrypoint delegating directly to `solve_grid_surface_with_options`.
+pub fn solve_grid_surface(
+    raw_edges: &[SampledCurveWithFrame],
+    continuities: &[ContinuityOrder],
+    tangent_signs: &[f32],
+    guide_rails: &[SampledCurveWithFrame],
+    guide_rail_influences: &[f32],
+    guide_points: &[Vec3],
+    align: bool,
+) -> (NurbsSurface, Option<ExactSurfaceEval>) {
+    let (nurbs, exact, _) = solve_grid_surface_with_options(
+        raw_edges,
+        &[],
+        continuities,
+        tangent_signs,
+        guide_rails,
+        guide_rail_influences,
+        guide_points,
+        align,
+        &GordonGridOptions::default(),
+    );
+    (nurbs, exact)
+}
+
+/// Classic **SuperSurface** (old GitHub XNurbs-style variational solver) supporting **1 closed loop**
+/// (circles/ellipses/splines on Datum Planes), **2 to 24+ edges**, **0, 1, 2..N optional Guide Rails**
+/// (with smooth per-rail Influence `0%..100%`), **Guide Points**, and per-edge `G0..G5` ribbons.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_super_surface(
     raw_edges: &[SampledCurveWithFrame],
@@ -4168,10 +4820,7 @@ pub fn solve_super_surface(
         return (NurbsSurface::default_patch(2.0, 2.0), None);
     }
 
-    // 1 single closed curve (Rectangle / Polygon / Circle / Ellipse / Closed 3D Spline):
-    // Route sharp 4-corner quads through the untrimmed quad path, and send all smooth closed
-    // 3D loops & N-gons directly to the trimmed variational N-sided solver (never forcing smooth
-    // curves into 90-degree UV quad corners or 2-edge Blend strips!).
+    // 1 single closed curve (Rectangle / Polygon / Circle / Ellipse / Closed 3D Spline)
     if raw_edges.len() == 1 {
         if let Some(sub_edges) = split_closed_curve_into_edges(&raw_edges[0], Some(24)) {
             let has_frame = raw_edges[0].surface_normals.is_some();
@@ -4200,7 +4849,11 @@ pub fn solve_super_surface(
                 .iter()
                 .enumerate()
                 .map(|(i, r)| {
-                    let inf = guide_rail_influences.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) as f64;
+                    let inf = guide_rail_influences
+                        .get(i)
+                        .copied()
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 1.0) as f64;
                     (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 49), inf)
                 })
                 .collect();
@@ -4222,25 +4875,9 @@ pub fn solve_super_surface(
             let mut edge_ribbons = Vec::with_capacity(ordered.len());
             for (edge, orig_idx) in ordered {
                 let raw_opt = sub_edges.get(orig_idx);
-                edge_ribbons.push(EdgeRibbonSpec {
-                    continuity: c0.to_kernel(),
-                    tension: if align { 1.0 } else { 0.85 },
-                    inward_tangent_curve: if c0.order() >= 1 {
-                        raw_opt.and_then(|raw| build_inward_tangent_curve(&edge, raw, centroid, s0))
-                    } else {
-                        None
-                    },
-                    inward_curvature_curve: if c0.order() >= 2 {
-                        raw_opt.and_then(build_inward_curvature_curve)
-                    } else {
-                        None
-                    },
-                    inward_jerk_curve: if c0.order() >= 3 {
-                        raw_opt.and_then(|raw| build_inward_jerk_curve(raw, s0))
-                    } else {
-                        None
-                    },
-                });
+                edge_ribbons.push(build_edge_ribbon_spec(
+                    &edge, raw_opt, centroid, c0, s0, align, false,
+                ));
                 edges.push(edge);
             }
             let var_surf = solve_variational_nsided_surface(
@@ -4257,12 +4894,10 @@ pub fn solve_super_surface(
         return (NurbsSurface::default_patch(2.0, 2.0), None);
     }
 
-    // 2 edges forming a closed loop (meeting at BOTH endpoints): bisect each edge into 4 edges
-    // and solve via trimmed N-sided variational patch instead of 2-edge Blend.
+    // 2 edges forming a closed loop (meeting at BOTH endpoints)
     if raw_edges.len() == 2 && is_two_edge_closed_loop(&raw_edges[0], &raw_edges[1]) {
         let mut split_edges = Vec::with_capacity(4);
         let mut split_conts = Vec::with_capacity(4);
-        let mut split_signs = Vec::with_capacity(4);
         for (ei, edge) in raw_edges.iter().enumerate() {
             let dense = if edge.points.len() < 25 {
                 edge.resample(25)
@@ -4271,23 +4906,20 @@ pub fn solve_super_surface(
             };
             let mid = dense.points.len() / 2;
             let c_i = continuities.get(ei).copied().unwrap_or(ContinuityOrder::G0);
-            let s_i = tangent_signs.get(ei).copied().unwrap_or(1.0);
-            split_edges.push(SampledCurveWithFrame::from_points(
-                dense.points[..=mid].to_vec(),
-            ));
-            split_edges.push(SampledCurveWithFrame::from_points(
-                dense.points[mid..].to_vec(),
-            ));
+            split_edges.push(dense.slice_range(0, mid));
+            split_edges.push(dense.slice_range(mid, dense.points.len() - 1));
             split_conts.push(c_i);
             split_conts.push(c_i);
-            split_signs.push(s_i);
-            split_signs.push(s_i);
         }
         let rail_curves: Vec<(ExactNurbsCurve, f64)> = guide_rails
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                let inf = guide_rail_influences.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) as f64;
+                let inf = guide_rail_influences
+                    .get(i)
+                    .copied()
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0) as f64;
                 (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 49), inf)
             })
             .collect();
@@ -4327,7 +4959,11 @@ pub fn solve_super_surface(
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            let inf = guide_rail_influences.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0) as f64;
+            let inf = guide_rail_influences
+                .get(i)
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f64;
             (ExactNurbsCurve::interpolate_vec3_polyline(&r.points, 33), inf)
         })
         .collect();
@@ -4336,7 +4972,7 @@ pub fn solve_super_surface(
     let pt_targets: Vec<DVec3> = guide_points.iter().map(|&p| DVec3::from_vec3(p)).collect();
     let any_active_rail = rail_refs.iter().any(|(_, inf)| *inf > 1e-4);
 
-    // 2-edge SuperSurface: exact variational quad with full support for 0, 1, 2..N guide rails & points!
+    // 2-edge SuperSurface
     if raw_edges.len() == 2 {
         let s0 = tangent_signs.first().copied().unwrap_or(1.0);
         let s1 = tangent_signs.get(1).copied().unwrap_or(1.0);
@@ -4365,21 +5001,9 @@ pub fn solve_super_surface(
         let v1 = ExactNurbsCurve::from_points(vec![u0.evaluate(1.0), u1.evaluate(1.0)], 1, None);
         let centroid = (u0.evaluate(0.5) + u1.evaluate(0.5)) * 0.5;
         let ribbons = [
-            EdgeRibbonSpec {
-                continuity: c0.to_kernel(),
-                tension: if align { 1.0 } else { 0.85 },
-                inward_tangent_curve: build_inward_tangent_curve(&u0, &ca, centroid, s0),
-                inward_curvature_curve: if c0.order() >= 2 { build_inward_curvature_curve(&ca) } else { None },
-                inward_jerk_curve: if c0.order() >= 3 { build_inward_jerk_curve(&ca, s0) } else { None },
-            },
+            build_edge_ribbon_spec(&u0, Some(&ca), centroid, c0, s0, align, false),
             EdgeRibbonSpec::default(),
-            EdgeRibbonSpec {
-                continuity: c1.to_kernel(),
-                tension: if align { 1.0 } else { 0.85 },
-                inward_tangent_curve: build_inward_tangent_curve(&u1, &cb, centroid, s1),
-                inward_curvature_curve: if c1.order() >= 2 { build_inward_curvature_curve(&cb) } else { None },
-                inward_jerk_curve: if c1.order() >= 3 { build_inward_jerk_curve(&cb, s1) } else { None },
-            },
+            build_edge_ribbon_spec(&u1, Some(&cb), centroid, c1, s1, align, false),
             EdgeRibbonSpec::default(),
         ];
         let var_surf = solve_variational_quad_surface(
@@ -4398,7 +5022,7 @@ pub fn solve_super_surface(
         return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
     }
 
-    // 4-edge SuperSurface: XNurbs "Optimize for Quad-Sided Surface" (exact untrimmed quad!)
+    // 4-edge SuperSurface: XNurbs-style exact untrimmed quad
     if raw_edges.len() == 4 {
         let items: Vec<(ExactNurbsCurve, usize)> = raw_edges
             .iter()
@@ -4419,23 +5043,7 @@ pub fn solve_super_surface(
                 .copied()
                 .unwrap_or(ContinuityOrder::G1);
             let sign = tangent_signs.get(orig_idx).copied().unwrap_or(1.0);
-            let raw_opt = raw_edges.get(orig_idx);
-            EdgeRibbonSpec {
-                continuity: cont.to_kernel(),
-                tension: if align { 1.0 } else { 0.85 },
-                inward_tangent_curve: raw_opt
-                    .and_then(|raw| build_inward_tangent_curve(curve, raw, centroid, sign)),
-                inward_curvature_curve: if cont.order() >= 2 {
-                    raw_opt.and_then(build_inward_curvature_curve)
-                } else {
-                    None
-                },
-                inward_jerk_curve: if cont.order() >= 3 {
-                    raw_opt.and_then(|raw| build_inward_jerk_curve(raw, sign))
-                } else {
-                    None
-                },
-            }
+            build_edge_ribbon_spec(curve, raw_edges.get(orig_idx), centroid, cont, sign, align, false)
         };
         let ribbons = [
             make_rib(0, &u0),
@@ -4459,7 +5067,7 @@ pub fn solve_super_surface(
         return (nurbs, Some(ExactSurfaceEval::Variational(var_surf)));
     }
 
-    // N = 3 or N = 5..24+ SuperSurface: XNurbs-style Trimmed Variational B-Spline Surface!
+    // N = 3 or N = 5..24+ SuperSurface: XNurbs-style Trimmed Variational B-Spline Surface
     let items: Vec<(ExactNurbsCurve, usize)> = raw_edges
         .iter()
         .enumerate()
@@ -4467,7 +5075,6 @@ pub fn solve_super_surface(
         .collect();
     let ordered = order_and_orient_edge_loop(items);
     let n = ordered.len();
-
     let mut centroid = DVec3::ZERO;
     for (edge, _) in &ordered {
         centroid = centroid + edge.evaluate(0.5);
@@ -4482,24 +5089,15 @@ pub fn solve_super_surface(
             .copied()
             .unwrap_or(ContinuityOrder::G1);
         let sign = tangent_signs.get(orig_idx).copied().unwrap_or(1.0);
-        let raw_opt = raw_edges.get(orig_idx);
-        let inward_tangent_curve = raw_opt
-            .and_then(|raw| build_inward_tangent_curve(&edge, raw, centroid, sign));
-        edge_ribbons.push(EdgeRibbonSpec {
-            continuity: cont.to_kernel(),
-            tension: if align { 1.0 } else { 0.85 },
-            inward_tangent_curve,
-            inward_curvature_curve: if cont.order() >= 2 {
-                raw_opt.and_then(build_inward_curvature_curve)
-            } else {
-                None
-            },
-            inward_jerk_curve: if cont.order() >= 3 {
-                raw_opt.and_then(|raw| build_inward_jerk_curve(raw, sign))
-            } else {
-                None
-            },
-        });
+        edge_ribbons.push(build_edge_ribbon_spec(
+            &edge,
+            raw_edges.get(orig_idx),
+            centroid,
+            cont,
+            sign,
+            align,
+            false,
+        ));
         edges.push(edge);
     }
 
@@ -4515,11 +5113,8 @@ pub fn solve_super_surface(
     (nurbs, Some(ExactSurfaceEval::Variational(var_surf)))
 }
 
-/// 1:1 FreeCAD `"Surface::Filling"` (`BRepFill_Filling` / `GeomPlate_BuildPlateSurface`) solver.
-///
-/// Handles 1 closed boundary loop, 2-edge closed boundary loops (such as a semicircular arc +
-/// dome arc joined at two poles, with an internal non-boundary guide curve!), and 3..24+ boundary
-/// edges with optional non-boundary guide rails, guide points, and per-edge G0/G1/G2 constraints.
+/// **Fill Surface** powered by the upgraded **OCCT `BRepFill_Filling` / `GeomPlate_BuildPlateSurface`**
+/// variational thin-plate solver with Poisson anti-sag dome reference and exact 2D/3D boundary following.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_fill_surface(
     raw_edges: &[SampledCurveWithFrame],
@@ -4539,8 +5134,8 @@ pub fn solve_fill_surface(
     }
 
     let deg = (degree as usize).clamp(2, 5);
-    let nb_pts = (nb_pts_on_cur as usize).clamp(8, 48);
-    let iters = (nb_iter as usize).clamp(1, 6);
+    let nb_pts = (nb_pts_on_cur as usize).clamp(16, 48);
+    let iters = (nb_iter as usize).clamp(2, 8);
 
     let rail_curves: Vec<(ExactNurbsCurve, f64)> = guide_rails
         .iter()
@@ -4558,8 +5153,7 @@ pub fn solve_fill_surface(
         rail_curves.iter().map(|(c, inf)| (c, *inf)).collect();
     let pt_targets: Vec<DVec3> = guide_points.iter().map(|&p| DVec3::from_vec3(p)).collect();
 
-    // Normalize 1-edge closed loops and 2-edge closed loops into >= 4 trim boundary edges
-    // so the plate UV domain never has degenerate 1- or 2-vertex polygons.
+    // Normalize 1-edge closed loops, 2-edge closed loops, and 2-edge open pairs into >= 4 closed boundary edges
     let mut prepared_edges: Vec<SampledCurveWithFrame> = Vec::new();
     let mut prepared_conts: Vec<ContinuityOrder> = Vec::new();
     let mut prepared_signs: Vec<f32> = Vec::new();
@@ -4582,39 +5176,42 @@ pub fn solve_fill_surface(
             return (NurbsSurface::default_patch(2.0, 2.0), None);
         }
     } else if raw_edges.len() == 2 {
-        // Bisect each boundary edge at its midpoint (handles both 2-edge closed dome loops like
-        // FreeCAD's Surface::Filling example and 2 open curves bridged cleanly via plate fill).
-        for (ei, edge) in raw_edges.iter().enumerate() {
-            let dense = if edge.points.len() < 25 {
-                edge.resample(25)
-            } else {
-                edge.clone()
-            };
-            let mid = dense.points.len() / 2;
-            let c_i = continuities.get(ei).copied().unwrap_or(ContinuityOrder::G0);
-            let s_i = tangent_signs.get(ei).copied().unwrap_or(1.0);
-            let slice_frame = |range: std::ops::RangeInclusive<usize>| SampledCurveWithFrame {
-                points: dense.points[range.clone()].to_vec(),
-                surface_normals: dense
-                    .surface_normals
-                    .as_ref()
-                    .map(|v| v[range.clone()].to_vec()),
-                cross_tangents: dense
-                    .cross_tangents
-                    .as_ref()
-                    .map(|v| v[range.clone()].to_vec()),
-                cross_curvatures: dense
-                    .cross_curvatures
-                    .as_ref()
-                    .map(|v| v[range.clone()].to_vec()),
-                cross_jerks: dense.cross_jerks.as_ref().map(|v| v[range].to_vec()),
-            };
-            prepared_edges.push(slice_frame(0..=mid));
-            prepared_edges.push(slice_frame(mid..=(dense.points.len() - 1)));
-            prepared_conts.push(c_i);
-            prepared_conts.push(c_i);
-            prepared_signs.push(s_i);
-            prepared_signs.push(s_i);
+        if is_two_edge_closed_loop(&raw_edges[0], &raw_edges[1]) {
+            for (ei, edge) in raw_edges.iter().enumerate() {
+                let dense = if edge.points.len() < 25 {
+                    edge.resample(25)
+                } else {
+                    edge.clone()
+                };
+                let mid = dense.points.len() / 2;
+                let c_i = continuities.get(ei).copied().unwrap_or(ContinuityOrder::G0);
+                let s_i = tangent_signs.get(ei).copied().unwrap_or(1.0);
+                prepared_edges.push(dense.slice_range(0, mid));
+                prepared_edges.push(dense.slice_range(mid, dense.points.len() - 1));
+                prepared_conts.push(c_i);
+                prepared_conts.push(c_i);
+                prepared_signs.push(s_i);
+                prepared_signs.push(s_i);
+            }
+        } else {
+            let ca = raw_edges[0].resample(29);
+            let mut cb = raw_edges[1].resample(29);
+            if should_reverse_curve_pair(&ca, &cb) {
+                cb = cb.reversed();
+            }
+            let c0 = continuities.first().copied().unwrap_or(ContinuityOrder::G1);
+            let c1 = continuities.get(1).copied().unwrap_or(ContinuityOrder::G1);
+            let s0 = tangent_signs.first().copied().unwrap_or(1.0);
+            let s1 = tangent_signs.get(1).copied().unwrap_or(1.0);
+            let v1 = SampledCurveWithFrame::from_points(vec![ca.end(), cb.end()]);
+            let cb_rev = cb.reversed();
+            let v0 = SampledCurveWithFrame::from_points(vec![cb.start(), ca.start()]);
+            prepared_edges.push(ca);
+            prepared_edges.push(v1);
+            prepared_edges.push(cb_rev);
+            prepared_edges.push(v0);
+            prepared_conts.extend_from_slice(&[c0, ContinuityOrder::G0, c1, ContinuityOrder::G0]);
+            prepared_signs.extend_from_slice(&[s0, 1.0, s1, 1.0]);
         }
     } else {
         for (ei, edge) in raw_edges.iter().enumerate() {
@@ -4642,36 +5239,11 @@ pub fn solve_fill_surface(
     let mut edge_ribbons = Vec::with_capacity(ordered.len());
     for (edge, orig_idx) in ordered {
         let raw_opt = prepared_edges.get(orig_idx);
-        let has_frame = raw_opt.is_some_and(|r| r.surface_normals.is_some());
-        let cont = if has_frame {
-            prepared_conts
-                .get(orig_idx)
-                .copied()
-                .unwrap_or(ContinuityOrder::G0)
-        } else {
-            ContinuityOrder::G0
-        };
+        let cont = prepared_conts.get(orig_idx).copied().unwrap_or(ContinuityOrder::G0);
         let sign = prepared_signs.get(orig_idx).copied().unwrap_or(1.0);
-        let inward_tangent_curve = if cont.order() >= 1 {
-            raw_opt.and_then(|raw| build_inward_tangent_curve(&edge, raw, centroid, sign))
-        } else {
-            None
-        };
-        edge_ribbons.push(EdgeRibbonSpec {
-            continuity: cont.to_kernel(),
-            tension: if align { 1.0 } else { 0.85 },
-            inward_tangent_curve,
-            inward_curvature_curve: if cont.order() >= 2 {
-                raw_opt.and_then(build_inward_curvature_curve)
-            } else {
-                None
-            },
-            inward_jerk_curve: if cont.order() >= 3 {
-                raw_opt.and_then(|raw| build_inward_jerk_curve(raw, sign))
-            } else {
-                None
-            },
-        });
+        edge_ribbons.push(build_edge_ribbon_spec(
+            &edge, raw_opt, centroid, cont, sign, align, true,
+        ));
         edges.push(edge);
     }
 
@@ -4687,6 +5259,122 @@ pub fn solve_fill_surface(
     );
     let nurbs = var_surf.to_cad_nurbs();
     (nurbs, Some(ExactSurfaceEval::Variational(var_surf)))
+}
+
+/// Builds or updates a Rational Tensor-Product Bézier Patch (`BezierSurface` + exact clamped NURBS).
+/// When `attach_boundary_edges == false` (default for Freedom Bézier), builds a freeform independent
+/// U×V patch or resizes `custom_surface`; only attaches & fits boundary edges when `attach_boundary_edges == true`!
+#[allow(clippy::too_many_arguments)]
+pub fn solve_bezier_patch_surface(
+    raw_edges: &[SampledCurveWithFrame],
+    attach_boundary_edges: bool,
+    degree_u: u8,
+    degree_v: u8,
+    crown: f32,
+    width: f32,
+    depth: f32,
+    default_plane: (Vec3, Vec3, Vec3),
+    custom_surface: Option<&BezierSurface>,
+) -> (NurbsSurface, Option<ExactSurfaceEval>) {
+    let du = (degree_u as usize).clamp(1, 7);
+    let dv = (degree_v as usize).clamp(1, 7);
+
+    let bz = if let Some(custom) = custom_surface {
+        custom.resize_degrees(du, dv)
+    } else if !attach_boundary_edges || raw_edges.is_empty() {
+        let (orig, ax, ay) = default_plane;
+        BezierSurface::flat_grid(
+            DVec3::from_vec3(orig),
+            DVec3::from_vec3(ax),
+            DVec3::from_vec3(ay),
+            width.abs().max(0.1) as f64,
+            depth.abs().max(0.1) as f64,
+            du,
+            dv,
+            crown as f64,
+        )
+    } else {
+        let mut owned: Vec<SampledCurveWithFrame> = raw_edges.to_vec();
+        if owned.len() == 1 {
+            if let Some(sub) = split_closed_curve_into_edges(&owned[0], Some(4)) {
+                owned = sub;
+            }
+        } else if owned.len() == 2 && is_two_edge_closed_loop(&owned[0], &owned[1]) {
+            let mut quad = Vec::with_capacity(4);
+            for e in &owned {
+                let dense = if e.points.len() < 25 {
+                    e.resample(25)
+                } else {
+                    e.clone()
+                };
+                let mid = dense.points.len() / 2;
+                quad.push(dense.slice_range(0, mid));
+                quad.push(dense.slice_range(mid, dense.points.len() - 1));
+            }
+            owned = quad;
+        }
+        if owned.len() == 1 {
+            // Single open curve: extrude a grid strip along its plane normal/perpendicular
+            let c0 = &owned[0];
+            let p0 = DVec3::from_vec3(c0.start());
+            let p1 = DVec3::from_vec3(c0.end());
+            let dir = (p1 - p0).normalize_or(DVec3::X);
+            let nrm = c0
+                .surface_normals
+                .as_ref()
+                .and_then(|v| v.first().copied())
+                .map(DVec3::from_vec3)
+                .unwrap_or(DVec3::from_vec3(default_plane.1).cross(DVec3::from_vec3(default_plane.2)))
+                .normalize_or(DVec3::Z);
+            let perp = nrm.cross(dir).normalize_or(DVec3::Y) * (depth.abs().max(0.2) as f64);
+            let u0 = ExactNurbsCurve::interpolate_vec3_polyline(&c0.points, 37);
+            let u1_pts: Vec<DVec3> = (0..=24).map(|k| u0.evaluate(k as f64 / 24.0) + perp).collect();
+            let u1 = ExactNurbsCurve::interpolate_polyline(&u1_pts, 25);
+            let v0 = ExactNurbsCurve::from_points(vec![u0.evaluate(0.0), u1.evaluate(0.0)], 1, None);
+            let v1 = ExactNurbsCurve::from_points(vec![u0.evaluate(1.0), u1.evaluate(1.0)], 1, None);
+            BezierSurface::from_boundary_curves(&u0, &u1, &v0, &v1, du, dv, crown as f64)
+        } else if owned.len() == 2 {
+            let ca = owned[0].resample(29);
+            let mut cb = owned[1].resample(29);
+            if should_reverse_curve_pair(&ca, &cb) {
+                cb = cb.reversed();
+            }
+            let u0 = ExactNurbsCurve::interpolate_vec3_polyline(&ca.points, 37);
+            let u1 = ExactNurbsCurve::interpolate_vec3_polyline(&cb.points, 37);
+            let v0 = ExactNurbsCurve::from_points(vec![u0.evaluate(0.0), u1.evaluate(0.0)], 1, None);
+            let v1 = ExactNurbsCurve::from_points(vec![u0.evaluate(1.0), u1.evaluate(1.0)], 1, None);
+            BezierSurface::from_boundary_curves(&u0, &u1, &v0, &v1, du, dv, crown as f64)
+        } else if owned.len() == 3 {
+            let items: Vec<(ExactNurbsCurve, usize)> = owned
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37), i))
+                .collect();
+            let ordered = order_and_orient_edge_loop(items);
+            let u0 = ordered[0].0.clone();
+            let v1 = ordered[1].0.clone();
+            let v0 = ordered[2].0.reversed();
+            let pole = v1.evaluate(1.0).lerp(v0.evaluate(1.0), 0.5);
+            let u1 = ExactNurbsCurve::from_points(vec![pole, pole], 1, None);
+            BezierSurface::from_boundary_curves(&u0, &u1, &v0, &v1, du, dv, crown as f64)
+        } else {
+            let items: Vec<(ExactNurbsCurve, usize)> = owned
+                .iter()
+                .take(4)
+                .enumerate()
+                .map(|(i, c)| (ExactNurbsCurve::interpolate_vec3_polyline(&c.points, 37), i))
+                .collect();
+            let ordered = order_and_orient_edge_loop(items);
+            let u0 = ordered[0].0.clone();
+            let v1 = ordered[1].0.clone();
+            let u1 = ordered[2].0.reversed();
+            let v0 = ordered[3].0.reversed();
+            BezierSurface::from_boundary_curves(&u0, &u1, &v0, &v1, du, dv, crown as f64)
+        }
+    };
+
+    let nurbs = bezier_surface_to_cad_nurbs(&bz);
+    (nurbs, Some(ExactSurfaceEval::Bezier(bz)))
 }
 
 /// Builds an exact double-precision Extrude Surface along `direction` by `distance`.
@@ -5596,11 +6284,12 @@ pub fn stitch_and_heal_cad_surfaces(
     let edge_idx_from_src = |src: &SurfaceEdgeSource| -> Option<usize> {
         match src {
             SurfaceEdgeSource::SurfaceTrimEdge { edge_index, .. } => Some(*edge_index),
+            // Canonical `SurfaceBoundarySide::ALL` = [V0, V1, U0, U1]
             SurfaceEdgeSource::SurfaceBoundary { side, .. } => Some(match side {
                 SurfaceBoundarySide::V0 => 0,
-                SurfaceBoundarySide::U1 => 1,
-                SurfaceBoundarySide::V1 => 2,
-                SurfaceBoundarySide::U0 => 3,
+                SurfaceBoundarySide::V1 => 1,
+                SurfaceBoundarySide::U0 => 2,
+                SurfaceBoundarySide::U1 => 3,
             }),
             SurfaceEdgeSource::SketchCurve { .. } => None,
         }
@@ -6896,5 +7585,798 @@ mod tests {
             0.25,
         );
         assert_mesh_follows_loop(&ss_2, "SuperSurface(2-edge closed 3D loop)");
+    }
+
+    #[test]
+    fn legacy_fill_recipe_deserializes_with_defaults() {
+        let legacy_json = r#"{
+            "Fill": {
+                "edges": [],
+                "guide_rails": [],
+                "guide_rail_influences": [],
+                "guide_points": [],
+                "align": true
+            }
+        }"#;
+        let recipe: SurfaceRecipe =
+            serde_json::from_str(legacy_json).expect("legacy Fill variant should deserialize");
+        match recipe {
+            SurfaceRecipe::Fill {
+                align,
+                degree,
+                nb_pts_on_cur,
+                nb_iter,
+                anisotropy,
+                ..
+            } => {
+                assert!(align);
+                assert_eq!(degree, 3);
+                assert_eq!(nb_pts_on_cur, 24);
+                assert_eq!(nb_iter, 3);
+                assert!(!anisotropy);
+            }
+            other => panic!("expected Fill, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fill_brepfill_follows_2d_square_capsule_and_non_sagging_dome() {
+        let assert_trim_and_mesh_accuracy = |ex: &ExactSurfaceEval, boundary_pts: &[Vec3], label: &str| {
+            let mesh = ex.build_bevy_mesh(2, true);
+            let pos = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .and_then(|a| a.as_float3())
+                .expect("mesh positions");
+            let indices = mesh.indices().expect("mesh indices");
+            assert!(indices.len() >= 30, "{label}: too few triangles");
+            if let ExactSurfaceEval::Variational(var) = ex {
+                let mut max_trim_err = 0.0_f64;
+                for te in var.trim_edges.as_ref().expect("trimmed variational") {
+                    for k in 0..=16 {
+                        let s = k as f64 / 16.0;
+                        let uv = te.curve_uv.evaluate(s);
+                        let ps = var.evaluate(uv.x, uv.y);
+                        let pe = te.curve_3d.evaluate(s);
+                        max_trim_err = max_trim_err.max(ps.dist(pe));
+                    }
+                }
+                assert!(
+                    max_trim_err < 0.02,
+                    "{label}: BRepFill trim boundary drifted by {max_trim_err}"
+                );
+            }
+            let mut max_mesh_dist = 0.0_f32;
+            for &bp in boundary_pts {
+                let d = pos
+                    .iter()
+                    .map(|&p| Vec3::from_array(p).distance(bp))
+                    .fold(f32::INFINITY, f32::min);
+                max_mesh_dist = max_mesh_dist.max(d);
+            }
+            assert!(
+                max_mesh_dist < 0.06,
+                "{label}: mesh vertices deviated from 2D sketch boundary by {max_mesh_dist}"
+            );
+        };
+
+        // 1. 2D planar square in XY (4 separate edges)
+        let sq_edges = vec![
+            SampledCurveWithFrame::from_points(vec![Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0)]),
+            SampledCurveWithFrame::from_points(vec![Vec3::new(1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 0.0)]),
+            SampledCurveWithFrame::from_points(vec![Vec3::new(1.0, 1.0, 0.0), Vec3::new(-1.0, 1.0, 0.0)]),
+            SampledCurveWithFrame::from_points(vec![Vec3::new(-1.0, 1.0, 0.0), Vec3::new(-1.0, -1.0, 0.0)]),
+        ];
+        let sq_pts: Vec<Vec3> = sq_edges.iter().flat_map(|e| e.points.iter().copied()).collect();
+        let (_, sq_ex) = solve_fill_surface(
+            &sq_edges,
+            &[ContinuityOrder::G0; 4],
+            &[1.0; 4],
+            &[],
+            &[],
+            &[],
+            3,
+            24,
+            3,
+            false,
+            true,
+        );
+        let sq_ex = sq_ex.expect("2D square fill surface");
+        assert_trim_and_mesh_accuracy(&sq_ex, &sq_pts, "Fill(2D square)");
+        assert!(sq_ex.eval_pos(0.5, 0.5).z.abs() < 0.05);
+
+        let (_, old_super_ex) = solve_super_surface(
+            &sq_edges,
+            &[ContinuityOrder::G0; 4],
+            &[1.0; 4],
+            &[],
+            &[],
+            &[],
+            true,
+            0.35,
+            0.25,
+        );
+        assert!(old_super_ex.expect("old SuperSurface quad").eval_pos(0.5, 0.5).z.abs() < 0.05);
+
+        // 2. Elongated 2D planar capsule (flat + semicircular endcaps)
+        let r = 0.45_f32;
+        let half_len = 1.6_f32;
+        let mut cap_pts = Vec::new();
+        for i in 0..=16 {
+            let t = i as f32 / 16.0;
+            cap_pts.push(Vec3::new(-half_len + 2.0 * half_len * t, -r, 0.0));
+        }
+        for i in 1..=16 {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 16.0);
+            cap_pts.push(Vec3::new(half_len + r * a.cos(), r * a.sin(), 0.0));
+        }
+        for i in 1..=16 {
+            let t = i as f32 / 16.0;
+            cap_pts.push(Vec3::new(half_len - 2.0 * half_len * t, r, 0.0));
+        }
+        for i in 1..=16 {
+            let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 16.0);
+            cap_pts.push(Vec3::new(-half_len + r * a.cos(), r * a.sin(), 0.0));
+        }
+        let capsule_curve = SampledCurveWithFrame::from_points(cap_pts.clone());
+        let split_capsule =
+            split_closed_curve_into_edges(&capsule_curve, None).expect("capsule split into G1 pieces");
+        assert_eq!(split_capsule.len(), 4);
+        for aniso in [false, true] {
+            let (_, cap_ex) = solve_fill_surface(
+                &[capsule_curve.clone()],
+                &[ContinuityOrder::G0],
+                &[1.0],
+                &[],
+                &[],
+                &[],
+                3,
+                24,
+                3,
+                aniso,
+                true,
+            );
+            assert_trim_and_mesh_accuracy(
+                cap_ex.as_ref().expect("capsule fill surface"),
+                &cap_pts,
+                &format!("Fill(2D capsule, aniso={aniso})"),
+            );
+        }
+
+        // 3. Dome boundary + single guide rail: verify ZERO concave sag away from the guide rail!
+        let n_circ = 65usize;
+        let rad = 1.5_f32;
+        let circ_pts: Vec<Vec3> = (0..n_circ)
+            .map(|i| {
+                let a = std::f32::consts::TAU * (i as f32 / (n_circ - 1) as f32);
+                Vec3::new(rad * a.cos(), rad * a.sin(), 0.0)
+            })
+            .collect();
+        let circle = SampledCurveWithFrame::from_points(circ_pts.clone());
+        let rail_pts: Vec<Vec3> = (0..=24)
+            .map(|i| {
+                let a = std::f32::consts::PI * (1.0 - i as f32 / 24.0);
+                Vec3::new(rad * a.cos(), 0.0, 1.2 * a.sin())
+            })
+            .collect();
+        let rail = SampledCurveWithFrame::from_points(rail_pts);
+        let (_, dome_ex) = solve_fill_surface(
+            &[circle],
+            &[ContinuityOrder::G0],
+            &[1.0],
+            &[rail],
+            &[1.0],
+            &[],
+            3,
+            24,
+            3,
+            false,
+            true,
+        );
+        let dome_ex = dome_ex.expect("guided dome fill surface");
+        assert_trim_and_mesh_accuracy(&dome_ex, &circ_pts, "Fill(guided dome)");
+        let dome_mesh = dome_ex.build_bevy_mesh(2, true);
+        let dome_pos = dome_mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("dome mesh positions");
+        let apex_z = dome_pos.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(apex_z > 0.95, "guided dome apex collapsed: z={apex_z}");
+        // Sample off the guide rail around (x in [-0.35, 0.35], y in [0.55, 0.95]) where membrane sag used to collapse z near 0
+        let off_rail_zs: Vec<f32> = dome_pos
+            .iter()
+            .filter(|p| p[0].abs() < 0.35 && p[1] > 0.55 && p[1] < 0.95)
+            .map(|p| p[2])
+            .collect();
+        assert!(!off_rail_zs.is_empty(), "expected mesh samples off guide rail");
+        let mean_off_rail_z = off_rail_zs.iter().sum::<f32>() / (off_rail_zs.len() as f32);
+        assert!(
+            mean_off_rail_z > 0.45,
+            "surface sagged excessively off guide rail: mean z={mean_off_rail_z}"
+        );
+    }
+
+    #[test]
+    fn gordon_grid_shapes_dome_half_dome_capsule_square_and_network() {
+        // 1. 2-edge closed Dome (circle equator + orthogonal meridian arch) with DomeCap mode
+        let rad = 1.4_f32;
+        let eq_pts: Vec<Vec3> = (0..65)
+            .map(|i| {
+                let a = std::f32::consts::TAU * (i as f32 / 64.0);
+                Vec3::new(rad * a.cos(), rad * a.sin(), 0.0)
+            })
+            .collect();
+        let eq_loop = SampledCurveWithFrame::from_points(eq_pts);
+        let arch_pts: Vec<Vec3> = (0..=32)
+            .map(|i| {
+                let a = std::f32::consts::PI * (1.0 - i as f32 / 32.0);
+                Vec3::new(rad * a.cos(), 0.0, rad * a.sin())
+            })
+            .collect();
+        let arch = SampledCurveWithFrame::from_points(arch_pts);
+        let dome_opts = GordonGridOptions {
+            network_mode: GordonNetworkMode::DomeCap,
+            crown: rad as f64,
+            ..Default::default()
+        };
+        let (_, dome_ex, _) = solve_grid_surface_with_options(
+            &[eq_loop],
+            &[arch],
+            &[ContinuityOrder::G1; 2],
+            &[1.0; 2],
+            &[],
+            &[],
+            &[],
+            true,
+            &dome_opts,
+        );
+        let dome_ex = dome_ex.expect("dome Gordon grid");
+        let dome_mesh = dome_ex.build_bevy_mesh(2, true);
+        let dome_pos = dome_mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("dome vertices");
+        let max_z = dome_pos.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_z > 1.1 && max_z < 1.85,
+            "dome apex out of expected smooth range: max_z={max_z}"
+        );
+
+        // 2. 3-edge Half-Dome (diameter along X + XY semicircle + crown)
+        let diam = SampledCurveWithFrame::from_points(vec![
+            Vec3::new(-rad, 0.0, 0.0),
+            Vec3::new(rad, 0.0, 0.0),
+        ]);
+        let hemi_arc_pts: Vec<Vec3> = (0..=32)
+            .map(|i| {
+                let a = std::f32::consts::PI * (i as f32 / 32.0);
+                Vec3::new(rad * a.cos(), rad * a.sin(), 0.0)
+            })
+            .collect();
+        let hemi_arc = SampledCurveWithFrame::from_points(hemi_arc_pts);
+        let half_arch_pts: Vec<Vec3> = (0..=16)
+            .map(|i| {
+                let a = std::f32::consts::FRAC_PI_2 * (i as f32 / 16.0);
+                Vec3::new(0.0, rad * a.cos(), rad * 0.8 * a.sin())
+            })
+            .collect();
+        let half_arch = SampledCurveWithFrame::from_points(half_arch_pts);
+        let (_, half_ex, _) = solve_grid_surface_with_options(
+            &[diam, hemi_arc],
+            &[half_arch],
+            &[ContinuityOrder::G0; 3],
+            &[1.0; 3],
+            &[],
+            &[],
+            &[],
+            true,
+            &dome_opts,
+        );
+        let half_ex = half_ex.expect("half-dome Gordon grid");
+        let half_mesh = half_ex.build_bevy_mesh(2, true);
+        assert!(half_mesh.count_vertices() >= 40 && half_mesh.indices().unwrap().len() >= 30);
+
+        // 3. Single closed 2D Square & Capsule with DomeCap + Crown
+        let sq_loop = SampledCurveWithFrame::from_points(vec![
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+            Vec3::new(-1.0, -1.0, 0.0),
+        ]);
+        let pillow_opts = GordonGridOptions {
+            network_mode: GordonNetworkMode::DomeCap,
+            crown: 0.75,
+            ..Default::default()
+        };
+        let (_, sq_pillow, _) = solve_grid_surface_with_options(
+            &[sq_loop],
+            &[],
+            &[ContinuityOrder::G0],
+            &[1.0],
+            &[],
+            &[],
+            &[],
+            true,
+            &pillow_opts,
+        );
+        let sq_mesh = sq_pillow.expect("square pillow").build_bevy_mesh(2, true);
+        let sq_max_z = sq_mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .unwrap()
+            .iter()
+            .map(|p| p[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(sq_max_z > 0.5 && sq_max_z < 1.05, "square crown unexpected: {sq_max_z}");
+
+        // 4. Explicit Image-1 M x N Network (3 U-Curves x 3 V-Curves) returning Sf, Sg, T & 9 intersections
+        let z_dome = |x: f32, y: f32| -> f32 { 0.75 - 0.14 * (x * x + 0.8 * y * y) };
+        let ys = [-1.2_f32, 0.0, 1.2];
+        let xs = [-1.4_f32, 0.0, 1.4];
+        let u_edges: Vec<SampledCurveWithFrame> = ys
+            .iter()
+            .map(|&y| {
+                let pts = (0..=24)
+                    .map(|k| {
+                        let x = -1.4 + 2.8 * (k as f32 / 24.0);
+                        Vec3::new(x, y, z_dome(x, y))
+                    })
+                    .collect();
+                SampledCurveWithFrame::from_points(pts)
+            })
+            .collect();
+        let v_edges: Vec<SampledCurveWithFrame> = xs
+            .iter()
+            .map(|&x| {
+                let pts = (0..=24)
+                    .map(|k| {
+                        let y = -1.2 + 2.4 * (k as f32 / 24.0);
+                        Vec3::new(x, y, z_dome(x, y))
+                    })
+                    .collect();
+                SampledCurveWithFrame::from_points(pts)
+            })
+            .collect();
+        let net_opts = GordonGridOptions {
+            network_mode: GordonNetworkMode::UvNetwork,
+            loft_style: GordonLoftStyle::SmoothCubic,
+            param_mode: GordonParamMode::Intersection,
+            ..Default::default()
+        };
+        let (_, net_ex, net_res) = solve_grid_surface_with_options(
+            &u_edges,
+            &v_edges,
+            &[ContinuityOrder::G1; 6],
+            &[1.0; 6],
+            &[],
+            &[],
+            &[],
+            true,
+            &net_opts,
+        );
+        let net_ex = net_ex.expect("explicit 3x3 Gordon network surface");
+        let res = net_res.expect("Image-1 Sf+Sg-T decomposition");
+        assert_eq!(res.intersections.len(), 9);
+        for u in [0.2_f64, 0.5, 0.8] {
+            for v in [0.2_f64, 0.5, 0.8] {
+                let s_val = res.surface.evaluate(u, v);
+                let decomp = res.sf.evaluate(u, v) + res.sg.evaluate(u, v) - res.t.evaluate(u, v);
+                assert!(
+                    s_val.dist(decomp) < 1e-4,
+                    "Sf+Sg-T mismatch at ({u},{v}): {}",
+                    s_val.dist(decomp)
+                );
+            }
+        }
+        assert!(net_ex.eval_pos(0.5, 0.5).distance(DVec3::new(0.0, 0.0, 0.75)) < 0.05);
+    }
+
+    #[test]
+    fn bezier_patch_surface_creation_slicing_and_step_export() {
+        // 1. Flat/crowned grid + degree resize + exact De Casteljau slice
+        let bz = BezierSurface::flat_grid(
+            DVec3::ZERO,
+            DVec3::X,
+            DVec3::Y,
+            2.4,
+            2.0,
+            3,
+            3,
+            0.8,
+        );
+        let p_mid = bz.evaluate(0.55, 0.45);
+        let bz_hi = bz.resize_degrees(4, 5);
+        let p_hi = bz_hi.evaluate(0.55, 0.45);
+        assert!(p_mid.dist(p_hi) < 1e-6, "degree elevation changed point");
+
+        let slice = bz.de_casteljau_slice(0.55, 0.45);
+        assert_eq!(slice.blue_poly.len(), 4);
+        assert!(slice.black_curve.len() >= 17);
+        assert!(slice.eval_point.dist(p_mid) < 1e-8);
+        assert_eq!(slice.red_v_isoparms.len(), 4);
+
+        // 2. From 4 curved 3D boundaries + NURBS conversion + STEP AP214 export
+        let e_u0 = SampledCurveWithFrame::from_points(vec![
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.3),
+            Vec3::new(1.0, -1.0, 0.0),
+        ]);
+        let e_v1 = SampledCurveWithFrame::from_points(vec![
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.4),
+            Vec3::new(1.0, 1.0, 0.0),
+        ]);
+        let e_u1 = SampledCurveWithFrame::from_points(vec![
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.2),
+            Vec3::new(-1.0, 1.0, 0.0),
+        ]);
+        let e_v0 = SampledCurveWithFrame::from_points(vec![
+            Vec3::new(-1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.4),
+            Vec3::new(-1.0, -1.0, 0.0),
+        ]);
+        // 2. Unattached default (`attach_boundary_edges == false`): ignores edges and preserves independent U x V counts
+        let (free_nurbs, free_exact) = solve_bezier_patch_surface(
+            &[e_u0.clone(), e_v1.clone(), e_u1.clone(), e_v0.clone()],
+            false,
+            2,
+            4,
+            0.25,
+            2.2,
+            2.2,
+            (Vec3::ZERO, Vec3::X, Vec3::Y),
+            None,
+        );
+        assert_eq!((free_nurbs.num_u(), free_nurbs.num_v()), (3, 5));
+        assert!(free_exact.is_some());
+
+        // 3. Explicit boundary-attached mode (`attach_boundary_edges == true`): follows curved 3D edges accurately
+        let (bz_nurbs, bz_exact) = solve_bezier_patch_surface(
+            &[e_u0, e_v1, e_u1, e_v0],
+            true,
+            3,
+            3,
+            0.25,
+            2.2,
+            2.2,
+            (Vec3::ZERO, Vec3::X, Vec3::Y),
+            None,
+        );
+        let bz_exact = bz_exact.expect("exact Bezier patch");
+        assert!(bz_exact.eval_pos(0.0, 0.0).distance(DVec3::new(-1.0, -1.0, 0.0)) < 1e-3);
+        assert!(bz_exact.eval_pos(1.0, 1.0).distance(DVec3::new(1.0, 1.0, 0.0)) < 1e-3);
+        assert!(bz_exact.eval_pos(0.5, 0.5).z > 0.35);
+
+        let mesh = bz_exact.build_bevy_mesh(2, true);
+        assert!(mesh.count_vertices() > 30 && mesh.indices().unwrap().len() >= 30);
+
+        let step = export_exact_surfaces_to_step_ap214(
+            &[("GoldBezierPatch".to_owned(), &bz_nurbs, Some(&bz_exact))],
+            StepExportUnit::Millimeters,
+            "BezierModel",
+        );
+        assert!(step.contains("ISO-10303-21;"));
+        assert!(step.contains("B_SPLINE_SURFACE_WITH_KNOTS"));
+        assert!(step.contains("END-ISO-10303-21;"));
+    }
+
+    #[test]
+    fn solidcraft_loft_multi_rail_1_2_3_rails_and_closed_sections() {
+        let make_circle_sec = |z: f32, r: f32| -> SampledCurveWithFrame {
+            let pts: Vec<Vec3> = (0..=48)
+                .map(|i| {
+                    let a = std::f32::consts::TAU * (i as f32 / 48.0);
+                    Vec3::new(r * a.cos(), r * a.sin(), z)
+                })
+                .collect();
+            SampledCurveWithFrame::from_points(pts)
+        };
+        let sec0 = make_circle_sec(0.0, 1.0);
+        let sec1 = make_circle_sec(1.5, 1.4);
+        let sec2 = make_circle_sec(3.0, 0.9);
+
+        let make_rail = |theta: f32, bulge: f32| -> SampledCurveWithFrame {
+            let pts: Vec<Vec3> = (0..=24)
+                .map(|i| {
+                    let t = i as f32 / 24.0;
+                    let r = 1.0 + 0.4 * (t * std::f32::consts::PI).sin() + bulge * (t * std::f32::consts::PI).sin();
+                    Vec3::new(r * theta.cos(), r * theta.sin(), t * 3.0)
+                })
+                .collect();
+            SampledCurveWithFrame::from_points(pts)
+        };
+
+        let r1 = make_rail(0.0, 0.35);
+        let r2 = make_rail(std::f32::consts::PI, 0.35);
+        let r3 = make_rail(std::f32::consts::FRAC_PI_2, 0.5);
+
+        for rails in [vec![r1.clone()], vec![r1.clone(), r2.clone()], vec![r1, r2, r3]] {
+            let n_rails = rails.len();
+            let (nurbs, exact) = solve_multisection_loft_surface(
+                &[sec0.clone(), sec1.clone(), sec2.clone()],
+                &[ContinuityOrder::G1; 3],
+                &[1.0; 3],
+                &rails,
+                &vec![1.0; n_rails],
+                &[],
+                false,
+                true,
+                false,
+            );
+            assert!(exact.is_some());
+            assert!(nurbs.control_points.iter().flatten().all(|c| c[0].is_finite() && c[2].is_finite()));
+            let p_mid = nurbs.evaluate_pos(0.5, 0.5);
+            assert!(p_mid.z > 0.8 && p_mid.z < 2.2, "SolidCraft loft {n_rails}-rail midpoint z off: {p_mid}");
+        }
+    }
+
+    #[test]
+    fn freedom_nurbs_and_bezier_crease_weights_and_hard_seam() {
+        let mut sd = CadSurfaceData::new(
+            NurbsSurface::default_patch(2.0, 2.0),
+            SurfaceRecipe::FreedomNurbs {
+                boundary_lock: false,
+                tangent_ring_lock: false,
+                vertex_creases: vec![((1, 1), 1.0)],
+                edge_creases: vec![((2, 1, 2, 2), 0.5)],
+            },
+        );
+        sd.apply_freedom_creases();
+        assert!(
+            sd.nurbs.control_points[1][1][3] > 40.0,
+            "sharp crease 1.0 must strongly elevate CV weight: {}",
+            sd.nurbs.control_points[1][1][3]
+        );
+        assert!(sd.nurbs.control_points[2][1][3] > 5.0 && sd.nurbs.control_points[2][1][3] < 20.0);
+        assert!((sd.nurbs.control_points[0][0][3] - 1.0).abs() < 1e-4);
+        assert!(sd.nurbs.insert_knot_u(0.5));
+    }
+
+    #[test]
+    fn stitch_and_heal_matches_canonical_v0_v1_u0_u1_sides() {
+        let mk_patch = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32| -> CadSurfaceData {
+            let e_u0 = SampledCurveWithFrame::from_points(vec![Vec3::new(x0, y0, z), Vec3::new(x1, y0, z)]);
+            let e_v1 = SampledCurveWithFrame::from_points(vec![Vec3::new(x1, y0, z), Vec3::new(x1, y1, z)]);
+            let e_u1 = SampledCurveWithFrame::from_points(vec![Vec3::new(x1, y1, z), Vec3::new(x0, y1, z)]);
+            let e_v0 = SampledCurveWithFrame::from_points(vec![Vec3::new(x0, y1, z), Vec3::new(x0, y0, z)]);
+            let (nurbs, exact) = solve_bezier_patch_surface(
+                &[e_u0, e_v1, e_u1, e_v0],
+                true,
+                3,
+                3,
+                0.0,
+                2.0,
+                2.0,
+                (Vec3::ZERO, Vec3::X, Vec3::Y),
+                None,
+            );
+            CadSurfaceData::new_exact(
+                nurbs,
+                exact,
+                SurfaceRecipe::FreedomNurbs {
+                    boundary_lock: false,
+                    tangent_ring_lock: false,
+                    vertex_creases: Vec::new(),
+                    edge_creases: Vec::new(),
+                },
+            )
+        };
+
+        let mut sd_a = mk_patch(0.0, 1.0, 0.0, 1.0, 0.0);
+        let mut sd_b = mk_patch(1.12, 2.12, 0.0, 1.0, 0.08);
+        let (_pts, gap) = stitch_and_heal_cad_surfaces(
+            &mut sd_a,
+            &Transform::IDENTITY,
+            &SurfaceEdgeSource::SurfaceBoundary {
+                surface_order: 1,
+                side: SurfaceBoundarySide::U1,
+            },
+            &mut sd_b,
+            &Transform::IDENTITY,
+            &SurfaceEdgeSource::SurfaceBoundary {
+                surface_order: 2,
+                side: SurfaceBoundarySide::U0,
+            },
+            true,
+        )
+        .expect("stitch U1 <-> U0 should succeed");
+        assert!(gap > 0.1);
+        let a_u1_mid = sd_a.nurbs.evaluate_pos(1.0, 0.5);
+        let b_u0_mid = sd_b.nurbs.evaluate_pos(0.0, 0.5);
+        assert!(
+            a_u1_mid.distance(b_u0_mid) < 0.02,
+            "stitched seam gap remained too large: {} ({a_u1_mid} vs {b_u0_mid})",
+            a_u1_mid.distance(b_u0_mid)
+        );
+    }
+
+    #[test]
+    fn curve_on_surface_and_datum_work_across_all_surface_types() {
+        let e_a = SampledCurveWithFrame::from_points(vec![Vec3::new(-1.0, -1.0, 0.0), Vec3::new(-1.0, 1.0, 0.0)]);
+        let e_b = SampledCurveWithFrame::from_points(vec![Vec3::new(1.0, -1.0, 0.4), Vec3::new(1.0, 1.0, 0.4)]);
+        let (ex_nurbs, ex_exact) = solve_extrude_surface(&e_a, Vec3::X, 2.0, 0.0, 0.0, 0.25);
+        let (bl_nurbs, bl_exact) = solve_blend_surface(
+            &e_a,
+            &e_b,
+            ContinuityOrder::G1,
+            ContinuityOrder::G1,
+            1.0,
+            1.0,
+            true,
+            [1.0, 1.0],
+        );
+        let (_, bz_exact) = solve_bezier_patch_surface(
+            &[],
+            false,
+            3,
+            3,
+            0.3,
+            2.0,
+            2.0,
+            (Vec3::ZERO, Vec3::X, Vec3::Y),
+            None,
+        );
+        let bz_nurbs = match bz_exact {
+            Some(ExactSurfaceEval::Bezier(ref bz)) => bezier_surface_to_cad_nurbs(bz),
+            _ => panic!("expected bezier exact"),
+        };
+
+        let mk_edge = |seg_id: u64, lbl: &str| SurfaceEdgeBinding {
+            source: SurfaceEdgeSource::SketchCurve {
+                sketch_order: 1,
+                target: SketchCurveTarget::Segment(seg_id),
+            },
+            display_label: lbl.to_owned(),
+            ..Default::default()
+        };
+
+        for sd in [
+            CadSurfaceData::new_exact(
+                ex_nurbs,
+                ex_exact,
+                SurfaceRecipe::Extrude {
+                    profile: mk_edge(1, "e_a"),
+                    direction: [1.0, 0.0, 0.0],
+                    distance: 2.0,
+                    draft_deg: 0.0,
+                    twist_deg: 0.0,
+                    crown: 0.25,
+                },
+            ),
+            CadSurfaceData::new_exact(
+                bl_nurbs,
+                bl_exact,
+                SurfaceRecipe::Blend {
+                    edge_a: mk_edge(1, "e_a"),
+                    edge_b: mk_edge(2, "e_b"),
+                    align: true,
+                    tension: 1.0,
+                    bulge: 1.0,
+                },
+            ),
+            CadSurfaceData::new_exact(
+                bz_nurbs,
+                bz_exact,
+                SurfaceRecipe::BezierPatch {
+                    edges: Vec::new(),
+                    attach_boundary_edges: false,
+                    degree_u: 3,
+                    degree_v: 3,
+                    crown: 0.3,
+                    width: 2.0,
+                    depth: 2.0,
+                    eval_u: 0.5,
+                    eval_v: 0.5,
+                    show_control_cage: true,
+                    show_de_casteljau: true,
+                    vertex_creases: Vec::new(),
+                    edge_creases: Vec::new(),
+                    custom_surface: None,
+                },
+            ),
+        ] {
+            let (uv, pos, _, dist) = sd.closest_uv_world(Vec3::new(0.2, 0.2, 0.5), &Transform::IDENTITY);
+            assert!(dist < 2.0 && pos.is_finite());
+            let (iso_pts, iso_nrms, _) = sd.extract_isoparm_world(true, uv.x, uv, &Transform::IDENTITY, 24);
+            assert!(iso_pts.len() >= 12 && iso_nrms.len() == iso_pts.len());
+            let xsect = intersect_cad_surface_with_plane(&sd, &Transform::IDENTITY, Vec3::ZERO, Vec3::X);
+            assert!(!xsect.is_empty(), "datum plane X=0 intersection failed for {}", sd.recipe.kind_label());
+        }
+    }
+
+    #[test]
+    fn multisection_loft_closed_circles_curvilines_and_rail_ring_tracking() {
+        // 1. Exact closed polylines where last point == first point (chord_len == 0.0!)
+        let mk_exact_closed_circle = |z: f32, r: f32| -> SampledCurveWithFrame {
+            let mut pts: Vec<Vec3> = (0..64)
+                .map(|i| {
+                    let th = std::f32::consts::TAU * (i as f32 / 64.0);
+                    Vec3::new(r * th.cos(), r * th.sin(), z)
+                })
+                .collect();
+            pts.push(pts[0]); // exact duplicate seam like cad_sketch Circle & closed curviline
+            SampledCurveWithFrame::from_points(pts)
+        };
+        let c0 = mk_exact_closed_circle(0.0, 1.0);
+        let c1 = mk_exact_closed_circle(1.5, 1.6);
+        let c2 = mk_exact_closed_circle(3.0, 0.8);
+
+        let (nurbs_c, _) = solve_multisection_loft_surface(
+            &[c0.clone(), c1.clone(), c2.clone()],
+            &[ContinuityOrder::G0; 3],
+            &[1.0; 3],
+            &[],
+            &[],
+            &[],
+            false,
+            true,
+            false,
+        );
+        let p_mid_seam0 = nurbs_c.evaluate_pos(0.0, 0.5);
+        let p_mid_seam1 = nurbs_c.evaluate_pos(1.0, 0.5);
+        let p_mid_opp = nurbs_c.evaluate_pos(0.5, 0.5);
+        assert!(
+            p_mid_seam0.distance(p_mid_seam1) < 0.05,
+            "closed circle loft seam did not stay closed: {p_mid_seam0} vs {p_mid_seam1}"
+        );
+        assert!(
+            p_mid_seam0.distance(p_mid_opp) > 1.5,
+            "closed circle loft collapsed instead of spanning diameter: {p_mid_seam0} vs {p_mid_opp}"
+        );
+
+        // 2. Open arch rings picked out-of-order ([left, right, middle]) with 2 guide rails:
+        //    surface must track rings monotonically along rails with ZERO folding or overshoot!
+        let mk_arch = |x: f32, h: f32| -> SampledCurveWithFrame {
+            let pts: Vec<Vec3> = (0..=24)
+                .map(|i| {
+                    let t = i as f32 / 24.0;
+                    let y = -1.0 + 2.0 * t;
+                    let z = h * (std::f32::consts::PI * t).sin();
+                    Vec3::new(x, y, z)
+                })
+                .collect();
+            SampledCurveWithFrame::from_points(pts)
+        };
+        let r_left = mk_arch(0.0, 0.5);
+        let r_mid = mk_arch(2.0, 1.8);
+        let r_right = mk_arch(4.0, 0.7);
+        let rail_y_neg = SampledCurveWithFrame::from_points(
+            (0..=24).map(|i| Vec3::new(4.0 * (i as f32 / 24.0), -1.0, 0.0)).collect(),
+        );
+        let rail_y_pos = SampledCurveWithFrame::from_points(
+            (0..=24).map(|i| Vec3::new(4.0 * (i as f32 / 24.0), 1.0, 0.0)).collect(),
+        );
+        let (nurbs_o, _) = solve_multisection_loft_surface(
+            &[r_left, r_right, r_mid],
+            &[ContinuityOrder::G0; 3],
+            &[1.0; 3],
+            &[rail_y_neg, rail_y_pos],
+            &[1.0, 1.0],
+            &[],
+            false,
+            true,
+            false,
+        );
+        for iu in 0..=8 {
+            for iv in 0..=16 {
+                let p = nurbs_o.evaluate_pos(iu as f32 / 8.0, iv as f32 / 16.0);
+                assert!(
+                    p.x >= -0.05 && p.x <= 4.05 && p.z >= -0.05 && p.z <= 1.85,
+                    "loft with rails folded/overshot bounds at ({iu},{iv}): {p}"
+                );
+            }
+        }
+        // Check ring X increases strictly monotonically along V (never lost track & doubled back!)
+        let mut prev_x = -1.0_f32;
+        for iv in 0..=16 {
+            let p = nurbs_o.evaluate_pos(0.5, iv as f32 / 16.0);
+            assert!(
+                p.x + 1e-3 >= prev_x,
+                "loft doubled back along V at step {iv}: prev_x={prev_x}, cur_x={}",
+                p.x
+            );
+            prev_x = p.x;
+        }
     }
 }

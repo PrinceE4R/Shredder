@@ -20,8 +20,8 @@ use crate::cad_sketch::SketchData;
 use crate::cad_surface::{CadSurfaceData, SurfaceRecipe};
 use crate::cad_io::{EmbeddedTextureData, ImportedMeshPayload};
 use crate::cad_tools::{
-    ActiveToolState, CapturedImportedMesh, CapturedReferenceImage, HistoryNodeCategory,
-    PendingProjectLoad, SceneHistory, format_bytes_compact,
+    ActiveToolState, BottomToolMode, CapturedImportedMesh, CapturedReferenceImage,
+    HistoryNodeCategory, PendingProjectLoad, SceneHistory, format_bytes_compact,
 };
 use crate::cad_tools_ui::{
     render_bottom_tool_bar, render_inline_constraint_editor, render_right_tool_card,
@@ -71,7 +71,14 @@ impl Plugin for ShredderAppUiPlugin {
         app.init_resource::<WindowChromeState>()
             .init_resource::<ProjectDialogChannel>()
             .add_systems(Startup, setup_brand_textures)
-            .add_systems(Update, handle_borderless_window_resize);
+            .add_systems(
+                Update,
+                (
+                    handle_borderless_window_resize,
+                    update_project_dirty_system,
+                    handle_window_close_requests_system.after(update_project_dirty_system),
+                ),
+            );
     }
 }
 
@@ -96,6 +103,14 @@ pub enum ColorPickerTarget {
     None,
     ObjectEdge(Entity),
     ObjectVertex(Entity),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnsavedConfirmPurpose {
+    CloseApp,
+    OpenProjectDialog,
+    OpenProjectPath(PathBuf),
+    NewScene,
 }
 
 #[derive(Resource)]
@@ -153,7 +168,9 @@ pub struct WindowChromeState {
     pub last_win11_rounded_state: Option<bool>,
     pub project_dirty: bool,
     pub close_confirm_open: bool,
-    pub close_after_save: bool,
+    pub unsaved_purpose: Option<UnsavedConfirmPurpose>,
+    pub pending_after_save: Option<UnsavedConfirmPurpose>,
+    pub bypass_dirty_on_next_open: bool,
     pub last_clean_scene_sig: Option<u64>,
     pub toasts: ShredderToastQueue,
 }
@@ -214,7 +231,9 @@ impl Default for WindowChromeState {
             last_win11_rounded_state: None,
             project_dirty: false,
             close_confirm_open: false,
-            close_after_save: false,
+            unsaved_purpose: None,
+            pending_after_save: None,
+            bypass_dirty_on_next_open: false,
             last_clean_scene_sig: None,
             toasts: ShredderToastQueue::default(),
         }
@@ -403,12 +422,320 @@ pub struct HdriUiParams<'w> {
     toasts: Option<ResMut<'w, HdriToastQueue>>,
 }
 
+#[cfg(target_os = "windows")]
+fn restore_and_focus_native_window(window_title: &str) {
+    const SW_RESTORE: i32 = 9;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    let wide: Vec<u16> = window_title
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Win32 FFI calls with valid null-terminated UTF-16 window title.
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd != 0 {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+fn open_unsaved_confirm(chrome: &mut WindowChromeState, purpose: UnsavedConfirmPurpose) {
+    chrome.unsaved_purpose = Some(purpose);
+    chrome.close_confirm_open = true;
+    chrome.pending_after_save = None;
+}
+
+fn hash_sketch_for_dirty<H: std::hash::Hasher>(sk: &SketchData, h: &mut H) {
+    use std::hash::Hash;
+    sk.points.len().hash(h);
+    for p in &sk.points {
+        p[0].to_bits().hash(h);
+        p[1].to_bits().hash(h);
+        p[2].to_bits().hash(h);
+    }
+    sk.segments.len().hash(h);
+    for seg in &sk.segments {
+        seg.id.hash(h);
+        (seg.kind as u8).hash(h);
+        seg.closed.hash(h);
+        seg.is_construction.hash(h);
+        seg.point_indices.hash(h);
+    }
+    sk.chains.len().hash(h);
+    sk.splits.len().hash(h);
+    sk.blends.len().hash(h);
+    sk.constraints.len().hash(h);
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
-pub struct AppUiMiscParams<'w, 's> {
+pub struct DirtyTrackParams<'w, 's> {
+    chrome: ResMut<'w, WindowChromeState>,
+    tool: Option<Res<'w, ActiveToolState>>,
+    surface_wb: Option<Res<'w, SurfaceWorkbenchState>>,
+    history: Option<Res<'w, SceneHistory>>,
+    load_queue: Option<Res<'w, PendingProjectLoad>>,
+    cad_objects: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static CadSceneObject,
+            Option<&'static SketchData>,
+            Option<&'static DatumPlaneData>,
+            Option<&'static CadSurfaceData>,
+        ),
+    >,
+    setup_imgs: Query<'w, 's, (Entity, &'static ReferenceImageData)>,
+    setup_meshes: Query<'w, 's, (Entity, &'static ImportedMeshData), Without<ReferenceImageData>>,
+}
+
+/// Continuously tracks whether scene geometry, properties, Setup items, active drafts,
+/// or history differ from the clean loaded/saved baseline. Runs in `Update` BEFORE
+/// `handle_window_close_requests_system` so taskbar/OS closes never miss unsaved work.
+fn update_project_dirty_system(mut p: DirtyTrackParams) {
+    use std::hash::{Hash, Hasher};
+
+    let load_pending = p
+        .load_queue
+        .as_ref()
+        .is_some_and(|lq| lq.replace_scene)
+        || p.history
+            .as_ref()
+            .is_some_and(|h| h.pending_setup_restore.is_some());
+    if load_pending {
+        return;
+    }
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let active_sk_draft = p.tool.as_deref().and_then(|t| t.sketch_draft.as_ref());
+    let active_pl_draft = p.tool.as_deref().and_then(|t| t.plane_draft.as_ref());
+
+    let mut obj_rows: Vec<(u64, Entity, &CadSceneObject, Option<&SketchData>, Option<&DatumPlaneData>, Option<&CadSurfaceData>)> =
+        p.cad_objects
+            .iter()
+            .map(|(e, o, sk, pl, sd)| (o.created_order, e, o, sk, pl, sd))
+            .collect();
+    obj_rows.sort_by_key(|(ord, _, o, _, _, _)| (*ord, o.name.clone()));
+    for (ord, e, o, sk, pl, sd) in obj_rows {
+        ord.hash(&mut h);
+        o.name.hash(&mut h);
+        o.visible.hash(&mut h);
+        o.selectable.hash(&mut h);
+        o.material_override.map(|m| m as u8).hash(&mut h);
+        o.edge_color_override.hash(&mut h);
+        o.edge_width_override.map(f32::to_bits).hash(&mut h);
+        o.vertex_color_override.hash(&mut h);
+        o.vertex_radius_override.map(f32::to_bits).hash(&mut h);
+        if let Some(d) = active_sk_draft.filter(|d| d.editing_entity == Some(e)) {
+            hash_sketch_for_dirty(&d.data, &mut h);
+        } else if let Some(s) = sk {
+            hash_sketch_for_dirty(s, &mut h);
+        }
+        if let Some(pd) = active_pl_draft.filter(|pd| pd.editing_entity == Some(e)) {
+            pd.data.uid.hash(&mut h);
+            for v in pd.data.offset_local {
+                v.to_bits().hash(&mut h);
+            }
+            for v in pd.data.rotation_deg {
+                v.to_bits().hash(&mut h);
+            }
+            pd.data.flip_normal.hash(&mut h);
+            pd.data.size[0].to_bits().hash(&mut h);
+            pd.data.size[1].to_bits().hash(&mut h);
+        } else if let Some(pl) = pl {
+            pl.uid.hash(&mut h);
+            for v in pl.offset_local {
+                v.to_bits().hash(&mut h);
+            }
+            for v in pl.rotation_deg {
+                v.to_bits().hash(&mut h);
+            }
+            pl.flip_normal.hash(&mut h);
+            pl.size[0].to_bits().hash(&mut h);
+            pl.size[1].to_bits().hash(&mut h);
+        }
+        if let Some(s) = sd {
+            s.revision.hash(&mut h);
+            s.auto_smooth.hash(&mut h);
+            s.tessellation_quality.hash(&mut h);
+        }
+    }
+    if let Some(d) = active_sk_draft.filter(|d| d.editing_entity.is_none() && !d.data.is_empty()) {
+        hash_sketch_for_dirty(&d.data, &mut h);
+    }
+    if let Some(pd) = active_pl_draft.filter(|pd| pd.editing_entity.is_none()) {
+        pd.data.uid.hash(&mut h);
+        pd.data.size[0].to_bits().hash(&mut h);
+        pd.data.size[1].to_bits().hash(&mut h);
+    }
+    if p.surface_wb.as_ref().is_some_and(|wb| wb.freedom_edit.is_some()) {
+        1u8.hash(&mut h);
+    }
+
+    let mut setup_sig: Vec<(u64, [u32; 9])> = Vec::new();
+    for (e, img) in p.setup_imgs.iter() {
+        setup_sig.push((
+            e.to_bits(),
+            [
+                img.width_m.to_bits(),
+                img.height_m.to_bits(),
+                img.opacity.to_bits(),
+                img.position[0].to_bits(),
+                img.position[1].to_bits(),
+                img.position[2].to_bits(),
+                img.rotation_deg[0].to_bits(),
+                img.rotation_deg[1].to_bits(),
+                img.scale.to_bits(),
+            ],
+        ));
+    }
+    for (e, im) in p.setup_meshes.iter() {
+        setup_sig.push((
+            e.to_bits(),
+            [
+                im.position[0].to_bits(),
+                im.position[1].to_bits(),
+                im.position[2].to_bits(),
+                im.rotation_deg[0].to_bits(),
+                im.rotation_deg[1].to_bits(),
+                im.rotation_deg[2].to_bits(),
+                im.scale[0].to_bits(),
+                im.scale[1].to_bits(),
+                im.scale[2].to_bits(),
+            ],
+        ));
+    }
+    setup_sig.sort_by_key(|r| r.0);
+    setup_sig.hash(&mut h);
+
+    if let Some(ref hist) = p.history {
+        hist.seq_counter.hash(&mut h);
+        hist.generation.hash(&mut h);
+        hist.current_id.hash(&mut h);
+        hist.live_matches_current.hash(&mut h);
+    }
+
+    let scene_sig = h.finish();
+    match p.chrome.last_clean_scene_sig {
+        None => {
+            p.chrome.last_clean_scene_sig = Some(scene_sig);
+        }
+        Some(clean_sig) if clean_sig != scene_sig => {
+            p.chrome.project_dirty = true;
+        }
+        _ => {}
+    }
+}
+
+/// Intercepts OS window close requests (Windows taskbar "Close window", Linux taskbar/WM close,
+/// macOS Dock Quit, and Alt+F4) even when unfocused or minimized, restoring the window to show
+/// the Unsaved Changes dialog before exiting.
+fn handle_window_close_requests_system(
+    mut close_requests: MessageReader<bevy::window::WindowCloseRequested>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut window: Single<&mut Window>,
+    mut chrome: ResMut<WindowChromeState>,
+    mut app_exit: MessageWriter<AppExit>,
+    mut redraw: MessageWriter<bevy::window::RequestRedraw>,
+) {
+    let mut close_requested = false;
+    for _ in close_requests.read() {
+        close_requested = true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !close_requested
+        && let Some(ref k) = keys
+        && (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight))
+        && k.just_pressed(KeyCode::F4)
+    {
+        close_requested = true;
+    }
+    if !close_requested {
+        return;
+    }
+
+    if chrome.project_dirty {
+        open_unsaved_confirm(&mut chrome, UnsavedConfirmPurpose::CloseApp);
+        window.set_minimized(false);
+        window.visible = true;
+        #[cfg(target_os = "windows")]
+        restore_and_focus_native_window(&window.title);
+        redraw.write(bevy::window::RequestRedraw);
+    } else {
+        app_exit.write(AppExit::Success);
+    }
+}
+
+/// Triggers the canonical Edit (pencil icon) workflow for `entity` across Sketches, Datum Planes,
+/// Surfaces, and Setup Images/Meshes. When `switch_workspace` is true (e.g. Scene Explorer click),
+/// switches to that item's editor workspace; otherwise stays in the current workspace mode.
+#[allow(clippy::too_many_arguments)]
+fn trigger_pencil_edit_for_entity(
+    entity: Entity,
+    kind: CadObjectKind,
+    is_parametric_surface: bool,
+    switch_workspace: bool,
+    chrome: &mut WindowChromeState,
+    cad_actions: &mut CadObjectActionQueue,
+    tool_opt: Option<&mut ActiveToolState>,
+    surface_wb: Option<&mut SurfaceWorkbenchState>,
+    setup_wb: Option<&mut SetupWorkbenchState>,
+) {
+    chrome.right_panel_open = true;
+    if matches!(kind, CadObjectKind::Sketch | CadObjectKind::Plane) {
+        if switch_workspace {
+            chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
+        }
+        if let Some(t) = tool_opt {
+            if switch_workspace {
+                t.workspace_mode = WORKSPACE_MODE_SKETCH;
+            }
+            t.edit_entity_requested = Some(entity);
+        }
+    } else if kind == CadObjectKind::Surface {
+        cad_actions.push(CadObjectAction::SelectOnly(Some(entity)));
+        if let Some(wb) = surface_wb {
+            if !is_parametric_surface {
+                wb.push_action(SurfaceAction::EnterFreedomEdit(entity));
+            } else {
+                wb.push_action(SurfaceAction::OpenSurfaceEditor(entity));
+            }
+        }
+        if switch_workspace {
+            chrome.workspace_mode = WORKSPACE_MODE_SURFACE;
+            if let Some(t) = tool_opt {
+                t.workspace_mode = WORKSPACE_MODE_SURFACE;
+            }
+        }
+    } else if kind.is_setup_only() {
+        cad_actions.push(CadObjectAction::SelectOnly(Some(entity)));
+        if let Some(swb) = setup_wb {
+            swb.push_action(SetupAction::SelectForEdit(entity));
+        }
+        if switch_workspace {
+            chrome.workspace_mode = WORKSPACE_MODE_SETUP;
+            if let Some(t) = tool_opt {
+                t.workspace_mode = WORKSPACE_MODE_SETUP;
+            }
+        }
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct AppUiMiscParams<'w> {
     app_exit: MessageWriter<'w, AppExit>,
-    close_requests: MessageReader<'w, 's, bevy::window::WindowCloseRequested>,
     project_dialogs: Option<ResMut<'w, ProjectDialogChannel>>,
     redraw: Option<MessageWriter<'w, bevy::window::RequestRedraw>>,
+    keys: Option<Res<'w, ButtonInput<KeyCode>>>,
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -434,10 +761,12 @@ pub struct CadToolsUiParams<'w, 's> {
     setup_meshes: Query<'w, 's, (Entity, &'static mut ImportedMeshData), Without<ReferenceImageData>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ProjectFileAction {
     NewScene,
+    NewSceneConfirmed,
     OpenDialog,
+    OpenDialogConfirmed,
     Save,
     SaveAsDialog,
     ExportStep,
@@ -491,8 +820,30 @@ pub fn viewport_ui_system(
 
     let mut ui_rects: Vec<Rect> = Vec::with_capacity(6);
 
-    // Global viewport chrome hotkeys: `H` toggles Zen Focus Mode; `Ctrl+H` toggles History Tree; `?` toggles Shortcuts Help.
-    if !ctx.egui_wants_keyboard_input() && !Popup::is_any_open(ctx) {
+    // Global viewport chrome hotkeys: `Tab` edits selected entity (pencil icon shortcut) in Sketch / Surface / Setup,
+    // `H` toggles Zen Focus Mode; `Ctrl+H` toggles History Tree; `?` toggles Shortcuts Help.
+    let surface_modal_open = tool_params
+        .surface_wb
+        .as_ref()
+        .is_some_and(|w| w.step_modal.open || w.gap_dialog.is_some());
+    let modal_blocking = Popup::is_any_open(ctx)
+        || chrome.close_confirm_open
+        || chrome.show_controls_help
+        || chrome.color_picker.open
+        || chrome.history_tree_open
+        || surface_modal_open;
+    if !ctx.egui_wants_keyboard_input() && !modal_blocking {
+        let tab_edit = misc_params.keys.as_ref().is_some_and(|keys| {
+            let no_mods = !keys.pressed(KeyCode::ControlLeft)
+                && !keys.pressed(KeyCode::ControlRight)
+                && !keys.pressed(KeyCode::AltLeft)
+                && !keys.pressed(KeyCode::AltRight)
+                && !keys.pressed(KeyCode::SuperLeft)
+                && !keys.pressed(KeyCode::SuperRight)
+                && !keys.pressed(KeyCode::ShiftLeft)
+                && !keys.pressed(KeyCode::ShiftRight);
+            no_mods && keys.just_pressed(KeyCode::Tab)
+        });
         let (toggle_zen, toggle_history, toggle_help) = ctx.input(|i| {
             let no_ctrl_alt = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
             let ctrl_only = (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt && !i.modifiers.shift;
@@ -503,6 +854,177 @@ pub fn viewport_ui_system(
                     || (i.modifiers.shift && i.key_pressed(egui::Key::Slash)));
             (zen, hist, help)
         });
+        if tab_edit {
+            match chrome.workspace_mode {
+                WORKSPACE_MODE_SKETCH => {
+                    let sel_sk: Option<(Entity, CadObjectKind)> = tool_params
+                        .cad_objects
+                        .iter()
+                        .find(|(_, o, _, _, _)| {
+                            o.selected && matches!(o.kind, CadObjectKind::Sketch | CadObjectKind::Plane)
+                        })
+                        .map(|(e, o, _, _, _)| (e, o.kind));
+                    let editing_active = tool_params
+                        .tool
+                        .as_ref()
+                        .is_some_and(|t| t.sketch_draft.is_some() || t.plane_draft.is_some());
+                    if let Some((ent, kind)) = sel_sk {
+                        let already_this = tool_params
+                            .tool
+                            .as_ref()
+                            .is_some_and(|t| t.is_editing_entity(ent));
+                        if editing_active && already_this {
+                            if let Some(ref mut t) = tool_params.tool {
+                                t.switch_mode_requested = Some(BottomToolMode::Select);
+                            }
+                        } else {
+                            trigger_pencil_edit_for_entity(
+                                ent,
+                                kind,
+                                false,
+                                false,
+                                &mut chrome,
+                                &mut cad_actions,
+                                tool_params.tool.as_deref_mut(),
+                                None,
+                                None,
+                            );
+                        }
+                    } else if editing_active {
+                        if let Some(ref mut t) = tool_params.tool {
+                            t.switch_mode_requested = Some(BottomToolMode::Select);
+                        }
+                    } else {
+                        chrome.toasts.push(
+                            ctx,
+                            icons::PENCIL_SIMPLE,
+                            "Select a Sketch or Datum Plane to edit",
+                            ShredderAccent::Blue,
+                        );
+                    }
+                }
+                WORKSPACE_MODE_SURFACE => {
+                    let sel_surf: Option<(Entity, bool)> = tool_params
+                        .cad_objects
+                        .iter()
+                        .find(|(_, o, _, _, sd)| o.selected && sd.is_some())
+                        .map(|(e, _, _, _, sd)| {
+                            (e, sd.is_none_or(|s| s.recipe.is_parametric()))
+                        });
+                    let in_freedom = tool_params
+                        .surface_wb
+                        .as_ref()
+                        .is_some_and(|wb| wb.freedom_edit.is_some());
+                    let cur_editor = tool_params
+                        .surface_wb
+                        .as_ref()
+                        .and_then(|wb| wb.editing_surface_entity);
+                    if in_freedom {
+                        if let Some(ref mut wb) = tool_params.surface_wb {
+                            wb.push_action(SurfaceAction::ConfirmFreedomEdit);
+                        }
+                    } else if let Some((ent, is_param)) = sel_surf {
+                        if cur_editor == Some(ent) {
+                            if let Some(ref mut wb) = tool_params.surface_wb {
+                                wb.push_action(SurfaceAction::CloseSurfaceEditor);
+                            }
+                        } else {
+                            trigger_pencil_edit_for_entity(
+                                ent,
+                                CadObjectKind::Surface,
+                                is_param,
+                                false,
+                                &mut chrome,
+                                &mut cad_actions,
+                                tool_params.tool.as_deref_mut(),
+                                tool_params.surface_wb.as_deref_mut(),
+                                None,
+                            );
+                        }
+                    } else if cur_editor.is_some() {
+                        if let Some(ref mut wb) = tool_params.surface_wb {
+                            wb.push_action(SurfaceAction::CloseSurfaceEditor);
+                        }
+                    } else {
+                        chrome.toasts.push(
+                            ctx,
+                            icons::PENCIL_SIMPLE,
+                            "Select a Surface to edit",
+                            ShredderAccent::Blue,
+                        );
+                    }
+                }
+                WORKSPACE_MODE_SETUP => {
+                    let sel_setup: Option<(Entity, CadObjectKind)> = tool_params
+                        .cad_objects
+                        .iter()
+                        .find(|(_, o, _, _, _)| o.selected && o.kind.is_setup_only())
+                        .map(|(e, o, _, _, _)| (e, o.kind));
+                    let active_setup_tool = tool_params
+                        .setup_wb
+                        .as_ref()
+                        .map(|wb| wb.active_tool)
+                        .unwrap_or(crate::setup_tools::SetupToolKind::Idle);
+                    let cur_setup_sel = tool_params
+                        .setup_wb
+                        .as_ref()
+                        .and_then(|wb| wb.selected_entity);
+                    if active_setup_tool != crate::setup_tools::SetupToolKind::Idle {
+                        if let Some((ent, kind)) = sel_setup
+                            && cur_setup_sel != Some(ent)
+                        {
+                            trigger_pencil_edit_for_entity(
+                                ent,
+                                kind,
+                                false,
+                                false,
+                                &mut chrome,
+                                &mut cad_actions,
+                                tool_params.tool.as_deref_mut(),
+                                None,
+                                tool_params.setup_wb.as_deref_mut(),
+                            );
+                        } else if let Some(ref mut swb) = tool_params.setup_wb {
+                            if active_setup_tool == crate::setup_tools::SetupToolKind::CalibrateImage {
+                                swb.push_action(SetupAction::CancelCalibration);
+                            } else {
+                                swb.push_action(SetupAction::ExitActiveSession);
+                            }
+                        }
+                    } else if let Some((ent, kind)) = sel_setup {
+                        trigger_pencil_edit_for_entity(
+                            ent,
+                            kind,
+                            false,
+                            false,
+                            &mut chrome,
+                            &mut cad_actions,
+                            tool_params.tool.as_deref_mut(),
+                            None,
+                            tool_params.setup_wb.as_deref_mut(),
+                        );
+                    } else {
+                        chrome.toasts.push(
+                            ctx,
+                            icons::PENCIL_SIMPLE,
+                            "Select an Image or Mesh to edit",
+                            ShredderAccent::Blue,
+                        );
+                    }
+                }
+                _ => {
+                    chrome.toasts.push(
+                        ctx,
+                        icons::PENCIL_SIMPLE,
+                        "Switch to Sketch, Surface, or Setup Mode to edit with Tab",
+                        ShredderAccent::Blue,
+                    );
+                }
+            }
+            if let Some(ref mut redraw) = misc_params.redraw {
+                redraw.write(bevy::window::RequestRedraw);
+            }
+        }
         if toggle_zen {
             chrome.zen_mode = !chrome.zen_mode;
             let (zen_icon, zen_msg) = if chrome.zen_mode {
@@ -534,98 +1056,6 @@ pub fn viewport_ui_system(
             if let Some(ref mut redraw) = misc_params.redraw {
                 redraw.write(bevy::window::RequestRedraw);
             }
-        }
-    }
-
-    // Track dirty state from scene content & history changes, and intercept OS window close requests.
-    {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let mut sig_rows: Vec<(u64, String, bool, usize, usize, u64)> = tool_params
-            .cad_objects
-            .iter()
-            .map(|(_, o, sk, pl, sd)| {
-                let sk_pts = sk.map(|s| s.points.len()).unwrap_or(0);
-                let sk_segs = sk.map(|s| s.segments.len() + s.splits.len()).unwrap_or(0);
-                let rev = sd.as_ref().map(|s| s.revision).unwrap_or(0)
-                    ^ pl.map(|p| p.uid).unwrap_or(0);
-                (o.created_order, o.name.clone(), o.visible, sk_pts, sk_segs, rev)
-            })
-            .collect();
-        sig_rows.sort_by_key(|r| (r.0, r.1.clone()));
-        sig_rows.hash(&mut h);
-        let mut setup_sig: Vec<(u64, [u32; 9])> = Vec::new();
-        for (e, img) in tool_params.setup_imgs.iter() {
-            setup_sig.push((
-                e.to_bits(),
-                [
-                    img.width_m.to_bits(),
-                    img.height_m.to_bits(),
-                    img.opacity.to_bits(),
-                    img.position[0].to_bits(),
-                    img.position[1].to_bits(),
-                    img.position[2].to_bits(),
-                    img.rotation_deg[0].to_bits(),
-                    img.rotation_deg[1].to_bits(),
-                    img.scale.to_bits(),
-                ],
-            ));
-        }
-        for (e, im) in tool_params.setup_meshes.iter() {
-            setup_sig.push((
-                e.to_bits(),
-                [
-                    im.position[0].to_bits(),
-                    im.position[1].to_bits(),
-                    im.position[2].to_bits(),
-                    im.rotation_deg[0].to_bits(),
-                    im.rotation_deg[1].to_bits(),
-                    im.rotation_deg[2].to_bits(),
-                    im.scale[0].to_bits(),
-                    im.scale[1].to_bits(),
-                    im.scale[2].to_bits(),
-                ],
-            ));
-        }
-        setup_sig.sort_by_key(|r| r.0);
-        setup_sig.hash(&mut h);
-        if let Some(ref hist) = tool_params.history {
-            hist.seq_counter.hash(&mut h);
-        }
-        let scene_sig = h.finish();
-        let load_pending = tool_params
-            .load_queue
-            .as_ref()
-            .is_some_and(|lq| lq.replace_scene)
-            || tool_params
-                .history
-                .as_ref()
-                .is_some_and(|h| h.pending_setup_restore.is_some());
-        if !load_pending {
-            match chrome.last_clean_scene_sig {
-                None => {
-                    chrome.last_clean_scene_sig = Some(scene_sig);
-                }
-                Some(clean_sig) if clean_sig != scene_sig => {
-                    chrome.project_dirty = true;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut close_requested = false;
-    for _ in misc_params.close_requests.read() {
-        close_requested = true;
-    }
-    if close_requested {
-        if chrome.project_dirty {
-            chrome.close_confirm_open = true;
-            if let Some(ref mut redraw) = misc_params.redraw {
-                redraw.write(bevy::window::RequestRedraw);
-            }
-        } else {
-            misc_params.app_exit.write(AppExit::Success);
         }
     }
 
@@ -750,7 +1180,7 @@ pub fn viewport_ui_system(
                             top_interactive_rects.push(close_resp.rect);
                             if close_resp.clicked() {
                                 if chrome.project_dirty {
-                                    chrome.close_confirm_open = true;
+                                    open_unsaved_confirm(&mut chrome, UnsavedConfirmPurpose::CloseApp);
                                 } else {
                                     misc_params.app_exit.write(AppExit::Success);
                                 }
@@ -950,6 +1380,10 @@ pub fn viewport_ui_system(
             Option<&DatumPlaneData>,
             Option<Mut<'_, CadSurfaceData>>,
         )> = tool_params.cad_objects.iter_mut().collect();
+        let surf_parametric: HashMap<Entity, bool> = pairs
+            .iter()
+            .filter_map(|(e, _, _, _, sd)| sd.as_ref().map(|s| (*e, s.recipe.is_parametric())))
+            .collect();
         let mut obj_slices: Vec<(Entity, &mut CadSceneObject)> =
             pairs.iter_mut().map(|(e, o, _, _, _)| (*e, &mut **o)).collect();
 
@@ -961,6 +1395,9 @@ pub fn viewport_ui_system(
             &mut obj_slices,
             &mut cad_actions,
             tool_params.tool.as_deref_mut(),
+            tool_params.surface_wb.as_deref_mut(),
+            tool_params.setup_wb.as_deref_mut(),
+            &surf_parametric,
         );
 
         // Inner-edge horizontal drag-resize handle for Left Panel
@@ -1326,12 +1763,17 @@ pub fn viewport_ui_system(
     }
 
     render_navigation_help_dialog(ctx, &mut chrome);
+    let mut exit_confirmed = false;
     render_close_without_saving_dialog(
         ctx,
         &mut chrome,
         &mut pending_file_action,
-        &mut misc_params.app_exit,
+        misc_params.project_dialogs.as_deref_mut(),
+        &mut exit_confirmed,
     );
+    if exit_confirmed {
+        misc_params.app_exit.write(AppExit::Success);
+    }
     if let Some(history) = tool_params.history.as_deref_mut() {
         render_history_tree_modal(ctx, &mut chrome, history);
     }
@@ -1484,7 +1926,11 @@ pub fn viewport_ui_system(
     }
 
     if let Some(action) = pending_file_action {
-        let collect_scene_payloads = || -> (
+        let mut pending_archive = if matches!(
+            action,
+            ProjectFileAction::Save | ProjectFileAction::SaveAsDialog
+        ) {
+            let collect_scene_payloads = || -> (
             Vec<SerializedSketch>,
             Vec<SerializedDatumPlane>,
             Vec<SerializedSurface>,
@@ -1769,48 +2215,75 @@ pub fn viewport_ui_system(
                 assets,
             }
         };
+            Some(capture_archive(&chrome))
+        } else {
+            None
+        };
+        let mut trigger_new_scene = |chrome: &mut WindowChromeState| {
+            chrome.current_project_path = None;
+            chrome.project_assets.clear();
+            chrome.workspace_mode = WORKSPACE_MODE_OBSERVE;
+            if let Some(ref mut tool) = tool_params.tool {
+                tool.workspace_mode = WORKSPACE_MODE_OBSERVE;
+            }
+            cam_copy = ViewportCameraState::default();
+            disp_copy = ViewportDisplayState::default();
+            mat_copy = CadMaterialKind::Default;
+            cad_actions.push(CadObjectAction::ShowAll);
+            if let Some(ref mut lq) = tool_params.load_queue {
+                lq.lines.clear();
+                lq.planes.clear();
+                lq.surfaces.clear();
+                lq.reference_images.clear();
+                lq.imported_meshes.clear();
+                lq.solid_visibility.clear();
+                lq.history = None;
+                lq.replace_scene = true;
+            }
+            chrome.project_dirty = false;
+            chrome.last_clean_scene_sig = None;
+            chrome.toasts.push(
+                ctx,
+                icons::FILE,
+                "New .shred workspace ready",
+                ShredderAccent::Blue,
+            );
+        };
+        let mut trigger_open_dialog = |chrome: &mut WindowChromeState| {
+            if let Some(ref mut dlg) = misc_params.project_dialogs {
+                let dir = chrome
+                    .current_project_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(PathBuf::from));
+                chrome.bypass_dirty_on_next_open = true;
+                dlg.trigger_open(dir);
+            }
+        };
         match action {
             ProjectFileAction::NewScene => {
-                chrome.current_project_path = None;
-                chrome.project_assets.clear();
-                chrome.workspace_mode = WORKSPACE_MODE_OBSERVE;
-                if let Some(ref mut tool) = tool_params.tool {
-                    tool.workspace_mode = WORKSPACE_MODE_OBSERVE;
+                if chrome.project_dirty {
+                    open_unsaved_confirm(&mut chrome, UnsavedConfirmPurpose::NewScene);
+                } else {
+                    trigger_new_scene(&mut chrome);
                 }
-                cam_copy = ViewportCameraState::default();
-                disp_copy = ViewportDisplayState::default();
-                mat_copy = CadMaterialKind::Default;
-                cad_actions.push(CadObjectAction::ShowAll);
-                if let Some(ref mut lq) = tool_params.load_queue {
-                    lq.lines.clear();
-                    lq.planes.clear();
-                    lq.surfaces.clear();
-                    lq.reference_images.clear();
-                    lq.imported_meshes.clear();
-                    lq.solid_visibility.clear();
-                    lq.history = None;
-                    lq.replace_scene = true;
-                }
-                chrome.project_dirty = false;
-                chrome.last_clean_scene_sig = None;
-                chrome.toasts.push(
-                    ctx,
-                    icons::FILE,
-                    "New .shred workspace ready",
-                    ShredderAccent::Blue,
-                );
+            }
+            ProjectFileAction::NewSceneConfirmed => {
+                trigger_new_scene(&mut chrome);
             }
             ProjectFileAction::OpenDialog => {
-                if let Some(ref mut dlg) = misc_params.project_dialogs {
-                    let dir = chrome
-                        .current_project_path
-                        .as_ref()
-                        .and_then(|p| p.parent().map(PathBuf::from));
-                    dlg.trigger_open(dir);
+                if chrome.project_dirty {
+                    open_unsaved_confirm(&mut chrome, UnsavedConfirmPurpose::OpenProjectDialog);
+                } else {
+                    trigger_open_dialog(&mut chrome);
                 }
             }
+            ProjectFileAction::OpenDialogConfirmed => {
+                trigger_open_dialog(&mut chrome);
+            }
             ProjectFileAction::Save => {
-                let archive = capture_archive(&chrome);
+                let Some(archive) = pending_archive.take() else {
+                    unreachable!("archive always captured for Save");
+                };
                 if let Some(path) = chrome.current_project_path.clone() {
                     match save_project_archive(&path, &archive) {
                         Ok(saved) => {
@@ -1828,13 +2301,28 @@ pub fn viewport_ui_system(
                                 format!("Saved {name}"),
                                 ShredderAccent::Green,
                             );
-                            if chrome.close_after_save {
-                                chrome.close_after_save = false;
-                                misc_params.app_exit.write(AppExit::Success);
+                            if let Some(next_act) = chrome.pending_after_save.take() {
+                                match next_act {
+                                    UnsavedConfirmPurpose::CloseApp => {
+                                        misc_params.app_exit.write(AppExit::Success);
+                                    }
+                                    UnsavedConfirmPurpose::OpenProjectDialog => {
+                                        trigger_open_dialog(&mut chrome);
+                                    }
+                                    UnsavedConfirmPurpose::OpenProjectPath(p) => {
+                                        if let Some(ref mut dlg) = misc_params.project_dialogs {
+                                            chrome.bypass_dirty_on_next_open = true;
+                                            dlg.queue_open_path(p);
+                                        }
+                                    }
+                                    UnsavedConfirmPurpose::NewScene => {
+                                        trigger_new_scene(&mut chrome);
+                                    }
+                                }
                             }
                         }
                         Err(e) => {
-                            chrome.close_after_save = false;
+                            chrome.pending_after_save = None;
                             chrome.toasts.push(
                                 ctx,
                                 icons::FLOPPY_DISK,
@@ -1848,8 +2336,9 @@ pub fn viewport_ui_system(
                 }
             }
             ProjectFileAction::SaveAsDialog => {
-                let archive = capture_archive(&chrome);
-                if let Some(ref mut dlg) = misc_params.project_dialogs {
+                if let Some(archive) = pending_archive.take()
+                    && let Some(ref mut dlg) = misc_params.project_dialogs
+                {
                     dlg.trigger_save_as(chrome.current_project_path.as_deref(), archive);
                 }
             }
@@ -1865,9 +2354,16 @@ pub fn viewport_ui_system(
         misc_params.project_dialogs.as_mut(),
         misc_params.redraw.as_mut(),
     ) {
+        let mut defer_open_path: Option<PathBuf> = None;
         for result in dlg.poll(redraw) {
             match result {
-                ProjectDialogResult::OpenPicked(Some(path)) => match load_project_archive(&path) {
+                ProjectDialogResult::OpenPicked(Some(path)) => {
+                    let bypass = std::mem::take(&mut chrome.bypass_dirty_on_next_open);
+                    if chrome.project_dirty && !bypass {
+                        defer_open_path = Some(path);
+                        continue;
+                    }
+                    match load_project_archive(&path) {
                     Ok(archive) => {
                         let chrome_ref = &mut *chrome;
                         let hdri_action = archive.project.apply_to(
@@ -2000,6 +2496,7 @@ pub fn viewport_ui_system(
                             ShredderAccent::Red,
                         );
                     }
+                    }
                 },
                 ProjectDialogResult::SavePicked {
                     path: Some(path),
@@ -2020,13 +2517,52 @@ pub fn viewport_ui_system(
                             format!("Saved {name}"),
                             ShredderAccent::Green,
                         );
-                        if chrome.close_after_save {
-                            chrome.close_after_save = false;
-                            misc_params.app_exit.write(AppExit::Success);
+                        if let Some(next_act) = chrome.pending_after_save.take() {
+                            match next_act {
+                                UnsavedConfirmPurpose::CloseApp => {
+                                    misc_params.app_exit.write(AppExit::Success);
+                                }
+                                UnsavedConfirmPurpose::OpenProjectDialog => {
+                                    let dir = chrome
+                                        .current_project_path
+                                        .as_ref()
+                                        .and_then(|p| p.parent().map(PathBuf::from));
+                                    chrome.bypass_dirty_on_next_open = true;
+                                    dlg.trigger_open(dir);
+                                }
+                                UnsavedConfirmPurpose::OpenProjectPath(p) => {
+                                    chrome.bypass_dirty_on_next_open = true;
+                                    dlg.queue_open_path(p);
+                                }
+                                UnsavedConfirmPurpose::NewScene => {
+                                    chrome.current_project_path = None;
+                                    chrome.project_assets.clear();
+                                    chrome.workspace_mode = WORKSPACE_MODE_OBSERVE;
+                                    if let Some(ref mut tool) = tool_params.tool {
+                                        tool.workspace_mode = WORKSPACE_MODE_OBSERVE;
+                                    }
+                                    cam_copy = ViewportCameraState::default();
+                                    disp_copy = ViewportDisplayState::default();
+                                    mat_copy = CadMaterialKind::Default;
+                                    cad_actions.push(CadObjectAction::ShowAll);
+                                    if let Some(ref mut lq) = tool_params.load_queue {
+                                        lq.lines.clear();
+                                        lq.planes.clear();
+                                        lq.surfaces.clear();
+                                        lq.reference_images.clear();
+                                        lq.imported_meshes.clear();
+                                        lq.solid_visibility.clear();
+                                        lq.history = None;
+                                        lq.replace_scene = true;
+                                    }
+                                    chrome.project_dirty = false;
+                                    chrome.last_clean_scene_sig = None;
+                                }
+                            }
                         }
                     }
                     Err(e) => {
-                        chrome.close_after_save = false;
+                        chrome.pending_after_save = None;
                         chrome.toasts.push(
                             ctx,
                             icons::FLOPPY_DISK,
@@ -2035,11 +2571,16 @@ pub fn viewport_ui_system(
                         );
                     }
                 },
-                ProjectDialogResult::OpenPicked(None) => {}
+                ProjectDialogResult::OpenPicked(None) => {
+                    chrome.bypass_dirty_on_next_open = false;
+                }
                 ProjectDialogResult::SavePicked { path: None, .. } => {
-                    chrome.close_after_save = false;
+                    chrome.pending_after_save = None;
                 }
             }
+        }
+        if let Some(p) = defer_open_path {
+            open_unsaved_confirm(&mut chrome, UnsavedConfirmPurpose::OpenProjectPath(p));
         }
     }
 
@@ -2142,7 +2683,7 @@ fn render_top_bar_menus(
             }
             "exit" => {
                 if chrome.project_dirty {
-                    chrome.close_confirm_open = true;
+                    open_unsaved_confirm(chrome, UnsavedConfirmPurpose::CloseApp);
                 } else {
                     app_exit.write(AppExit::Success);
                 }
@@ -2416,6 +2957,7 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
                         ("Snap Views", "ViewCube / View Menu"),
                         ("Ortho / Perspective", "ViewCube / View Menu"),
                         ("Frame Scene", "Home"),
+                        ("Edit Selected Object (Pencil)", "Tab  (Sketch / Surface / Setup)"),
                         ("Zen Focus Mode", "H  (Zen Box: Hide UI / Grid & Axes)"),
                         ("History Tree Mind-Map", "Ctrl+H"),
                         ("Controls & Shortcuts", "?"),
@@ -2434,7 +2976,6 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
                 (
                     "PARAMETRIC SKETCHING",
                     &[
-                        ("Draw / Select Toggle", "Tab (in Sketch mode)"),
                         ("Open Point / End Draw", "Shift+LMB / Enter or Esc"),
                         ("Group / Chain", "J or Ctrl+G (+Shift Ungroup)"),
                         ("Merge Vertices", "M (2 vertices selected)"),
@@ -2503,16 +3044,22 @@ fn render_navigation_help_dialog(ctx: &egui::Context, chrome: &mut WindowChromeS
     chrome.show_controls_help = open && !should_close;
 }
 
-/// Borderless frosted-blur modal dialog shown when closing SHREDDER with unsaved changes.
+/// Borderless frosted-blur modal dialog shown when closing, opening another file, or clearing an
+/// unsaved workspace.
 fn render_close_without_saving_dialog(
     ctx: &egui::Context,
     chrome: &mut WindowChromeState,
     pending_file_action: &mut Option<ProjectFileAction>,
-    app_exit: &mut MessageWriter<AppExit>,
+    project_dialogs: Option<&mut ProjectDialogChannel>,
+    exit_confirmed: &mut bool,
 ) {
     if !chrome.close_confirm_open {
         return;
     }
+    let purpose = chrome
+        .unsaved_purpose
+        .clone()
+        .unwrap_or(UnsavedConfirmPurpose::CloseApp);
     let pal = active_palette(ctx);
     let mut open = chrome.close_confirm_open;
     let mut close_dialog = false;
@@ -2522,9 +3069,16 @@ fn render_close_without_saving_dialog(
         .and_then(|p| p.file_name().and_then(|n| n.to_str()))
         .unwrap_or("Untitled.shred")
         .to_owned();
+    let (action_phrase, save_btn_label) = match &purpose {
+        UnsavedConfirmPurpose::CloseApp => ("closing SHREDDER", "Save & Close"),
+        UnsavedConfirmPurpose::OpenProjectDialog | UnsavedConfirmPurpose::OpenProjectPath(_) => {
+            ("opening another file", "Save & Open")
+        }
+        UnsavedConfirmPurpose::NewScene => ("starting a new scene", "Save & New"),
+    };
 
     ShredderDialog::new("shredder_unsaved_close_dialog")
-        .width(420.0)
+        .width(440.0)
         .show(ctx, &mut open, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -2543,7 +3097,7 @@ fn render_close_without_saving_dialog(
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(format!(
-                    "Save changes to \"{proj_label}\" before closing SHREDDER? Unsaved work will be permanently lost."
+                    "Save changes to \"{proj_label}\" before {action_phrase}? Unsaved work will be permanently lost."
                 ))
                 .font(text_font(12.5))
                 .color(pal.text_muted),
@@ -2551,14 +3105,14 @@ fn render_close_without_saving_dialog(
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if ShredderPillButton::new("Save & Close")
+                if ShredderPillButton::new(save_btn_label)
                     .icon(icons::FLOPPY_DISK)
                     .accent(ShredderAccent::Green)
                     .height(34.0)
                     .show(ui)
                     .clicked()
                 {
-                    chrome.close_after_save = true;
+                    chrome.pending_after_save = Some(purpose.clone());
                     *pending_file_action = Some(ProjectFileAction::Save);
                     close_dialog = true;
                 }
@@ -2569,9 +3123,25 @@ fn render_close_without_saving_dialog(
                     .show(ui)
                     .clicked()
                 {
-                    chrome.project_dirty = false;
-                    chrome.close_after_save = false;
-                    app_exit.write(AppExit::Success);
+                    chrome.pending_after_save = None;
+                    match purpose.clone() {
+                        UnsavedConfirmPurpose::CloseApp => {
+                            chrome.project_dirty = false;
+                            *exit_confirmed = true;
+                        }
+                        UnsavedConfirmPurpose::OpenProjectDialog => {
+                            *pending_file_action = Some(ProjectFileAction::OpenDialogConfirmed);
+                        }
+                        UnsavedConfirmPurpose::OpenProjectPath(p) => {
+                            if let Some(dlg) = project_dialogs {
+                                chrome.bypass_dirty_on_next_open = true;
+                                dlg.queue_open_path(p);
+                            }
+                        }
+                        UnsavedConfirmPurpose::NewScene => {
+                            *pending_file_action = Some(ProjectFileAction::NewSceneConfirmed);
+                        }
+                    }
                     close_dialog = true;
                 }
                 if ShredderPillButton::new("Cancel")
@@ -2581,13 +3151,17 @@ fn render_close_without_saving_dialog(
                     .show(ui)
                     .clicked()
                 {
-                    chrome.close_after_save = false;
+                    chrome.pending_after_save = None;
                     close_dialog = true;
                 }
             });
         });
 
-    chrome.close_confirm_open = open && !close_dialog;
+    let keep_open = open && !close_dialog;
+    chrome.close_confirm_open = keep_open;
+    if !keep_open {
+        chrome.unsaved_purpose = None;
+    }
 }
 
 /// Recursive tidy-tree layout placing every node cleanly top-to-bottom at `(col_x, depth_y)` without overlap.
@@ -3815,6 +4389,9 @@ fn render_scene_objects_directory_items(
     items: &mut [(Entity, &mut CadSceneObject)],
     cad_actions: &mut CadObjectActionQueue,
     mut tool_opt: Option<&mut ActiveToolState>,
+    mut surface_wb: Option<&mut SurfaceWorkbenchState>,
+    mut setup_wb: Option<&mut SetupWorkbenchState>,
+    surf_parametric: &HashMap<Entity, bool>,
 ) -> Option<(Rect, Rect)> {
     let pal = active_palette(ctx);
     let inner = floating_card_inner_rect(left_rect);
@@ -4055,8 +4632,12 @@ fn render_scene_objects_directory_items(
                                     let icon_col_w = 22.0;
                                     let btn_sz = 20.0;
                                     let btn_gap = 3.0;
-                                    let show_edit_btn =
-                                        matches!(obj.kind, CadObjectKind::Sketch | CadObjectKind::Plane);
+                                    let show_edit_btn = matches!(
+                                        obj.kind,
+                                        CadObjectKind::Sketch
+                                            | CadObjectKind::Plane
+                                            | CadObjectKind::Surface
+                                    ) || obj.kind.is_setup_only();
                                     let right_btns_w = if show_edit_btn {
                                         btn_sz * 3.0 + btn_gap * 2.0 + 4.0
                                     } else {
@@ -4256,7 +4837,17 @@ fn render_scene_objects_directory_items(
                                     // Hover-reveal action icons (stay visible when active/locked/hidden!)
                                     let is_cur_edit = tool_opt
                                         .as_ref()
-                                        .is_some_and(|t| t.is_editing_entity(entity));
+                                        .is_some_and(|t| t.is_editing_entity(entity))
+                                        || surface_wb.as_ref().is_some_and(|wb| {
+                                            wb.editing_surface_entity == Some(entity)
+                                                || wb.freedom_edit
+                                                    .as_ref()
+                                                    .is_some_and(|s| s.entity == entity)
+                                        })
+                                        || setup_wb.as_ref().is_some_and(|swb| {
+                                            swb.active_tool != crate::setup_tools::SetupToolKind::Idle
+                                                && swb.selected_entity == Some(entity)
+                                        });
                                     if let (Some(er), Some(eref)) = (edit_rect, &edit_resp)
                                         && (row_hovered || is_cur_edit || obj.selected)
                                     {
@@ -4355,20 +4946,31 @@ fn render_scene_objects_directory_items(
 
                                     if let Some(ref eref) = edit_resp {
                                         if eref.clicked() {
-                                            chrome.right_panel_open = true;
-                                            chrome.workspace_mode = WORKSPACE_MODE_SKETCH;
-                                            if let Some(ref mut t) = tool_opt {
-                                                t.workspace_mode = WORKSPACE_MODE_SKETCH;
-                                                t.edit_entity_requested = Some(entity);
-                                            }
+                                            let is_param = surf_parametric
+                                                .get(&entity)
+                                                .copied()
+                                                .unwrap_or(true);
+                                            trigger_pencil_edit_for_entity(
+                                                entity,
+                                                obj.kind,
+                                                is_param,
+                                                true,
+                                                chrome,
+                                                cad_actions,
+                                                tool_opt.as_deref_mut(),
+                                                surface_wb.as_deref_mut(),
+                                                setup_wb.as_deref_mut(),
+                                            );
                                         }
-                                        let _ = eref.clone().on_hover_text(
-                                            if obj.kind == CadObjectKind::Sketch {
-                                                "Edit Sketch"
-                                            } else {
-                                                "Edit Datum Plane"
-                                            },
-                                        );
+                                        let edit_tip = match obj.kind {
+                                            CadObjectKind::Sketch => "Edit Sketch (Tab)",
+                                            CadObjectKind::Plane => "Edit Datum Plane (Tab)",
+                                            CadObjectKind::Surface => "Edit Surface (Tab)",
+                                            CadObjectKind::ReferenceImage => "Edit Image (Tab)",
+                                            CadObjectKind::ImportedMesh => "Edit Mesh (Tab)",
+                                            _ => "Edit (Tab)",
+                                        };
+                                        let _ = eref.clone().on_hover_text(edit_tip);
                                     }
                                     if sel_resp.clicked() {
                                         obj.selectable = !obj.selectable;
@@ -6665,6 +7267,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    let empty_param_map: HashMap<Entity, bool> = HashMap::new();
                     let res = render_scene_objects_directory_items(
                         ui.ctx(),
                         left_rect,
@@ -6673,6 +7276,9 @@ mod tests {
                         &mut slices,
                         &mut actions,
                         None,
+                        None,
+                        None,
+                        &empty_param_map,
                     );
                     let (area_rect, list_rect) = res.expect("directory rendered");
                     assert!(
@@ -6720,5 +7326,43 @@ mod tests {
             }
         }
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn unsaved_changes_dialog_triggers_for_open_and_close() {
+        let ctx = egui::Context::default();
+        setup_shredder_ui(&ctx);
+        for purpose in [
+            UnsavedConfirmPurpose::OpenProjectDialog,
+            UnsavedConfirmPurpose::CloseApp,
+            UnsavedConfirmPurpose::NewScene,
+        ] {
+            let mut chrome = WindowChromeState::default();
+            chrome.project_dirty = true;
+            open_unsaved_confirm(&mut chrome, purpose.clone());
+            assert!(chrome.close_confirm_open);
+            assert_eq!(chrome.unsaved_purpose.as_ref(), Some(&purpose));
+
+            let mut pending: Option<ProjectFileAction> = None;
+            let mut exit_confirmed = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_close_without_saving_dialog(
+                        ui.ctx(),
+                        &mut chrome,
+                        &mut pending,
+                        None,
+                        &mut exit_confirmed,
+                    );
+                },
+            );
+            assert!(!exit_confirmed);
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+        }
     }
 }

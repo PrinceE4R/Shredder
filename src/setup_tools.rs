@@ -103,22 +103,34 @@ pub fn render_unified_action_row(
     trailing_icon: &str,
 ) -> Response {
     let pal = active_palette(ui.ctx());
+    let enabled = ui.is_enabled();
     let row_h = 38.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-    if resp.hovered() {
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(width, row_h),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let t = ui.ctx().animate_bool_with_time(
-        Id::new(id_salt),
-        resp.hovered(),
-        metrics::ANIM_DURATION,
-    );
-    let bg = if resp.is_pointer_button_down_on() {
+    let t = if enabled {
+        ui.ctx().animate_bool_with_time(
+            Id::new(id_salt),
+            resp.hovered(),
+            metrics::ANIM_DURATION,
+        )
+    } else {
+        0.0
+    };
+    let bg = if !enabled {
+        pal.surface.gamma_multiply(0.52)
+    } else if resp.is_pointer_button_down_on() {
         pal.surface_pressed
     } else {
         lerp_color(pal.surface, pal.accent_primary, t * 0.85)
     };
-    let fg = if t > 0.45 {
+    let fg = if !enabled {
+        pal.text_muted.gamma_multiply(0.68)
+    } else if t > 0.45 {
         pal.accent_fg
     } else {
         pal.text_primary

@@ -563,7 +563,7 @@ pub struct SketchDraftSession {
     pub panel_tab: SketchPanelTab,
     pub snap_section_open: bool,
     pub eyedropper_active: bool,
-    /// Dynamic 3D sketch triad plane (`XY`/`YZ`/`XZ`, cycled with `Tab`) when in Free 3D mode.
+    /// Dynamic 3D sketch triad plane (`XY`/`YZ`/`XZ`, selectable in Free 3D panel).
     pub free_3d_plane: Free3dPlane,
     /// Single-axis lock (`X`/`Y`/`Z` keys) active during a 3D draw stroke.
     pub draw_axis_lock: Option<AxisDir>,
@@ -5835,50 +5835,6 @@ pub fn handle_tool_hotkeys_and_clipboard(
                     }
                     redraw.write(RequestRedraw);
                 }
-            }
-            if keys.just_pressed(KeyCode::Tab)
-                && tool.mode == BottomToolMode::Sketch
-                && tool.sketch_draft.is_some()
-            {
-                let mut tab_toast: Option<(String, ShredderAccent)> = None;
-                if let Some(ref mut sk) = tool.sketch_draft {
-                    if sk.subtool == SketchSubtool::Draw && sk.data.support.frame().is_none() {
-                        // In Free 3D Draw mode, Tab cycles the dynamic 3D triad plane (XY -> YZ -> XZ)
-                        sk.free_3d_plane = sk.free_3d_plane.next();
-                        sk.draw_axis_lock = None;
-                        let next_p = sk.free_3d_plane;
-                        if let Some(ref mut st) = sk.draw_shape_stage {
-                            let (_, _, n) = next_p.axes();
-                            match st {
-                                DrawShapeStage::CircleRadius1 { plane_normal, .. }
-                                | DrawShapeStage::CircleRadius2 { plane_normal, .. }
-                                | DrawShapeStage::PolygonRadius { plane_normal, .. }
-                                | DrawShapeStage::Arc3PtEnd { plane_normal, .. }
-                                | DrawShapeStage::Arc3PtBulge { plane_normal, .. }
-                                | DrawShapeStage::TangentArcEnd { plane_normal, .. } => {
-                                    *plane_normal = n;
-                                }
-                            }
-                        }
-                        tab_toast = Some((
-                            format!("3D Sketch Plane: {}", next_p.label()),
-                            next_p.accent(),
-                        ));
-                    } else {
-                        sk.finish_draw_stroke();
-                        let sub = match sk.subtool {
-                            SketchSubtool::Draw => SketchSubtool::Select,
-                            SketchSubtool::Select | SketchSubtool::Ruler | SketchSubtool::Text => {
-                                SketchSubtool::Draw
-                            }
-                        };
-                        sk.subtool = sub;
-                    }
-                }
-                if let Some((msg, acc)) = tab_toast {
-                    tool.push_toast(msg, acc);
-                }
-                redraw.write(RequestRedraw);
             }
             if (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
                 && tool.mode == BottomToolMode::Sketch

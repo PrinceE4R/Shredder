@@ -107,6 +107,12 @@ fn main() {
         .add_plugins(shredder::setup_tools::ShredderSetupPlugin)
         .insert_resource(ClearColor(init_bg))
         .add_systems(Startup, configure_egui_system)
+        .add_systems(
+            PreUpdate,
+            suppress_egui_tab_focus_system
+                .after(bevy_egui::EguiPreUpdateSet::ProcessInput)
+                .before(bevy_egui::EguiPreUpdateSet::BeginPass),
+        )
         .add_systems(EguiPrimaryContextPass, viewport_ui_system);
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -153,6 +159,23 @@ fn set_window_icon(primary: Query<Entity, With<bevy::window::PrimaryWindow>>) {
             window.set_window_icon(Some(icon));
         }
     });
+}
+
+/// Removes all `Tab` key events from egui input before `BeginPass` so `Tab` never traverses UI
+/// focus across buttons/sliders/fields anywhere in the application and instead stays reserved for
+/// the context-sensitive Edit shortcut (pencil icon) in Sketch, Surface, and Setup modes.
+fn suppress_egui_tab_focus_system(mut egui_inputs: Query<&mut bevy_egui::EguiInput>) {
+    for mut input in egui_inputs.iter_mut() {
+        input.events.retain(|ev| {
+            !matches!(
+                ev,
+                bevy_egui::egui::Event::Key {
+                    key: bevy_egui::egui::Key::Tab,
+                    ..
+                }
+            )
+        });
+    }
 }
 
 fn configure_egui_system(
